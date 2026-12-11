@@ -50,6 +50,6 @@ The trusted endpoint receives the policy, workspace paths, ordered user history,
 
 Each review posts to `{baseUrl}/decisions` using `gpt-6-luna` by default. The `allow_tool_call` predicate must reach `minAllowProbability` (default 0.85, greater than zero and at most one) and the `reason_category` choice must be `safe_and_authorized`. Refusals, missing or duplicate answers, malformed responses and trailing data deny.
 
-The prompt cache key is `agy-approve-for-me:<rootConversationId>`, falling back to the current conversation ID. Static rules and sorted lists precede one JSON line per turn. Only the final call section varies between calls with unchanged history and policy. This supports provider prefix reuse without guaranteeing a hit.
+The prompt cache key is `agy-approve-for-me:<rootConversationId>`, falling back to the current conversation ID. The shared `input` contains the rubric, sorted policy and workspace lists, and one JSON line per turn. It stays byte-identical across calls while that context is unchanged. Both questions carry the working directory, sandbox state and proposed call as untrusted JSON in their instructions. This allows cache reuse across different commands. Large arguments are sent twice and can increase input token costs. Cache hits depend on the provider.
 
 When enabled, the private JSONL audit records UTC time, stage, decision and review token counts (`input_tokens` and `cached_tokens`, zero when unavailable). It omits arguments, history, reasons and credentials. Audit errors deny. A timeout can exit before an entry is written.
