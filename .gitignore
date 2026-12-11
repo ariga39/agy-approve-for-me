@@ -1,0 +1,7 @@
+/agy-approve-for-me
+/bin/
+/config.json
+/audit.jsonl
+*.test
+coverage.out
+.DS_Store
