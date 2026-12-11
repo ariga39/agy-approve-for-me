@@ -110,17 +110,24 @@ func Check(home, exe string, c config.Config, in Input) Result {
 		}
 		return false
 	}
-	blocked := func(path string) bool {
+	blocked := func(path string, requireResolution bool) bool {
 		raw := absolute(home, in.Cwd, path)
 		real, _ := resolve(raw)
-		return protected(filepath.Clean(raw)) || real == "" || protected(real)
+		if protected(filepath.Clean(raw)) {
+			return true
+		}
+		if real == "" {
+			// A shell word can be an expression rather than a path.
+			return requireResolution
+		}
+		return protected(real)
 	}
 	var read string
 	for key, value := range call.Args {
 		k := strings.ToLower(key)
-		if strings.HasSuffix(k, "path") || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "target" || k == "destination" || k == "source" || k == "directory" {
+		if strings.HasSuffix(k, "path") || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
 			var path string
-			if json.Unmarshal(value, &path) != nil || path == "" || blocked(path) {
+			if json.Unmarshal(value, &path) != nil || path == "" || blocked(path, true) {
 				return Deny
 			}
 			if key == "Path" {
@@ -138,7 +145,7 @@ func Check(home, exe string, c config.Config, in Input) Result {
 			return Deny
 		}
 		for _, word := range separators.Split(cmd, -1) {
-			if word != "" && !strings.HasPrefix(word, "-") && !strings.Contains(word, "://") && blocked(word) {
+			if word != "" && !strings.HasPrefix(word, "-") && !strings.Contains(word, "://") && blocked(word, false) {
 				return Deny
 			}
 		}

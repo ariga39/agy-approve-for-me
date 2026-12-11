@@ -85,8 +85,8 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 		}
 		role = "subagent-task"
 	}
-	previous := len(turns)
-	if e := read(s.ConversationID, role); e != nil || len(turns) == previous {
+	// Child transcripts may contain only system and planner records.
+	if e := read(s.ConversationID, role); e != nil || len(turns) == 0 {
 		return nil, invalid
 	}
 	return turns, nil

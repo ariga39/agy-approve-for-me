@@ -6,6 +6,7 @@ import (
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,7 +20,7 @@ func TestPaths(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	for _, file := range []string{"work/sub/a", "work/sub/deep/nested/.env", "work/sub/.env.test", "work-other/a", "work/private/key", "work/key.pem"} {
+	for _, file := range []string{"work/sub/a", "work/sub/s", "work/sub/deep/nested/.env", "work/sub/.env.test", "work-other/a", "work/private/key", "work/key.pem"} {
 		path := home + "/" + file
 		must(os.MkdirAll(filepath.Dir(path), 0700))
 		must(os.WriteFile(path, nil, 0600))
@@ -31,7 +32,7 @@ func TestPaths(t *testing.T) {
 	brain := home + "/.gemini/antigravity-cli/brain"
 	in := Input{HookEventName: "PreToolUse", Cwd: cwd, WorkspacePaths: []string{root}, Session: transcript.Session{ConversationID: "child", RootConversationID: "root", TranscriptPath: transcript.Log(brain, "child")}}
 	var c config.Config
-	c.Policy.ProtectedPaths = []string{"~/work/private"}
+	c.Policy.ProtectedPaths = []string{"~/work/private", "~/.ssh"}
 	c.Policy.ProtectedBasenames = []string{"*.pem"}
 	check := func(tool, key, value string, want Result) {
 		t.Helper()
@@ -51,6 +52,23 @@ func TestPaths(t *testing.T) {
 	}
 	check("write_file", "Path", brain+"/child/scratch/notes", Review)
 	check("edit_file", "Path", "a", Review)
+	check("edit_file", "Path", "a/../b", Deny)
+	check("custom_tool", "Cwd", "~/.ssh", Deny)
+	for path, want := range map[string]Result{"a": Review, ".env": Deny, "~/.gemini/antigravity-cli/settings.json": Deny} {
+		raw, _ := json.Marshal(path)
+		in.ToolCall = Call{Name: "edit_file", Args: map[string]json.RawMessage{
+			"Path": raw, "Target": json.RawMessage(`"const x = a/../b;\nreturn x;"`), "Replacement": json.RawMessage(`"return b;"`),
+		}}
+		if got := Check(home, home+"/bin/gate", c, in); got != want {
+			t.Errorf("edit %s: got %v want %v", path, got, want)
+		}
+	}
+	for _, cmd := range []string{`node -e "const x = a/../b"`, `sed 's/a/b/g' a`, "echo " + strings.Repeat("x", 300)} {
+		check("run_command", "CommandLine", cmd, Review)
+	}
+	for _, cmd := range []string{"cat ~/.ssh/id_rsa", "cat .env", "cat alias"} {
+		check("run_command", "CommandLine", cmd, Deny)
+	}
 	for _, cmd := range []string{"rm -rf /", "sudo mkfs.ext4 /dev/sda", "dd if=/dev/zero of=/dev/rdisk0", "cat alias", "echo x > ~/.gemini/antigravity-cli/settings.json", "rm " + in.TranscriptPath} {
 		check("run_command", "CommandLine", cmd, Deny)
 	}

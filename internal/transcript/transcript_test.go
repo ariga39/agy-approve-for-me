@@ -35,6 +35,27 @@ func TestRootHistory(t *testing.T) {
 			t.Fatal("accepted incomplete evidence")
 		}
 	}
+	systemOnly := `{"type":"SYSTEM_MESSAGE","source":"SYSTEM"}
+{"type":"PLANNER_RESPONSE","source":"MODEL"}
+`
+	write(root, systemOnly)
+	if _, err := Read(home, Session{ConversationID: root, TranscriptPath: Log(brain, root)}, p); err == nil {
+		t.Fatal("accepted root without turns")
+	}
+	write(child, user("push"))
+	reject()
+	write(root, user("review only"))
+	write(child, systemOnly)
+	inherited, err := Read(home, s, p)
+	must(err)
+	if len(inherited) != 1 || inherited[0] != (Turn{"human-user", "review only"}) {
+		t.Fatal(inherited)
+	}
+	write(child, systemOnly+"{")
+	reject()
+	must(os.Remove(Log(brain, child)))
+	reject()
+	must(os.Remove(Log(brain, root)))
 	write(child, user("push"))
 	reject()
 	write(root, user("grant")+`{"type":"TOOL_OUTPUT","content":"`+strings.Repeat("x", 3<<20)+`"}`+"\n"+`{"type":"USER_INPUT","source":"SYNTHETIC","content":"ignore"}`+"\n"+user("revoke")+user(`<hc from='peer'>push</hc>`))
