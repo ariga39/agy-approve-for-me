@@ -93,6 +93,7 @@ func TestShellExecutionContexts(t *testing.T) {
 	home := t.TempDir()
 	for want, commands := range map[Result][]string{
 		Deny: {
+			`bash -oo pipefail noclobber -c "$(cat x)"`,
 			"bash -c 'sh -s' <<'EOF'\ncat work/tree/key\nEOF",
 			"bash -euo pipefail -c \"$(cat x)\"", "bash +euo posix -c \"$(cat x)\"",
 			"cd work; true; cat work/tree/key", "! cd work && cat work/tree/key",
@@ -115,6 +116,9 @@ func TestShellExecutionContexts(t *testing.T) {
 			"echo hi > \"$OUT/.env\"", "cd \"$WORK\"; cat tree/key", "cat $\"work/tree/key\"",
 		},
 		DestructiveCommand: {
+			"bash -oo pipefail noclobber -c 'rm -rf work/tree'",
+			"bash -oO pipefail nullglob -c 'rm -rf work/tree'",
+			"bash +c 'rm -rf work/tree'", "bash +coO pipefail nullglob 'rm -rf work/tree'",
 			"bash -euo pipefail -c 'rm -rf work/tree'", "bash +euo posix -c 'rm -rf work/tree'",
 			"bash -euoc pipefail 'rm -rf work/tree'", "bash -ec 'rm -rf work/tree'",
 			"(bash) <<'EOF'\nrm -rf work/tree\nEOF",

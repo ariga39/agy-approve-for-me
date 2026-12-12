@@ -401,22 +401,33 @@ func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, 
 				}
 				break
 			}
-			// The option name follows the entire cluster, including -euoc.
-			cluster := !strings.HasPrefix(arg, "--") && !strings.HasPrefix(arg, "++")
-			if arg == "--rcfile" || arg == "--init-file" || cluster && strings.ContainsAny(arg, "oO") {
+			if arg == "--rcfile" || arg == "--init-file" {
 				i++
+				continue
 			}
 			if strings.HasPrefix(arg, "--command=") {
 				return a.script(strings.TrimPrefix(arg, "--command="), cwd, blocked, stdin)
 			}
-			short := cluster && strings.HasPrefix(arg, "-")
-			if arg == "--command" || short && strings.Contains(arg, "c") {
+			command := arg == "--command"
+			if !strings.HasPrefix(arg, "--") {
+				// Each o/O consumes a name before the command string, even after c.
+				for _, flag := range arg[1:] {
+					switch flag {
+					case 'o', 'O':
+						i++
+					case 'c':
+						command = true
+					case 's':
+						readStdin = readStdin || arg[0] == '-'
+					}
+				}
+			}
+			if command {
 				if i+1 >= len(args) {
 					return Deny
 				}
 				return a.script(args[i+1], cwd, blocked, stdin)
 			}
-			readStdin = readStdin || short && strings.Contains(arg, "s")
 		}
 		if stdin != nil {
 			return a.shellStdin(stdin, cwd, blocked)
