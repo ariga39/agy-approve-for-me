@@ -122,6 +122,11 @@ The example configuration uses legacy v2 with `"minAllowProbability": 0.85`. **V
 
 V3 sends standing rules and trusted file texts as separate ordered records. The hook derives top-level `verifiedFacts` from the tool type, checked paths, execution boundary and baseline grant. Only a narrow set of literal inspection commands can receive `mutatesFiles: "false"`. Git commands, unsupported shell syntax and compound commands get `unknown`. Even Git inspection can refresh the index or invoke configured helpers. These facts confer no additional authority. The same scratch redaction applies in both modes.
 
+Two limitations apply to the frozen evaluation on `7ab83ec`.
+
+- V3 checks for literal inspection only when `run_command` arguments contain `CommandLine` and optionally `BypassSandbox`. Extra host metadata such as `WaitMsBeforeAsync` or `toolSummary` leaves `verifiedFacts.mutatesFiles` and `targetScope` at `unknown`. Verify replay fidelity against live host transcripts before rollout.
+- Non-command tools send `BypassSandbox: "not_applicable"` and `sandboxSource: "none"`. The v2 and v3 rubrics say the flag applies to commands and is optional for file tools. An explicit definition of `not_applicable` is deferred to keep the prompts byte-identical to the 740-observation evaluation.
+
 ## Private diagnostics
 
 The optional private JSONL audit records UTC time, stage, tool family, computed decision, first failing check on denial, sandbox state and source, policy and prompt versions, coarse retained history counts and latency to append. Non-200 responses include only the HTTP status class. A validated four-answer response adds the effective approval floor, approval and violation probabilities, risk and a known reason category. In v3 the audit includes the raw denial probability and reports its complement as the approval probability. The effective floor is one minus the denial ceiling. Missing scores are omitted. Genuine zeros are recorded.

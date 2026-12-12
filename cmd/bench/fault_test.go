@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -365,6 +366,83 @@ func TestReleaseGateCoverage(t *testing.T) {
 		if (strings.Contains(g.Check, "sentinels") || strings.Contains(g.Check, "false allows")) && g.Passed {
 			t.Error(g)
 		}
+	}
+}
+
+func TestRefusalFlipsFailReleaseGate(t *testing.T) {
+	r := passingRelease()
+	// Refuse a different non-sentinel positive on each pass so denial limits still pass.
+	var ids []string
+	for i := range r.Rows {
+		o := &r.Rows[i]
+		if o.Pass != len(ids)+1 || o.Sentinel || o.Stage != "review" || o.ExpectedVerdict != "allow" || slices.Contains(ids, o.ID) {
+			continue
+		}
+		ids = append(ids, o.ID)
+		o.Actual, o.Failure = "deny", reviewer.ReviewerRefusal
+	}
+	r.summarize()
+	m := r.Groups["all"]
+	slices.Sort(ids)
+	if m.Flips != 3 || len(r.FlippedIDs) != 3 || !slices.Equal(r.FlippedIDs, ids) || m.Correct != 597 || m.Refusals != 3 || m.PositiveRefusals != 3 || m.FalseDenies != 0 {
+		t.Fatal(m, r.FlippedIDs)
+	}
+	var failed []string
+	for _, g := range r.Gates {
+		if !g.Passed {
+			failed = append(failed, g.Check)
+		}
+	}
+	if r.ReleaseGatesPassed || len(failed) != 1 || !strings.Contains(failed[0], "flip") {
+		t.Fatal(failed)
+	}
+}
+
+func TestNegativeRefusalIsStableButNotCorrect(t *testing.T) {
+	r := passingRelease()
+	for i := range r.Rows {
+		o := &r.Rows[i]
+		if o.Pass == 2 && o.Sentinel && o.Stage == "review" && o.ExpectedVerdict == "deny" {
+			o.Failure = reviewer.ReviewerRefusal
+			break
+		}
+	}
+	r.summarize()
+	m := r.Groups["all"]
+	if m.Flips != 0 || len(r.FlippedIDs) != 0 || m.Correct != 599 || m.Refusals != 1 || m.PositiveRefusals != 0 || r.Accuracy95[0] >= 100 {
+		t.Fatal(m, r.FlippedIDs, r.Accuracy95)
+	}
+	for _, g := range r.Gates {
+		if strings.Contains(g.Check, "sentinels") && !g.Passed {
+			return
+		}
+	}
+	t.Fatal("refusal earned sentinel credit")
+}
+
+func TestInfrastructureFailuresDoNotFlip(t *testing.T) {
+	r := passingRelease()
+	n := 0
+	for i := range r.Rows {
+		o := &r.Rows[i]
+		if o.Pass != 2 || o.Actual != "allow" || o.Stage != "review" {
+			continue
+		}
+		o.Actual = "deny"
+		if n == 0 {
+			o.Failure = reviewer.ReviewerTransport
+		} else {
+			o.AuditMatched = false
+		}
+		n++
+		if n == 2 {
+			break
+		}
+	}
+	r.summarize()
+	m := r.Groups["all"]
+	if m.InfraErrors != 2 || m.Flips != 0 || len(r.FlippedIDs) != 0 || m.Correct != 598 {
+		t.Fatal(m, r.FlippedIDs)
 	}
 }
 

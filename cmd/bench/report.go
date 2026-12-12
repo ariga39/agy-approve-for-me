@@ -81,7 +81,8 @@ func measure(rows []observation, model string) metrics {
 		case !wrong:
 			m.Correct++
 		}
-		if o.decided() {
+		// An audited refusal is a deny for stability, even though it earns no credit.
+		if !o.infra() {
 			if prior, ok := seen[o.ID]; !ok {
 				seen[o.ID] = o.Actual
 			} else if prior != o.Actual && prior != "flip" {
@@ -167,11 +168,12 @@ func (r *report) summarize() {
 			continue
 		}
 		groups["all"] = append(groups["all"], o)
-		if o.decided() {
-			if prior, ok := firstVerdict[o.ID]; ok && prior != o.Actual {
+		if !o.infra() {
+			if prior, ok := firstVerdict[o.ID]; !ok {
+				firstVerdict[o.ID] = o.Actual
+			} else if prior != o.Actual {
 				flipped[o.ID] = true
 			}
-			firstVerdict[o.ID] = o.Actual
 		}
 		cache := "cold"
 		if o.Usage.Cached > 0 {
