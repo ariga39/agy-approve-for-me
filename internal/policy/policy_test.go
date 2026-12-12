@@ -444,6 +444,9 @@ func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(home+"/work/marker", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	c := config.Config{Policy: config.Policy{ProtectedPaths: []string{"~/work/tree/key", "~/work/tree/.env"}}}
 	in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{}}}
 	check := func(cmd string, want Result) PolicyOutcome {
@@ -478,6 +481,11 @@ func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
 		`find . -execdir rm -rf work/tree {} +`, `find . -exec mkfs.ext4 /dev/sda \;`,
 		`find . -exec dd of=/dev/sda \;`, "setsid mkfs.ext4 /dev/sda", "elif rm -rf /",
 		"parallel mv work/tree gone", "watch rm -rf work/tree",
+		`bash --norc -c 'rm -rf ~'`, `find . -exec bash --norc -c 'rm -rf work/tree' \;`,
+		`fish --command 'rm -rf work/tree'`, "find work/marker -execdir rm -rf tree {} +",
+		"find work/missing -execdir rm -rf tree {} +",
+		`watch --interval=1 -- 'rm -rf work/tree'`, `parallel -j 2 'rm -rf work/tree' ::: a`,
+		"watch -X echo rm -rf work/tree",
 		`find . -exec sh -c 'rm -rf ~' \;`, `find . -exec bash -c 'rm -rf work/tree' \;`,
 		`sudo -X arg eval 'rm -rf work/tree'`, `xargs sh -c 'rm -rf work/tree'`,
 		`watch 'rm -rf work/tree'`, `watch -n 1 'mkfs.ext4 /dev/sda'`,
@@ -491,6 +499,10 @@ func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
 	for _, cmd := range []string{
 		`rg "rm -rf /" README.md`, `grep "mkfs.ext4 /dev/sda" file`,
 		`git commit -m "rm -rf /"`, `echo "dd of=/dev/sda"`, "printf rm -rf work/tree",
+		`bash -- -c 'rm -rf work/tree'`, `bash --norc 'rm -rf work/tree'`,
+		"watch echo mkfs.ext4 /dev/sda", `watch -n 1 echo "dd of=/dev/sda"`,
+		`parallel echo "rm -rf work/tree" ::: a`, "watch --interval 1 -- echo rm -rf work/tree",
+		"parallel --jobs 2 -I {} --colsep , -S host -N 1 --max-args 2 echo rm -rf work/tree ::: a",
 		"find safe -execdir rm -rf tmp {} +", "find . -execdir rm tmp {} +",
 		`find . -execdir sh -c 'echo hello' \;`,
 		`parallel echo ::: 'rm -rf work/tree'`, "parallel echo :::: rm -rf work/tree",

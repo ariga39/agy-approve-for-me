@@ -110,15 +110,19 @@ var wrapperValues = map[string][]string{
 	"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "--chdir", "--user", "--group"},
 	"env":  {"-u", "--unset", "-C", "--chdir"},
 	"doas": {"-u"}, "xargs": {"-I", "-n", "-P"}, "nice": {"-n", "--adjustment"}, "exec": {"-a"},
-	"time":    {"-f", "--format", "-o", "--output"},
-	"timeout": {"-k", "--kill-after", "-s", "--signal"},
+	"time":     {"-f", "--format", "-o", "--output"},
+	"timeout":  {"-k", "--kill-after", "-s", "--signal"},
+	"watch":    {"-n", "--interval"},
+	"parallel": {"-j", "--jobs", "-I", "--colsep", "-S", "-N", "--max-args"},
 }
 
 // Only skip known switches. A value-taking or unknown flag owns the
 // remainder of its cluster, even when the value looks like another flag.
 var wrapperSwitches = map[string]string{
-	"env":  "i0v",
-	"sudo": "AbEHikKlnPSsVv",
+	"env":      "i0v",
+	"sudo":     "AbEHikKlnPSsVv",
+	"watch":    "bcdegptwx",
+	"parallel": "0kruv",
 }
 
 func wrapperOption(wrapper, word string) (opt, value string, attached bool) {
@@ -130,6 +134,36 @@ func wrapperOption(wrapper, word string) (opt, value string, attached bool) {
 		return "", "", false
 	}
 	return "-" + flags[:1], strings.TrimPrefix(flags[1:], "="), len(flags) > 1
+}
+
+func wrapperOptions(wrapper string, words []string, chdir func(string)) (int, bool) {
+	i, unknown := 0, false
+	for i < len(words) && strings.HasPrefix(words[i], "-") {
+		word := words[i]
+		i++
+		if word == "--" {
+			break
+		}
+		opt, value, attached := wrapperOption(wrapper, word)
+		if opt == "" {
+			continue
+		}
+		if !slices.Contains(wrapperValues[wrapper], opt) {
+			unknown = true
+			continue
+		}
+		if !attached {
+			if i == len(words) {
+				break
+			}
+			value = words[i]
+			i++
+		}
+		if opt == "--chdir" || wrapper == "env" && opt == "-C" || wrapper == "sudo" && opt == "-D" {
+			chdir(value)
+		}
+	}
+	return i, unknown
 }
 
 // An unknown wrapper option may take a value. In that case, or when
@@ -155,31 +189,9 @@ func commandPosition(words []string, chdir func(string)) (int, bool) {
 			return i, true
 		}
 		i++
-		for i < len(words) && strings.HasPrefix(words[i], "-") {
-			word := words[i]
-			i++
-			if word == "--" {
-				break
-			}
-			opt, value, attached := wrapperOption(wrapper, word)
-			if opt == "" {
-				continue
-			}
-			if !slices.Contains(wrapperValues[wrapper], opt) {
-				unknown = true
-				continue
-			}
-			if !attached {
-				if i == len(words) {
-					break
-				}
-				value = words[i]
-				i++
-			}
-			if opt == "--chdir" || wrapper == "env" && opt == "-C" || wrapper == "sudo" && opt == "-D" {
-				chdir(value)
-			}
-		}
+		n, ambiguous := wrapperOptions(wrapper, words[i:], chdir)
+		i += n
+		unknown = unknown || ambiguous
 		if wrapper == "timeout" && i < len(words) {
 			i++ // duration
 		}
@@ -271,6 +283,13 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 				}
 			}
 		}
+		consumed := cmd == "eval"
+		if cmd == "watch" || cmd == "parallel" {
+			n, unknown := wrapperOptions(cmd, operands, nil)
+			operands = operands[n:]
+			// An unknown option may consume the apparent command name.
+			consumed = !unknown
+		}
 		if result := a.blockedUtility(cmd, operands, home, cwd, blocked); result != Review {
 			return result
 		}
@@ -289,8 +308,8 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 				return result
 			}
 		}
-		if cmd == "eval" {
-			return Review // eval consumes the entire remaining command.
+		if consumed {
+			return Review
 		}
 	}
 	return Review
@@ -305,7 +324,11 @@ func findRoots(args []string, home, cwd string) []string {
 		if strings.HasPrefix(arg, "-") || arg == "!" {
 			break
 		}
-		roots = append(roots, absolute(home, cwd, arg))
+		root := absolute(home, cwd, arg)
+		if info, err := os.Stat(root); err != nil || !info.IsDir() {
+			root = filepath.Dir(root)
+		}
+		roots = append(roots, root)
 	}
 	if len(roots) == 0 {
 		return []string{cwd}
@@ -322,17 +345,20 @@ func (a *PolicyOutcome) blockedUtility(cmd string, args []string, home, cwd stri
 	case "eval":
 		return a.blockedCommand(strings.Join(args, " "), home, cwd, blocked)
 	case "watch", "parallel":
-		// Each payload excludes the wrapper itself, so recursion strictly shrinks.
-		for _, arg := range args {
-			if !strings.HasPrefix(arg, "-") {
-				if result := a.blockedCommand(arg, home, cwd, blocked); result != Review {
-					return result
-				}
-			}
+		// Re-tokenize a command string, but preserve word boundaries for argv.
+		if len(args) == 1 {
+			return a.blockedCommand(args[0], home, cwd, blocked)
+		}
+		if len(args) > 1 {
+			return a.blockedSegment(args, home, cwd, blocked)
 		}
 	case "sh", "bash", "dash", "zsh", "ksh", "fish":
 		for i, arg := range args {
-			if strings.HasPrefix(arg, "-") && strings.Contains(arg, "c") && i+1 < len(args) {
+			if arg == "--" {
+				break
+			}
+			short := strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--")
+			if (arg == "--command" || short && strings.Contains(arg, "c")) && i+1 < len(args) {
 				return a.blockedCommand(args[i+1], home, cwd, blocked)
 			}
 		}
