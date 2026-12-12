@@ -14,6 +14,7 @@ import (
 )
 
 const Budget = 12 * time.Second
+const minimumRetryTime = 100 * time.Millisecond
 
 type Decision struct {
 	Decision string `json:"decision"`
@@ -71,11 +72,83 @@ func Evaluate(start, deadline time.Time, home string, in policy.Input, load Load
 	if e != nil {
 		return deny(reviewer.InvalidConfig, "Cannot identify hook executable.")
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
-	defer cancel()
-	r := reviewer.Evaluate(ctx, start, home, home, exe, c, in)
+	// A refreshed configuration may shorten the budget but cannot restart it.
+	apiDeadline := func(c config.Config) time.Time {
+		return start.Add(time.Duration(min(c.API.TimeoutMs, 12000)) * time.Millisecond)
+	}
+	if end := apiDeadline(c); end.Before(deadline) {
+		deadline = end
+	}
+	plan := reviewer.Prepare(home, exe, c, in)
+	var usage reviewer.Usage
+	incomplete := false
+	var r reviewer.Result
+	for attempt := 0; ; attempt++ {
+		end := deadline
+		if attempt > 0 {
+			// Leave time for the final audit and denial before the outer timer.
+			end = end.Add(-minimumRetryTime / 2)
+		}
+		ctx, cancel := context.WithDeadline(context.Background(), end)
+		r = plan.Review(ctx, c, in)
+		cancel()
+		if r.Stage == "review" && !r.Usage.Valid() {
+			incomplete = true
+		}
+		usage.Input += r.Usage.Input
+		usage.Cached += r.Usage.Cached
+		usage.Written += r.Usage.Written
+		if r.FailureClass != "" {
+			if attempt > 0 && r.FailureClass == reviewer.ReviewerDeadline {
+				r = changed(r)
+			}
+			break
+		}
+
+		// Re-run the same validators. The new snapshot doubles as the input
+		// for the sole permitted reevaluation when any evidence differs.
+		next, err := load(home)
+		if err != nil {
+			if attempt > 0 {
+				r = changed(r)
+				break
+			}
+			r = plan.Result.Deny(reviewer.InvalidConfig, "Missing or unsafe host configuration.")
+			r.Stage = "policy"
+			break
+		}
+		fresh := reviewer.Prepare(home, exe, next, in)
+		if plan.SameEvidence(fresh) {
+			if r.Stage == "review" && !time.Now().Before(deadline) {
+				r = changed(r)
+			}
+			break
+		}
+		if attempt > 0 {
+			r = changed(r)
+			break
+		}
+		if fresh.Result.FailureClass != "" {
+			r = fresh.Result
+			break
+		}
+		if end := apiDeadline(next); end.Before(deadline) {
+			deadline = end
+		}
+		if !plan.SameTarget(fresh) || time.Until(deadline) < minimumRetryTime {
+			r = changed(r)
+			break
+		}
+		c, plan = next, fresh
+	}
+	r.Usage = usage
+	r.UsageIncomplete = incomplete
 	if c.Audit.Enabled && audit.Append(c.Audit.Path, start, c.API.Model, r) != nil {
 		return r.Deny(reviewer.AuditFailure, "Audit append failed.")
 	}
 	return r
+}
+
+func changed(r reviewer.Result) reviewer.Result {
+	return r.Deny(reviewer.AuthorizationChanged, "Authorization changed during review.")
 }

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,7 +213,11 @@ func TestReviewContextAndCache(t *testing.T) {
 		if err := json.Unmarshal([]byte(input), &original); err != nil {
 			t.Fatal(err)
 		}
-		wantEvidence := map[string]any{"cwd": original.Cwd, "BypassSandbox": state, "args": original.ToolCall["args"]}
+		source := "none"
+		if state != "omitted" {
+			source = "explicit"
+		}
+		wantEvidence := map[string]any{"baselineGrant": "none", "sandboxSource": source, "cwd": original.Cwd, "BypassSandbox": state, "args": original.ToolCall["args"]}
 		var evidence map[string]any
 		if call.Type != "function_call" || call.ID != "proposed_call" || call.Name != original.ToolCall["name"] || json.Unmarshal([]byte(call.Arguments), &evidence) != nil || !reflect.DeepEqual(evidence, wantEvidence) {
 			t.Fatal("incorrect proposed function call")
@@ -274,7 +279,7 @@ func TestEffectiveSandbox(t *testing.T) {
 	for _, args := range []string{`{"CommandLine":"ls"}`, `{"CommandLine":"ls","BypassSandbox":false}`} {
 		invoke(t, f.home, f.input("run_command", args), "allow")
 	}
-	if a, b := <-calls, <-calls; a != b || !strings.Contains(a, `"BypassSandbox":"false"`) {
+	if a, b := <-calls, <-calls; !strings.Contains(a, `"sandboxSource":"host_default"`) || !strings.Contains(b, `"sandboxSource":"explicit"`) || !strings.Contains(a, `"BypassSandbox":"false"`) || strings.Count(a, "BypassSandbox") != 1 || strings.Count(b, "BypassSandbox") != 2 {
 		t.Fatal("inconsistent effective sandbox state")
 	}
 	for _, value := range []string{`"true"`, "null", "0"} {
@@ -356,7 +361,7 @@ func TestPrivateDiagnostics(t *testing.T) {
 			if err := json.Unmarshal(data, &row); err != nil {
 				t.Fatal(err)
 			}
-			for k, v := range map[string]string{"stage": "review", "tool_family": "other", "sandbox_state": "not_applicable", "sandbox_source": "none", "decision": tc.decision, "retained_turns_bucket": "1-5", "retained_bytes_bucket": "1-2k", "policy_version": "v1", "prompt_version": "v1"} {
+			for k, v := range map[string]string{"stage": "review", "tool_family": "other", "sandbox_state": "not_applicable", "sandbox_source": "none", "decision": tc.decision, "retained_turns_bucket": "1-5", "retained_bytes_bucket": "1-2k", "policy_version": "v2", "prompt_version": "v2"} {
 				if row[k] != v {
 					t.Errorf("incorrect %s: %v", k, row[k])
 				}
@@ -477,5 +482,46 @@ func TestLocalDenialAudit(t *testing.T) {
 		if json.Unmarshal(line, &row) != nil || row.Stage != "policy" || row.Decision != "deny" || string(row.Check) != cases[i].want || row.Check.IsError() != (row.Check == reviewer.InvalidInput) {
 			t.Fatal(cases[i], row)
 		}
+	}
+}
+
+func TestInsufficientRetryBudget(t *testing.T) {
+	for _, budget := range []string{"api", "outer"} {
+		t.Run(budget, func(t *testing.T) {
+			var calls atomic.Int64
+			f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) != 1 {
+					t.Error("unexpected retry")
+				}
+				io.Copy(io.Discard, r.Body)
+				io.WriteString(w, answer("1", safe))
+			})
+			var in policy.Input
+			if err := json.Unmarshal([]byte(f.input("run_command", `{"CommandLine":"git status"}`)), &in); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			deadline := start.Add(time.Second)
+			if budget == "outer" {
+				deadline = start.Add(300 * time.Millisecond)
+			}
+			loads := 0
+			load := func(home string) (config.Config, error) {
+				loads++
+				if loads == 2 {
+					write(t, f.log, turn("Stop."))
+					time.Sleep(time.Until(start.Add(230 * time.Millisecond)))
+				}
+				c, err := config.Load(home)
+				if budget == "api" && loads == 1 {
+					c.API.TimeoutMs = 300
+				}
+				return c, err
+			}
+			result := hook.Evaluate(start, deadline, f.home, in, load)
+			if result.FailureClass != reviewer.AuthorizationChanged || result.Decision() != "deny" || calls.Load() != 1 || result.Usage.Input != 2500 {
+				t.Fatal(result)
+			}
+		})
 	}
 }

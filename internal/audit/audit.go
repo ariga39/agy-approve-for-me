@@ -54,7 +54,7 @@ func Append(path string, start time.Time, model string, r reviewer.Result) error
 		return os.ErrInvalid
 	}
 	var m *metrics
-	if r.Stage == "review" {
+	if r.Stage == "review" || r.Usage.Input > 0 {
 		m = usageMetrics(r.Usage, model)
 	}
 	f, e := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)

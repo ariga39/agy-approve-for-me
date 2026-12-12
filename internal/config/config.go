@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf8"
+
+	"github.com/ariga39/agy-approve-for-me/internal/evidence"
 )
 
 const Dir = ".config/agy-approve-for-me"
@@ -36,6 +38,7 @@ type Audit struct {
 	Path    string
 }
 type Config struct {
+	Files  []evidence.FileEvidence `json:"-"`
 	API    API
 	Policy Policy
 	Audit  Audit
@@ -76,16 +79,25 @@ func Load(home string) (Config, error) {
 		return c, e
 	}
 	defer f.Close()
-	dec := json.NewDecoder(f)
+	reader, e := evidence.Start(f)
+	if e != nil {
+		return c, invalid
+	}
+	dec := json.NewDecoder(reader)
 	dec.DisallowUnknownFields()
 	if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF || input.Policy.Limit == nil {
 		return c, invalid
 	}
+	file, e := reader.Finish()
+	if e != nil || file.Mode != 0600 {
+		return c, invalid
+	}
+	c.Files = []evidence.FileEvidence{file}
 	c.Policy.MaxTrustedRuleBytes = *input.Policy.Limit
 	if !validAPI(c.API) || c.Policy.MaxUserHistoryBytes <= 0 {
 		return c, invalid
 	}
-	if err := c.Policy.LoadRules(home); err != nil {
+	if err := c.loadRules(home); err != nil {
 		return c, err
 	}
 	for _, p := range c.Policy.ProtectedPaths {
@@ -98,7 +110,7 @@ func Load(home string) (Config, error) {
 			return c, invalid
 		}
 	}
-	for _, p := range append([]string{`^\s*<hc\b`}, c.Policy.PeerRelayPatterns...) {
+	for _, p := range c.Policy.PeerRelayPatterns {
 		r, e := regexp.Compile(p)
 		if e != nil {
 			return c, invalid
@@ -114,8 +126,9 @@ func Load(home string) (Config, error) {
 	return c, nil
 }
 
-// LoadRules preserves host order and shares one byte budget across both sources.
-func (p *Policy) LoadRules(home string) error {
+// loadRules preserves host order and shares one byte budget across both sources.
+func (c *Config) loadRules(home string) error {
+	p := &c.Policy
 	left := p.MaxTrustedRuleBytes
 	if left <= 0 || left > 1<<20 {
 		return invalid
@@ -132,32 +145,16 @@ func (p *Policy) LoadRules(home string) error {
 		if !filepath.IsAbs(path) {
 			return invalid
 		}
-		text, err := readRule(path, left)
-		if err != nil {
+		text, file, err := evidence.ReadFile(path, left)
+		if err != nil || !utf8.Valid(text) {
 			return invalid
 		}
 		left -= len(text)
-		texts = append(texts, text)
+		texts = append(texts, string(text))
+		c.Files = append(c.Files, file)
 	}
 	p.RuleTexts = texts
 	return nil
-}
-
-func readRule(path string, limit int) (string, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return "", invalid
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
-		return "", invalid
-	}
-	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
-	if err != nil || len(data) > limit || !utf8.Valid(data) {
-		return "", invalid
-	}
-	return string(data), nil
 }
 
 func openConfig(home string) (*os.File, error) {

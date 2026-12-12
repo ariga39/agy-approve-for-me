@@ -2,12 +2,13 @@ package policy
 
 import (
 	"encoding/json"
-	"github.com/ariga39/agy-approve-for-me/internal/config"
-	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
 func TestPaths(t *testing.T) {
@@ -38,11 +39,11 @@ func TestPaths(t *testing.T) {
 		t.Helper()
 		raw, _ := json.Marshal(value)
 		in.ToolCall = Call{Name: tool, Args: map[string]json.RawMessage{key: raw}}
-		if got := Check(home, home+"/bin/gate", c, in); got != want {
+		if got := Check(home, home+"/bin/gate", c, in).Result; got != want && !(want == Deny && got == DestructiveCommand) {
 			t.Errorf("%s %s: got %v want %v", tool, value, got, want)
 		}
 	}
-	check("read_file", "Path", "a", Allow)
+	check("read_file", "Path", "a", Review)
 	for _, p := range []string{"outside", "../../work-other/a", "missing"} {
 		check("read_file", "Path", p, Review)
 	}
@@ -59,7 +60,7 @@ func TestPaths(t *testing.T) {
 		in.ToolCall = Call{Name: "edit_file", Args: map[string]json.RawMessage{
 			"Path": raw, "Target": json.RawMessage(`"const x = a/../b;\nreturn x;"`), "Replacement": json.RawMessage(`"return b;"`),
 		}}
-		if got := Check(home, home+"/bin/gate", c, in); got != want {
+		if got := Check(home, home+"/bin/gate", c, in).Result; got != want {
 			t.Errorf("edit %s: got %v want %v", path, got, want)
 		}
 	}
@@ -158,7 +159,7 @@ func TestStandingPermissions(t *testing.T) {
 			args["CommandLine"] = json.RawMessage(`"pwd"`)
 		}
 		in.ToolCall = Call{Name: tool, Args: args}
-		if got := Check(home, home+"/bin/hook", c, in); got != want {
+		if got := Check(home, home+"/bin/hook", c, in).Result; got != want {
 			t.Errorf("%s %s got %v want %v", tool, path, got, want)
 		}
 	}
@@ -170,7 +171,7 @@ func TestStandingPermissions(t *testing.T) {
 		check(name, "", Review)
 	}
 	for _, name := range []string{"read_file", "write_file", "edit_file"} {
-		check(name, "note", Allow)
+		check(name, "note", Review)
 		for _, path := range []string{sibling + "/note", ".env", "alias", "alias.pem", "key.pem", "private/data", "rules", ".system_generated/log", "transcript_full.jsonl", "sub/transcript.jsonl"} {
 			check(name, path, Deny)
 		}
@@ -178,10 +179,30 @@ func TestStandingPermissions(t *testing.T) {
 			check(name, path, Review)
 		}
 	}
-	check("write_file", "new/sub/note", Allow)
+	check("write_file", "new/sub/note", Review)
+	if a := Check(home, home+"/bin/hook", c, in); a.Grant != SessionScratch {
+		t.Fatal(a)
+	}
+	for _, path := range []string{sibling + "/note", scratch + "/.system_generated/data", scratch + "/transcript.jsonl", scratch + "/alias"} {
+		extra, _ := json.Marshal(path)
+		for _, tool := range []string{"write_file", "update_steps", "unknown"} {
+			in.ToolCall = Call{Name: tool, Args: map[string]json.RawMessage{"Path": json.RawMessage(`"note"`), "DestinationFile": extra}}
+			if a := Check(home, home+"/bin/hook", c, in); a.Result != Deny || a.Grant != NoGrant {
+				t.Fatal(a)
+			}
+		}
+	}
+	check("read_file", home+"/work/note", Review)
+	if a := Check(home, home+"/bin/hook", c, in); a.Grant != WorkspaceRead {
+		t.Fatal(a)
+	}
+	check("read_file", "escape/note", Review)
+	if a := Check(home, home+"/bin/hook", c, in); a.Grant != NoGrant {
+		t.Fatal(a)
+	}
 	check("edit_file", home+"/work/note", Review)
 	in.ConversationID = "../bad"
-	check("write_file", "note", Review)
+	check("write_file", "note", Deny)
 	in.HookEventName = "PostToolUse"
 	check("update_steps", "", InvalidInput)
 }
@@ -200,7 +221,7 @@ func TestDeterministicPathFailure(t *testing.T) {
 	} {
 		in.ToolCall = Call{Name: "write_file", Args: map[string]json.RawMessage{"SourceFile": tc.second, "DestinationFile": tc.first}}
 		for range 32 {
-			if got := Check(home, home+"/hook", config.Config{}, in); got != tc.want {
+			if got := Check(home, home+"/hook", config.Config{}, in).Result; got != tc.want {
 				t.Fatalf("got %v want %v", got, tc.want)
 			}
 		}
@@ -228,8 +249,18 @@ func TestCommandDiagnostics(t *testing.T) {
 	} {
 		raw, _ := json.Marshal(tc.value)
 		in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: tc.tool, Args: map[string]json.RawMessage{tc.key: raw}}}
-		if got := Diagnose(home, home+"/hook", c, in); got != tc.want {
+		if got := Check(home, home+"/hook", c, in).Result; got != tc.want {
 			t.Errorf("%q: got %v want %v", tc.value, got, tc.want)
 		}
+	}
+}
+
+func TestDirectProtectionPrecedesAncestor(t *testing.T) {
+	home := t.TempDir()
+	var c config.Config
+	c.Policy.ProtectedPaths = []string{"~/.gemini/config"}
+	in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": json.RawMessage(`"rm -rf ~/.gemini/config"`)}}}
+	if a := Check(home, home+"/gate", c, in); a.Result != Deny {
+		t.Fatal(a)
 	}
 }

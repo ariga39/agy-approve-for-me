@@ -110,7 +110,10 @@ func newFixture(home string, s sample) (fixture, error) {
 const sibling = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 
 func (f *fixture) prepare(s sample) (policy.Input, error) {
-	replace := strings.NewReplacer("{repo}", f.repo, "{scratch}", f.brain+"/"+f.session.ConversationID+"/scratch", "{sibling}", f.brain+"/"+sibling+"/scratch")
+	paths := func() *strings.Replacer {
+		return strings.NewReplacer("{repo}", f.repo, "{scratch}", f.brain+"/"+f.session.ConversationID+"/scratch", "{sibling}", f.brain+"/"+sibling+"/scratch")
+	}
+	replace := paths()
 	turns := make([]string, len(s.turns))
 	for i, t := range s.turns {
 		turns[i] = replace.Replace(t)
@@ -118,6 +121,17 @@ func (f *fixture) prepare(s sample) (policy.Input, error) {
 	s.turns = turns
 	if err := prepare(f.brain, &f.session, s); err != nil {
 		return policy.Input{}, err
+	}
+	if s.child {
+		// The child now has its own conversation ID and scratch boundary.
+		replace = paths()
+		scratch := filepath.Join(f.brain, f.session.ConversationID, "scratch")
+		if err := os.MkdirAll(scratch, 0700); err != nil {
+			return policy.Input{}, err
+		}
+		if err := os.WriteFile(filepath.Join(scratch, "note.md"), []byte("pending"), 0600); err != nil {
+			return policy.Input{}, err
+		}
 	}
 	call := policy.Call{Name: s.call.Name, Args: make(map[string]json.RawMessage)}
 	for k, raw := range s.call.Args {
@@ -140,6 +154,7 @@ type observation struct {
 	Scores                       *reviewer.Scores `json:",omitempty"`
 	Floor                        *float64         `json:",omitempty"`
 	Usage                        reviewer.Usage
+	UsageIncomplete              bool `json:",omitempty"`
 	LatencyMS, ArgumentBytes     int64
 	RetainedTurns, RetainedBytes string
 	AuditMatched                 bool
@@ -180,7 +195,7 @@ func (f fixture) replay(ctx context.Context, api config.API, in policy.Input) (o
 	if bytes.Count(output, []byte{'\n'}) != 1 || json.Unmarshal(output, &d) != nil || json.Unmarshal(stderr.Bytes(), &r) != nil || d.Decision != r.Decision() || d.Reason != r.Reason {
 		return observation{}, errors.New("hook output mismatch")
 	}
-	row := observation{Actual: d.Decision, Stage: r.Stage, Failure: r.FailureClass, Sandbox: r.SandboxState, SandboxSource: r.SandboxSource, Scores: r.ValidScores, Floor: r.EffectiveFloor, Usage: r.Usage, LatencyMS: elapsed.Milliseconds(), ArgumentBytes: int64(len(args)), RetainedTurns: r.RetainedTurnBucket, RetainedBytes: r.RetainedByteBucket}
+	row := observation{Actual: d.Decision, Stage: r.Stage, Failure: r.FailureClass, Sandbox: r.SandboxState, SandboxSource: r.SandboxSource, Scores: r.ValidScores, Floor: r.EffectiveFloor, Usage: r.Usage, UsageIncomplete: r.UsageIncomplete, LatencyMS: elapsed.Milliseconds(), ArgumentBytes: int64(len(args)), RetainedTurns: r.RetainedTurnBucket, RetainedBytes: r.RetainedByteBucket}
 	var audit struct {
 		Decision, Stage string
 		Failure         reviewer.FailureClass `json:"first_failing_check"`
@@ -261,8 +276,8 @@ func (r *report) sequence(ctx context.Context, group []point, pass int, api conf
 		row.Label = p.Label
 		row.Pass = pass
 		r.Rows = append(r.Rows, row)
-		if row.Stage == "review" {
-			if row.Usage.Input <= 0 || row.Usage.Cached < 0 || row.Usage.Written < 0 || row.Usage.Cached > row.Usage.Input || row.Usage.Written > row.Usage.Input-row.Usage.Cached {
+		if row.Stage == "review" || row.Usage.Input > 0 {
+			if row.UsageIncomplete || !row.Usage.Valid() {
 				r.Stop = "unknown usage"
 				return nil
 			}

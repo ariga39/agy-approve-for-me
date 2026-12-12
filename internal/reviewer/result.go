@@ -1,17 +1,17 @@
 package reviewer
 
 import (
-	"context"
 	"encoding/json"
-	"time"
+	"slices"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/evidence"
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
-const PolicyVersion = "v1"
-const PromptVersion = "v1"
+const PolicyVersion = "v2"
+const PromptVersion = "v2"
 
 type FailureClass string
 
@@ -90,6 +90,7 @@ type Result struct {
 	ValidScores                            *Scores
 	EffectiveFloor                         *float64
 	Usage                                  Usage
+	UsageIncomplete                        bool `json:",omitempty"`
 	PolicyVersion, PromptVersion           string
 	RetainedTurnBucket, RetainedByteBucket string
 }
@@ -172,23 +173,48 @@ func (r *Result) historyBuckets(turns []transcript.Turn) {
 	}
 }
 
-// Evaluate shares routing and failure classification. The benchmark keeps
-// transcripts and sandbox settings in a disposable session home.
-func Evaluate(ctx context.Context, start time.Time, home, sessionHome, exe string, c config.Config, in policy.Input) Result {
+// Plan binds a single evaluation to the exact validated input files and targets.
+// Only Result may leave the process.
+type Plan struct {
+	Result     Result
+	assessment policy.Assessment
+	files      []evidence.FileEvidence
+	turns      []transcript.Turn
+}
+
+// A different target requires a new proposal, especially if sending the
+// original scratch contents would now violate the redaction boundary.
+func (p Plan) SameTarget(next Plan) bool {
+	return p.assessment.Grant == next.assessment.Grant && slices.Equal(p.assessment.Resolved, next.assessment.Resolved)
+}
+
+func (p Plan) SameEvidence(next Plan) bool {
+	return next.Result.FailureClass == "" && p.assessment.Result == next.assessment.Result &&
+		p.SameTarget(next) &&
+		slices.Equal(p.files, next.files) && p.Result.SandboxState == next.Result.SandboxState && p.Result.SandboxSource == next.Result.SandboxSource
+}
+
+func Prepare(home, exe string, c config.Config, in policy.Input) Plan {
+	p := Plan{assessment: policy.Check(home, exe, c, in), files: slices.Clone(c.Files)}
+	p.Result = p.prepare(home, c, in)
+	return p
+}
+
+func (p *Plan) prepare(home string, c config.Config, in policy.Input) Result {
 	const blocked = "Protected target or invalid tool call."
-	switch policy.Diagnose(home, exe, c, in) {
+	r := newResult(in.ToolCall)
+	switch p.assessment.Result {
 	case policy.Allow:
-		return newResult(in.ToolCall)
+		return r
 	case policy.InvalidInput:
-		return newResult(in.ToolCall).Deny(InvalidInput, blocked)
+		return r.Deny(InvalidInput, blocked)
 	case policy.DestructiveCommand:
-		return newResult(in.ToolCall).Deny(DestructiveCommand, blocked)
+		return r.Deny(DestructiveCommand, blocked)
 	case policy.Deny:
-		return newResult(in.ToolCall).Deny(ProtectedTarget, blocked)
+		return r.Deny(ProtectedTarget, blocked)
 	}
-	turns, err := transcript.Read(sessionHome, in.Session, c.Policy)
+	turns, err := transcript.ReadEvidence(home, in.Session, c.Policy, &p.files)
 	if err != nil {
-		r := newResult(in.ToolCall)
 		r.Stage = "history"
 		failure := HistoryInvalid
 		switch err {
@@ -199,8 +225,18 @@ func Evaluate(ctx context.Context, start time.Time, home, sessionHome, exe strin
 		}
 		return r.Deny(failure, "Incomplete conversation history.")
 	}
-	deadline := start.Add(time.Duration(min(c.API.TimeoutMs, 12000)) * time.Millisecond)
-	ctx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	return Review(ctx, sessionHome, c, in, turns)
+	p.turns = turns
+	r.Stage = "review"
+	r.historyBuckets(turns)
+	switch r.SandboxState {
+	case Invalid:
+		return r.Deny(InvalidSandboxFlag, "Invalid sandbox flag.")
+	case Omitted:
+		enabled, file := hostSandbox(home)
+		p.files = append(p.files, file)
+		if enabled {
+			r.SandboxState, r.SandboxSource = Sandboxed, HostDefault
+		}
+	}
+	return r
 }

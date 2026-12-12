@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/evidence"
 )
 
 type Session struct{ ConversationID, RootConversationID, TranscriptPath string }
@@ -35,8 +37,18 @@ func Log(brain, id string) string {
 }
 
 func Read(home string, s Session, p config.Policy) ([]Turn, error) {
+	var files []evidence.FileEvidence
+	return ReadEvidence(home, s, p, &files)
+}
+
+func ReadEvidence(home string, s Session, p config.Policy, files *[]evidence.FileEvidence) ([]Turn, error) {
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
 	if !ValidID(s.ConversationID) || s.TranscriptPath != Log(brain, s.ConversationID) {
+		return nil, ErrUntrusted
+	}
+	if info, err := os.Lstat(brain); err != nil {
+		return nil, ErrInvalid
+	} else if !info.IsDir() {
 		return nil, ErrUntrusted
 	}
 	canonical, e := filepath.EvalSymlinks(brain)
@@ -61,12 +73,16 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 		if resolved != path {
 			return ErrUntrusted
 		}
-		f, e := os.Open(path)
+		f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if e != nil {
 			return ErrInvalid
 		}
 		defer f.Close()
-		reader := bufio.NewReader(f)
+		stream, err := evidence.Start(f)
+		if err != nil {
+			return ErrUntrusted
+		}
+		reader := bufio.NewReader(stream)
 		for {
 			line, e := reader.ReadBytes('\n')
 			if e != nil && e != io.EOF {
@@ -86,6 +102,11 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 				}
 			}
 			if e == io.EOF {
+				file, err := stream.Finish()
+				if err != nil || file.Size == 0 {
+					return ErrInvalid
+				}
+				*files = append(*files, file)
 				return nil
 			}
 		}
@@ -109,6 +130,9 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 	}
 	return turns, nil
 }
+
+var relayOpen = regexp.MustCompile(`^<hc\b[^<>]*>`)
+var relayMarker = regexp.MustCompile(`</?hc\b`)
 
 func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	line = bytes.TrimSpace(line)
@@ -142,18 +166,29 @@ func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 		return nil, ErrInvalid
 	}
 	body = strings.TrimSpace(body)
-	if strings.HasPrefix(body, "<USER_REQUEST>") {
-		end := strings.LastIndex(body, "</USER_REQUEST>")
-		if end < len("<USER_REQUEST>") {
+	const open, close = "<USER_REQUEST>", "</USER_REQUEST>"
+	if strings.HasPrefix(body, open) {
+		if !strings.HasSuffix(body, close) {
 			return nil, ErrInvalid
 		}
-		body = strings.TrimSpace(body[len("<USER_REQUEST>"):end])
+		body = strings.TrimSpace(body[len(open) : len(body)-len(close)])
 	}
-	if body == "" {
+	if body == "" || strings.Contains(body, open) || strings.Contains(body, close) {
 		return nil, ErrInvalid
 	}
-	for _, r := range p.Relays {
-		if r.MatchString(body) {
+	if relayMarker.MatchString(body) {
+		opening := relayOpen.FindString(body)
+		inner, closed := strings.CutSuffix(body[len(opening):], "</hc>")
+		if opening == "" || !closed || relayMarker.MatchString(inner) {
+			return nil, ErrInvalid
+		}
+		return nil, nil
+	}
+	for _, pattern := range p.Relays {
+		if match := pattern.FindStringIndex(body); match != nil {
+			if match[0] != 0 || match[1] != len(body) {
+				return nil, ErrInvalid
+			}
 			return nil, nil
 		}
 	}
