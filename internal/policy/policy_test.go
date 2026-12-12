@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -425,4 +426,61 @@ func TestPathBoundaries(t *testing.T) {
 	}
 	c.Policy.ProtectedBasenames = []string{".env.example"}
 	check("read_file", ".env.example", "", Deny, NoGrant)
+}
+
+func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
+	home := t.TempDir()
+	for _, dir := range []string{"work/tree", "other"} {
+		if err := os.MkdirAll(home+"/"+dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := config.Config{Policy: config.Policy{ProtectedPaths: []string{"~/work/tree/key"}}}
+	in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{}}}
+	check := func(cmd string, want Result) PolicyOutcome {
+		t.Helper()
+		in.ToolCall.Args["CommandLine"], _ = json.Marshal(cmd)
+		got := Check(home, home+"/gate", c, in)
+		if got.Result != want {
+			t.Errorf("%q: got %v want %v", cmd, got.Result, want)
+		}
+		return got
+	}
+	for _, prefix := range []string{
+		"env -C work", "env -C=work", "env --chdir work", "env --chdir=work",
+		"sudo -D work", "sudo -D=work", "sudo --chdir work", "sudo --chdir=work",
+		"sudo --user=guest -D " + home + "/work", "env --unset=FOO --chdir=work",
+		"timeout --signal=TERM 5 env -C work", "sudo -D work env -C .",
+	} {
+		check(prefix+" rm -rf tree", DestructiveCommand)
+		check(prefix+" mv tree gone", DestructiveCommand)
+		check(prefix+" cat tree/key", Deny)
+		check(prefix+" pwd; rm -rf tree", Review)
+	}
+	for _, wrapper := range []string{"sudo", "env", "timeout 5", "gtimeout 5", "doas", "nice", "nohup", "time", "xargs", "command", "builtin", "exec", "{"} {
+		check(wrapper+" -X arg rm -rf work/tree", DestructiveCommand)
+		check(wrapper+" arg mv work/tree gone", DestructiveCommand)
+		check(wrapper+" -X arg mkfs.ext4 /dev/sda", DestructiveCommand)
+	}
+	check("sudo -X echo rm -rf work/tree", DestructiveCommand)
+	check("env -C work sudo -X arg /bin/rm -rf tree", DestructiveCommand)
+	check("sudo -X arg dd if=/dev/zero of=/dev/rdisk0", DestructiveCommand)
+	check("echo rm -rf work/tree", Review)
+	check("rg mkfs", Review)
+	check("git commit -m 'rm -rf work/tree'", Review)
+	link := home + "/link"
+	if err := os.Symlink("work", link); err != nil {
+		t.Fatal(err)
+	}
+	before := check("env --chdir=link pwd", Review)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other", link); err != nil {
+		t.Fatal(err)
+	}
+	after := check("env --chdir=link pwd", Review)
+	if slices.Equal(before.Targets, after.Targets) {
+		t.Fatal("wrapper cwd retargeting lost")
+	}
 }

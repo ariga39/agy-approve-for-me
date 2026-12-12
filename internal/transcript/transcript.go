@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/evidence"
@@ -191,38 +193,72 @@ func requestText(body string) (string, error) {
 	return body, nil
 }
 
-// Remove only complete relay spans. A second opener before the close or
-// a stray close after it makes the boundary of peer text ambiguous.
-func stripRelays(body string) (string, error) {
-	var human strings.Builder
+// A bare mention is prose only when the whole turn is free of relay
+// attributes and closing tags. Never mix the literal and relay grammars.
+func bareMentions(body string) bool {
 	for {
 		loc := relayMarker.FindStringIndex(body)
 		if loc == nil {
-			break
+			return true
 		}
 		prefix := body[:loc[0]]
-		body = body[loc[0]:]
-		open := relayOpen.FindString(body)
-		inner, rest, closed := strings.Cut(body[len(open):], "</hc>")
-		if !closed && human.Len() == 0 && strings.TrimSpace(prefix[strings.LastIndexByte(prefix, '\n')+1:]) != "" && open == "<hc>" && !relayMarker.MatchString(inner) {
-			// An isolated literal tag in human prose, e.g. "describe <hc>".
-			body = prefix + body
-			break
+		if strings.TrimSpace(prefix[strings.LastIndexByte(prefix, '\n')+1:]) == "" {
+			return false
 		}
+		rest, ok := strings.CutPrefix(body[loc[0]:], "<hc>")
+		if !ok {
+			return false
+		}
+		r, _ := utf8.DecodeRuneInString(rest)
+		if rest != "" && !unicode.IsSpace(r) && !unicode.IsPunct(r) && r != '\x60' {
+			return false
+		}
+		body = rest
+	}
+}
+
+// Consume one uninterrupted relay block. After human text resumes, even
+// a balanced second span could be a peer's forged close and reopen.
+func stripRelays(body string) (string, error) {
+	if ambiguousEnvelope.MatchString(body) {
+		return "", ErrInvalid
+	}
+	loc := relayMarker.FindStringIndex(body)
+	if loc == nil || !strings.Contains(body, "</hc") && bareMentions(body) {
+		return body, nil
+	}
+
+	prefix, tail := body[:loc[0]], body[loc[0]:]
+	leading := prefix == ""
+	if !leading && strings.TrimSpace(prefix[strings.LastIndexByte(prefix, '\n')+1:]) != "" {
+		// Native notifications can attach directly to the end of prose.
+		// Only accept a single attributed span ending the entire turn.
+		last, _ := utf8.DecodeLastRuneInString(prefix)
+		if unicode.IsSpace(last) || !strings.HasPrefix(tail, `<hc from="`) || !strings.HasSuffix(tail, "</hc>") || strings.Contains(tail, "\n") {
+			return "", ErrInvalid
+		}
+	}
+	for {
+		open := relayOpen.FindString(tail)
+		inner, rest, closed := strings.Cut(tail[len(open):], "</hc>")
 		if open == "" || !closed || relayMarker.MatchString(inner) {
 			return "", ErrInvalid
 		}
-		human.WriteString(strings.TrimRight(prefix, " \t"))
-		human.WriteByte(' ')
-		body = strings.TrimLeft(rest, " \t")
+		if !leading {
+			line, _, _ := strings.Cut(rest, "\n")
+			if strings.TrimSpace(line) != "" {
+				return "", ErrInvalid
+			}
+		}
+		tail = strings.TrimSpace(rest)
+		if !strings.HasPrefix(tail, "<hc") {
+			break
+		}
 	}
-	human.WriteString(body)
-	text := strings.TrimSpace(human.String())
-	// Removing a leading relay may expose a trailer at the start of a line.
-	if ambiguousEnvelope.MatchString(text) {
+	if relayMarker.MatchString(tail) || ambiguousEnvelope.MatchString(tail) {
 		return "", ErrInvalid
 	}
-	return text, nil
+	return strings.TrimSpace(strings.TrimSpace(prefix) + "\n" + tail), nil
 }
 
 func contentText(raw json.RawMessage) (string, error) {

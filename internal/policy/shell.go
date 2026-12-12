@@ -13,13 +13,14 @@ var shellToken = regexp.MustCompile(`&&|\|\||[0-9]*[<>]+&?|[;|&\n\x60()]|(?:[^\s
 var redirect = regexp.MustCompile(`^[0-9]*[<>]+&?$`)
 var unquote = strings.NewReplacer("'", "", "\"", "")
 
+// Capture even a cwd with no literal operands (for example, pwd).
+func (a *PolicyOutcome) trackDir(dir string) {
+	real, _ := resolve(dir)
+	a.Targets = append(a.Targets, real)
+}
+
 func (a *PolicyOutcome) blockedCommand(cmd, home, cwd string, blocked pathCheck) Result {
-	// Capture even a cwd with no literal operands (for example, pwd).
-	trackDir := func(dir string) {
-		real, _ := resolve(dir)
-		a.Targets = append(a.Targets, real)
-	}
-	trackDir(cwd)
+	a.trackDir(cwd)
 	var stack, words []string
 	comment, redirected := false, false
 	for _, token := range shellToken.FindAllString(cmd+"\n", -1) {
@@ -62,7 +63,7 @@ func (a *PolicyOutcome) blockedCommand(cmd, home, cwd string, blocked pathCheck)
 			}
 			if words[0] == "cd" && token != "|" && token != "&" && token != "||" {
 				cwd = changeDir(home, cwd, words[1:])
-				trackDir(cwd)
+				a.trackDir(cwd)
 			}
 			words = words[:0]
 		}
@@ -106,15 +107,17 @@ func changeDir(home, cwd string, args []string) string {
 var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*=`)
 
 var wrapperValues = map[string][]string{
-	"sudo": {"-u", "-g", "-h", "-p", "-C", "--user", "--group"},
+	"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "--chdir", "--user", "--group"},
 	"env":  {"-u", "--unset", "-C", "--chdir"},
 	"doas": {"-u"}, "xargs": {"-I", "-n", "-P"}, "nice": {"-n", "--adjustment"}, "exec": {"-a"},
 	"time":    {"-f", "--format", "-o", "--output"},
 	"timeout": {"-k", "--kill-after", "-s", "--signal"},
 }
 
-// Find the executable after literal assignments and command wrappers.
-func commandIndex(words []string) int {
+// An unknown wrapper option may take a value. In that case, or when
+// the first positional word is ambiguous, inspect later utilities too.
+func commandPosition(words []string, chdir func(string)) (int, bool) {
+	wrapped, unknown := false, false
 	i := 0
 	for i < len(words) {
 		if assignment.MatchString(words[i]) {
@@ -127,29 +130,55 @@ func commandIndex(words []string) int {
 		}
 		switch wrapper {
 		case "{", "timeout", "sudo", "env", "command", "exec", "nohup", "time", "doas", "nice", "xargs", "builtin", "if", "then", "else", "do", "while", "!":
+			wrapped = true
+		case "rg", "grep", "git", "echo":
+			return i, unknown
+		default:
+			return i, wrapped
+		}
+		i++
+		for i < len(words) && strings.HasPrefix(words[i], "-") {
+			opt, value, attached := strings.Cut(words[i], "=")
 			i++
-			for i < len(words) && strings.HasPrefix(words[i], "-") {
-				opt := words[i]
-				i++
-				if opt == "--" {
+			if opt == "--" {
+				break
+			}
+			if !slices.Contains(wrapperValues[wrapper], opt) {
+				unknown = true
+				continue
+			}
+			if !attached {
+				if i == len(words) {
 					break
 				}
-				if i < len(words) && slices.Contains(wrapperValues[wrapper], opt) {
-					i++
-				}
-			}
-			if wrapper == "timeout" && i < len(words) {
+				value = words[i]
 				i++
-			} // duration
-		default:
-			return i
+			}
+			if opt == "--chdir" || wrapper == "env" && opt == "-C" || wrapper == "sudo" && opt == "-D" {
+				chdir(value)
+			}
+		}
+		if wrapper == "timeout" && i < len(words) {
+			i++ // duration
 		}
 	}
-	return i
+	return i, wrapped
 }
 
 func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked pathCheck) Result {
-	start := commandIndex(words)
+	// Wrapper chdir affects only this command, never the enclosing shell.
+	original := cwd
+	denied := false
+	start, scan := commandPosition(words, func(dir string) {
+		cwd = absolute(home, cwd, dir)
+		a.trackDir(cwd)
+		if blocked(cwd, literalWord) != Review {
+			denied = true
+		}
+	})
+	if denied {
+		return Deny
+	}
 	var name string
 	var args []string
 	if start < len(words) {
@@ -168,9 +197,6 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 		case "eval":
 			return a.blockedCommand(strings.Join(args, " "), home, cwd, blocked)
 		}
-		if catastrophic.MatchString(name + " " + strings.Join(args, " ")) {
-			return DestructiveCommand
-		}
 	}
 	for i, word := range words {
 		// Only skip unambiguous data positions. Redirects always have effects.
@@ -181,6 +207,10 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 			if name == "git" && len(args) >= 3 && args[0] == "commit" && i == start+3 && (args[1] == "-m" || args[1] == "--message") {
 				continue
 			}
+		}
+		dir := cwd
+		if i < start {
+			dir = original
 		}
 		parts := separators.Split(word, -1)
 		if len(parts) > 1 {
@@ -193,16 +223,31 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 			parts = append(parts, word[2:])
 		}
 		for _, part := range parts {
-			if part != "" && !strings.HasPrefix(part, "-") && !strings.Contains(part, "://") && blocked(absolute(home, cwd, part), literalWord) != Review {
+			if part != "" && !strings.HasPrefix(part, "-") && !strings.Contains(part, "://") && blocked(absolute(home, dir, part), literalWord) != Review {
 				return Deny
 			}
 		}
 	}
-	switch name {
-	case "rm":
-		return blockedRemoval(args, home, cwd, blocked)
-	case "mv":
-		return blockedMove(args, home, cwd, blocked)
+	for i := start; i < len(words); i++ {
+		cmd := filepath.Base(words[i])
+		operands := words[i+1:]
+		// Avoid rebuilding a long command tail for every ordinary argument.
+		lower := strings.ToLower(cmd)
+		if strings.HasPrefix(lower, "mkfs") || strings.HasPrefix(lower, "dd") || strings.HasPrefix(lower, "rm") {
+			if catastrophic.MatchString(cmd + " " + strings.Join(operands, " ")) {
+				return DestructiveCommand
+			}
+		}
+		result := Review
+		switch cmd {
+		case "rm":
+			result = blockedRemoval(operands, home, cwd, blocked)
+		case "mv":
+			result = blockedMove(operands, home, cwd, blocked)
+		}
+		if result != Review || !scan {
+			return result
+		}
 	}
 	return Review
 }
