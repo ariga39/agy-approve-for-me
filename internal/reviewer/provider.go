@@ -58,6 +58,8 @@ type ProviderOutcome struct {
 
 func providerFor(name string) Provider {
 	switch name {
+	case config.GoogleDecisions:
+		return googleDecisions{}
 	case config.OpenAIDecisions:
 		return openaiDecisions{}
 	case config.OpenRouterDecisions:
@@ -89,12 +91,17 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 	if err != nil {
 		return ProviderOutcome{Failure: InvalidConfig}
 	}
-	req.Header.Set("Authorization", "Bearer "+api.APIKey)
+	if api.ProviderName() == config.GoogleDecisions {
+		req.Header.Set("x-goog-api-key", api.APIKey)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+api.APIKey)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if !canDispatch(ctx, time.Now(), latestStart) {
 		return ProviderOutcome{Failure: ReviewerDeadline}
 	}
 	out := ProviderOutcome{Sent: true, Accounting: unknownUsage}
+	out.Usage.CacheUnknown = api.ProviderName() == config.GoogleDecisions
 	resp, err := client.Do(req)
 	if err != nil {
 		out.Failure = transportFailure(ctx, err)
@@ -123,14 +130,19 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 		return out
 	}
 	var envelope struct {
-		Usage json.RawMessage
-		Error json.RawMessage
+		Usage   json.RawMessage
+		Error   json.RawMessage
+		Refusal json.RawMessage
 	}
 	if json.Unmarshal(data, &envelope) != nil {
 		out.Failure = ReviewerInvalidResponse
 		return out
 	}
-	if strictjson.CheckFields(data, strictjson.Fields{"usage": usageFields}) == nil {
+	billingFields := usageFields
+	if api.ProviderName() == config.GoogleDecisions {
+		billingFields = strictjson.Fields{"total_input_tokens": {}, "total_output_tokens": {}}
+	}
+	if strictjson.CheckFields(data, strictjson.Fields{"usage": billingFields}) == nil {
 		out.Accounting = price(api, envelope.Usage)
 	}
 	if !timely {
@@ -138,6 +150,10 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 		return out
 	}
 	if envelope.Error != nil && string(envelope.Error) != "null" {
+		out.Failure = ReviewerInvalidResponse
+		return out
+	}
+	if api.ProviderName() == config.GoogleDecisions && envelope.Refusal != nil && string(envelope.Refusal) != "null" {
 		out.Failure = ReviewerInvalidResponse
 		return out
 	}
@@ -157,13 +173,16 @@ var usageFields = strictjson.Fields{
 // Only fields actually read by the selected adapter have wire semantics.
 func envelopeFields(provider string) strictjson.Fields {
 	fields := strictjson.Fields{"error": {}}
+	if provider == config.GoogleDecisions {
+		fields["refusal"] = strictjson.Fields{}
+	}
 	switch provider {
 	case config.OpenAIResponses:
 		part := strictjson.Fields{"type": {}, "text": {}, "refusal": {}}
 		fields["status"] = strictjson.Fields{}
 		fields["incomplete_details"] = strictjson.Fields{}
 		fields["output"] = strictjson.Fields{"type": {}, "role": {}, "status": {}, "content": part, "summary": part}
-	case config.OpenRouterDecisions:
+	case config.OpenRouterDecisions, config.GoogleDecisions:
 		fields["answers"] = strictjson.Fields{"*": {"type": {}, "noul": {}, "score": {}, "choice": {}, "refusal": {}, "probability": {}}}
 	default:
 		fields["answers"] = strictjson.Fields{"name": {}, "type": {}, "choice": {}, "score": {}, "probability": {}}

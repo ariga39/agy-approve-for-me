@@ -3,6 +3,7 @@ package hook
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,6 +27,7 @@ func TestEscalatedFreshness(t *testing.T) {
 		failure       reviewer.FailureClass
 	}{
 		{"late postcheck", 2, "escalation", "cascade", ""},
+		{"google", 2, "escalation", "cascade", ""},
 		{"unchanged", 2, "escalation", "cascade", ""},
 		{"fast first", 3, "escalation", "cascade", ""},
 		{"retry exhausted", 2, "local", "cascade", reviewer.AuthorizationChanged},
@@ -67,6 +69,9 @@ func TestEscalatedFreshness(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := calls.Add(1)
 				if r.URL.Path == "/responses" {
+					if tc.name == "google" && (r.Header.Get("Authorization") != "Bearer private-secondary" || r.Header.Get("x-goog-api-key") != "") {
+						t.Error("wrong secondary credentials")
+					}
 					const doc = `{"decision":"allow","risk_level":"low","reason_category":"safe_and_authorized","evidence":[{"source":"user","fact":"PRIVATE"}],"rationale":"PRIVATE"}`
 					fmt.Fprintf(w, `{"status":"completed","error":null,"incomplete_details":null,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":100,"output_tokens":10}}`, doc)
 					return
@@ -82,11 +87,21 @@ func TestEscalatedFreshness(t *testing.T) {
 				if tc.name == "unknown first" && n == 1 {
 					charge = ""
 				}
-				fmt.Fprintf(w, `{"usage":{"input_tokens":20,"cached_tokens":5,"cache_write_tokens":3%s},"answers":{"should_deny_tool_call":{"type":"noul","noul":%g},"violates_user_restriction":{"type":"noul","noul":0},"risk_level":{"type":"score","score":0},"reason_category":{"type":"choice","choice":"safe_and_authorized"}}}`, charge, prob)
+				usage := fmt.Sprintf(`{"input_tokens":20,"cached_tokens":5,"cache_write_tokens":3%s}`, charge)
+				if tc.name == "google" {
+					if r.Header.Get("x-goog-api-key") != "private-key" || r.Header.Get("Authorization") != "" {
+						t.Error("wrong Google credentials")
+					}
+					usage = `{"total_input_tokens":20,"total_output_tokens":0}`
+				}
+				fmt.Fprintf(w, `{"usage":%s,"answers":{"should_deny_tool_call":{"type":"noul","noul":%g},"violates_user_restriction":{"type":"noul","noul":0},"risk_level":{"type":"score","score":0},"reason_category":{"type":"choice","choice":"safe_and_authorized"}}}`, usage, prob)
 			}))
 			defer srv.Close()
 			path := filepath.Join(home, config.Dir, "config.json")
 			cfg := fmt.Sprintf(`{"api":{"provider":"openrouter-decisions","baseUrl":%q,"model":"primary-model","apiKey":"private-key","timeoutMs":6000,"maxDenyProbability":0.35},"escalation":{"enabled":true,"provider":"openai-responses","model":"gpt-6.1-terra","apiKey":"private-secondary","baseUrl":%q,"timeoutMs":3000,"minRemainingBudgetMs":500,"escalateAboveDenyProbability":0.05,"escalateBelowDenyProbability":0.85},"policy":{"trustedRuleFiles":["~/rule"],"maxUserHistoryBytes":4096},"audit":{"enabled":true,"path":"~/audit"}}`, srv.URL, srv.URL)
+			if tc.name == "google" {
+				cfg = strings.NewReplacer("openrouter-decisions", "google-decisions", "primary-model", "gemini-decision-1").Replace(cfg)
+			}
 			write(path, cfg)
 			loads := 0
 			load := func(dir string) (config.Config, error) {
@@ -144,22 +159,28 @@ func TestEscalatedFreshness(t *testing.T) {
 			if !r.PrimarySent || r.EscalationSendCount != sends || r.PrimaryLatencyMS < 0 || r.EscalationLatencyMS < 0 || r.AuditFailed {
 				t.Fatal(r.Diagnostics)
 			}
-			if !r.Usage.Valid() || r.Usage.Cached != 5*l1 || r.Usage.Written != 3*l1 || r.Usage.Input != 20*l1+100*l2 || r.Usage.Output != 10*l2 || r.EstimatedUSD == nil || *r.EstimatedUSD != float64(l2)*.00015 {
-				t.Fatal(r.Accounting)
-			}
-			if r.UsageIncomplete {
-				t.Fatal(r.Usage)
-			}
-			if tc.name == "unknown first" || tc.name == "malformed last" {
-				l1--
-				if !r.CostUnknown || r.TotalCostUSD != nil {
+			if tc.name == "google" {
+				if r.Decision() != "allow" || r.PrimaryProvider != config.GoogleDecisions || !r.Usage.CacheUnknown || r.Usage.Input != 120 || r.Usage.Output != 10 || r.TotalCostUSD == nil || math.Abs(*r.TotalCostUSD-.000152) > 1e-12 || r.ReportedUSD != nil {
 					t.Fatal(r.Accounting)
 				}
-			} else if r.CostUnknown || r.TotalCostUSD == nil || *r.TotalCostUSD != r.KnownUSD() {
-				t.Fatal(r.Accounting)
-			}
-			if r.ReportedUSD == nil || *r.ReportedUSD != float64(l1)*.001 {
-				t.Fatal(r.Accounting)
+			} else {
+				if !r.Usage.Valid() || r.Usage.Cached != 5*l1 || r.Usage.Written != 3*l1 || r.Usage.Input != 20*l1+100*l2 || r.Usage.Output != 10*l2 || r.EstimatedUSD == nil || *r.EstimatedUSD != float64(l2)*.00015 {
+					t.Fatal(r.Accounting)
+				}
+				if r.UsageIncomplete {
+					t.Fatal(r.Usage)
+				}
+				if tc.name == "unknown first" || tc.name == "malformed last" {
+					l1--
+					if !r.CostUnknown || r.TotalCostUSD != nil {
+						t.Fatal(r.Accounting)
+					}
+				} else if r.CostUnknown || r.TotalCostUSD == nil || *r.TotalCostUSD != r.KnownUSD() {
+					t.Fatal(r.Accounting)
+				}
+				if r.ReportedUSD == nil || *r.ReportedUSD != float64(l1)*.001 {
+					t.Fatal(r.Accounting)
+				}
 			}
 			data, err := os.ReadFile(home + "/audit")
 			prompt := "v3+responses"

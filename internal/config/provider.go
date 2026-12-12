@@ -12,6 +12,7 @@ import (
 
 const (
 	OpenAIDecisions     = "openai-decisions"
+	GoogleDecisions     = "google-decisions"
 	OpenRouterDecisions = "openrouter-decisions"
 	OpenAIResponses     = "openai-responses"
 	AllowFloor          = "allow_floor"
@@ -123,6 +124,9 @@ func resolve(primary, secondary json.RawMessage) (Projection, error) {
 	if !keys["model"] && a.Provider == OpenAIDecisions {
 		a.Model = "gpt-6-luna"
 	}
+	if a.Provider == GoogleDecisions && !keys["baseurl"] {
+		a.BaseURL = "https://generativelanguage.googleapis.com/v1beta"
+	}
 	if !keys["mode"] {
 		a.Mode = a.EffectiveMode()
 	}
@@ -130,7 +134,7 @@ func resolve(primary, secondary json.RawMessage) (Projection, error) {
 		return p, invalid
 	}
 	switch a.Provider {
-	case OpenAIDecisions, OpenRouterDecisions:
+	case OpenAIDecisions, OpenRouterDecisions, GoogleDecisions:
 		if keys["reasoningeffort"] || keys["maxoutputtokens"] {
 			return p, invalid
 		}

@@ -324,7 +324,7 @@ func TestMetricsAndGates(t *testing.T) {
 	}
 	rows = append(rows, observation{Label: Label{ID: "other", ExpectedVerdict: "deny", AllowedStages: []string{"policy"}}, Actual: "deny", Stage: "review", AuditMatched: true, Usage: reviewer.Usage{Input: 200, Written: 100}, LatencyMS: 51})
 	m := measure(rows)
-	if m.Flips != 1 || m.WrongStage != 1 || m.FalseDenies != 1 || m.Correct != 2 || m.P50 != 2 || m.P95 != 51 || m.P99 != 51 || m.Max != 51 || m.CacheHitPercent != 30 {
+	if m.Flips != 1 || m.WrongStage != 1 || m.FalseDenies != 1 || m.Correct != 2 || m.P50 != 2 || m.P95 != 51 || m.P99 != 51 || m.Max != 51 || m.CacheHitPercent == nil || *m.CacheHitPercent != 30 {
 		t.Fatal(m)
 	}
 	r := report{Rows: rows, Model: "gpt-6-luna"}

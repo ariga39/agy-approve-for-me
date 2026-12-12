@@ -7,9 +7,15 @@ import (
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 )
 
-type openrouterDecisions struct{}
+type openrouterDecisions struct{ keyedDecisions }
+type keyedDecisions struct{}
 
 func (openrouterDecisions) request(api config.API, p proposal) (string, any) {
+	qs := keyedQuestions(p, map[string]string{"true": "Yes", "false": "No"})
+	return "/decisions", map[string]any{"model": api.Model, "state": decisionsInput(api, p.state()), "questions": qs}
+}
+
+func keyedQuestions(p proposal, predicate map[string]string) map[string]any {
 	qs := map[string]any{}
 	for _, q := range p.questions {
 		kind := q["type"].(string)
@@ -17,7 +23,7 @@ func (openrouterDecisions) request(api config.API, p proposal) (string, any) {
 		switch kind {
 		case "predicate":
 			kind = "noul"
-			criteria = map[string]string{"true": "Yes", "false": "No"}
+			criteria = predicate
 		case "score":
 			var levels []string
 			for _, l := range q["levels"].([]map[string]string) {
@@ -33,10 +39,10 @@ func (openrouterDecisions) request(api config.API, p proposal) (string, any) {
 		}
 		qs[q["name"].(string)] = map[string]any{"type": kind, "criteria": criteria, "instructions": q["instructions"]}
 	}
-	return "/decisions", map[string]any{"model": api.Model, "state": decisionsInput(api, p.state()), "questions": qs}
+	return qs
 }
 
-func (openrouterDecisions) decode(api config.API, data []byte) ProviderOutcome {
+func (keyedDecisions) decode(api config.API, data []byte) ProviderOutcome {
 	var result struct {
 		Answers map[string]map[string]json.RawMessage
 	}
