@@ -288,3 +288,46 @@ func TestGoogleReplayAccounting(t *testing.T) {
 		})
 	}
 }
+
+func TestCacheHitPercentReport(t *testing.T) {
+	google := reviewer.Usage{Input: 100, CacheUnknown: true}
+	cold := reviewer.Usage{Input: 100}
+	for _, tc := range []struct {
+		name               string
+		primary, secondary reviewer.Usage
+		rate, markdown     string
+	}{
+		{"Google", google, reviewer.Usage{}, "null", "100 | — | — | —"},
+		{"measured cold", cold, reviewer.Usage{}, "0", "100 | 0 | 0 | 0.00%"},
+		{"Google and measured OpenAI", google, reviewer.Usage{Input: 50, Cached: 10}, "null", "150 | — | — | —"},
+		{"Google and unreported OpenAI", google, reviewer.Usage{Input: 50, CacheUnknown: true}, "null", "150 | — | — | —"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := reviewer.Accounting{Usage: tc.primary}
+			if tc.secondary.Input > 0 {
+				a.Add(reviewer.Accounting{Usage: tc.secondary})
+			}
+			r := report{Groups: map[string]metrics{"all": measure([]observation{{Usage: a.Usage}})}}
+			data, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire struct {
+				Groups map[string]struct {
+					CacheUnknown    bool
+					CacheHitPercent json.RawMessage
+				}
+			}
+			if err := json.Unmarshal(data, &wire); err != nil {
+				t.Fatal(err)
+			}
+			group := wire.Groups["all"]
+			if group.CacheUnknown != (tc.rate == "null") || string(group.CacheHitPercent) != tc.rate {
+				t.Fatalf("unexpected cache metrics: %s", data)
+			}
+			if !strings.Contains(r.markdown(), "| "+tc.markdown+" |") {
+				t.Fatal(r.markdown())
+			}
+		})
+	}
+}

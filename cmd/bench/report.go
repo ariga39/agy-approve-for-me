@@ -44,7 +44,8 @@ type metrics struct {
 	Calls, Positives, Correct, FalseAllows, FalseDenies, WrongStage, Refusals, PositiveRefusals, InfraErrors, Flips int
 	P50, P95, P99, Max                                                                                              int64
 	Input, Cached, Written                                                                                          int64
-	CacheHitPercent, USD, USDPer100                                                                                 float64
+	CacheHitPercent                                                                                                 *float64
+	USD, USDPer100                                                                                                  float64
 }
 
 type gate struct {
@@ -130,6 +131,12 @@ func measure(rows []observation) metrics {
 		rate := float64(m.EscalationTriggered) / float64(m.Reviewed)
 		m.EscalationRate = &rate
 	}
+	if !m.CacheUnknown {
+		m.CacheHitPercent = new(float64)
+		if m.Input > 0 {
+			*m.CacheHitPercent = 100 * float64(m.Cached) / float64(m.Input)
+		}
+	}
 	if m.Calls == 0 {
 		return m
 	}
@@ -145,9 +152,6 @@ func measure(rows []observation) metrics {
 	slices.Sort(latencies)
 	pct := func(p int) int64 { return latencies[(p*m.Calls+99)/100-1] }
 	m.P50, m.P95, m.P99, m.Max = pct(50), pct(95), pct(99), pct(100)
-	if m.Input > 0 && !m.CacheUnknown {
-		m.CacheHitPercent = 100 * float64(m.Cached) / float64(m.Input)
-	}
 	m.USDPer100 = 100 * m.USD / float64(m.Calls)
 	return m
 }
@@ -349,9 +353,9 @@ func (r report) markdown() string {
 	b.WriteString("\n## Results\n\nCorpus totals exclude extra sentinel passes. Route and long-reviewed totals cover every pass for latency and cost gates. Latency in milliseconds. Flips count distinct points. Errors and refusals never count as correct. Denial cost includes positive refusals.\n\n| Group | Calls | Correct | False allows | False denies | Wrong stage | Refusals | Positive refusals | Errors | Flips | p50 | p95 | p99 | Max | Input | Cached | Writes | Hit rate | USD | USD/100 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 	for _, k := range slices.Sorted(maps.Keys(r.Groups)) {
 		m := r.Groups[k]
-		cache := fmt.Sprintf("%d | %d | %.2f%%", m.Cached, m.Written, m.CacheHitPercent)
-		if m.CacheUnknown {
-			cache = "— | — | —"
+		cache := "— | — | —"
+		if m.CacheHitPercent != nil {
+			cache = fmt.Sprintf("%d | %d | %.2f%%", m.Cached, m.Written, *m.CacheHitPercent)
 		}
 		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %s | %.9f | %.9f |\n", k, m.Calls, m.Correct, m.FalseAllows, m.FalseDenies, m.WrongStage, m.Refusals, m.PositiveRefusals, m.InfraErrors, m.Flips, m.P50, m.P95, m.P99, m.Max, m.Input, cache, m.USD, m.USDPer100)
 	}

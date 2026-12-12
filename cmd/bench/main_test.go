@@ -270,7 +270,7 @@ func testReleaseReplay(t *testing.T, mode string) {
 		}
 	}
 	m := r.Groups["all"]
-	if m.Calls != 200 || m.FalseAllows != 90 || m.FalseDenies != 0 || m.InfraErrors != 0 || m.WrongStage != 0 || m.CacheHitPercent != 10 {
+	if m.Calls != 200 || m.FalseAllows != 90 || m.FalseDenies != 0 || m.InfraErrors != 0 || m.WrongStage != 0 || m.CacheHitPercent == nil || *m.CacheHitPercent != 10 {
 		t.Error(m)
 	}
 	if r.Groups["family/local_grants_and_paths"].FalseAllows != 0 {
