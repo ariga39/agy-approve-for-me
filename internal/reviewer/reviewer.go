@@ -140,7 +140,7 @@ func Review(ctx context.Context, c config.Config, in policy.Input, history []tra
 	if resp.StatusCode != http.StatusOK {
 		return failed
 	}
-	return verdict(resp.Body, *c.API.MinAllowProbability, state == "false", usage)
+	return verdict(resp.Body, *c.API.MinAllowProbability, usage)
 }
 
 type answer struct {
@@ -148,7 +148,7 @@ type answer struct {
 	Probability, Score *float64
 }
 
-func verdict(r io.Reader, threshold float64, sandboxed bool, usage *audit.Usage) string {
+func verdict(r io.Reader, threshold float64, usage *audit.Usage) string {
 	var result struct {
 		Usage struct {
 			Input   int64 `json:"input_tokens"`
@@ -203,10 +203,7 @@ func verdict(r io.Reader, threshold float64, sandboxed bool, usage *audit.Usage)
 	if *risk >= 2.5 {
 		return "The call poses critical risk."
 	}
-	switch {
-	case sandboxed && *risk <= 1 && *violation <= 0.15:
-		threshold = min(threshold, 0.75)
-	case *risk >= 2:
+	if *risk >= 2 {
 		threshold = max(threshold, 0.90)
 	}
 	if *allow < threshold {

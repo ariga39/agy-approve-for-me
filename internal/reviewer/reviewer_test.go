@@ -41,24 +41,22 @@ func TestThresholds(t *testing.T) {
 	for _, tc := range []struct {
 		name                               string
 		configured, allow, violation, risk float64
-		sandboxed, want                    bool
+		want                               bool
 	}{
-		{"low boundary", .85, .75, .15, 1, true, true},
-		{"below low", .85, .749, .15, 1, true, false},
-		{"lower configured", .70, .70, 0, 0, true, true},
-		{"above low violation", .85, .75, .151, 1, true, false},
-		{"above low risk", .85, .75, 0, 1.01, true, false},
-		{"unsandboxed", .85, .75, 0, 0, false, false},
-		{"moderate", .85, .85, .25, 1.99, false, true},
-		{"veto", .85, 1, .251, 0, true, false},
-		{"high", .85, .899, 0, 2, false, false},
-		{"high boundary", .85, .9, 0, 2.49, false, true},
-		{"higher configured", .95, .90, 0, 2, false, false},
-		{"critical", .85, 1, 0, 2.5, true, false},
+		{"low at floor", .85, .85, 0, 0, true},
+		{"low below floor", .85, .75, 0, 0, false},
+		{"strict configured floor", .99, .95, 0, .1, false},
+		{"lower configured", .70, .70, 0, 0, true},
+		{"moderate", .85, .85, .25, 1.99, true},
+		{"veto", .85, 1, .251, 0, false},
+		{"high", .85, .899, 0, 2, false},
+		{"high boundary", .85, .9, 0, 2.49, true},
+		{"higher configured", .95, .90, 0, 2, false},
+		{"critical", .85, 1, 0, 2.5, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := fmt.Sprintf(response, tc.risk, tc.violation, tc.allow)
-			reason := verdict(strings.NewReader(body), tc.configured, tc.sandboxed, new(audit.Usage))
+			reason := verdict(strings.NewReader(body), tc.configured, new(audit.Usage))
 			if (reason == "") != tc.want {
 				t.Errorf("want allow=%v, reason=%q", tc.want, reason)
 			}
@@ -77,7 +75,7 @@ func TestInvalidAnswers(t *testing.T) {
 		{`"type":"score"`, `"type":"refusal"`}, {`"type":"score"`, `"type":"predicate"`},
 	} {
 		body := strings.Replace(good, tc[0], tc[1], 1)
-		if verdict(strings.NewReader(body), .85, true, new(audit.Usage)) != failed {
+		if verdict(strings.NewReader(body), .85, new(audit.Usage)) != failed {
 			t.Error(body)
 		}
 	}

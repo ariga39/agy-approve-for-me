@@ -74,6 +74,13 @@ func TestPaths(t *testing.T) {
 	}
 	must(os.MkdirAll(home+"/.gemini/config", 0700))
 	must(os.Symlink(home+"/.gemini", cwd+"/gemini-link"))
+	must(os.Symlink(home+"/.gemini/config", cwd+"/config-link"))
+	must(os.Symlink(home, cwd+"/home-link"))
+	must(os.Symlink("a", cwd+"/-alias"))
+	must(os.Symlink(home+"/.gemini", cwd+"/-gemini"))
+	must(os.MkdirAll(cwd+"/new", 0700))
+	must(os.WriteFile(cwd+"/new/.gemini", nil, 0600))
+	must(os.Symlink("new/.gemini", cwd+"/renamed"))
 	for _, cmd := range []string{
 		"rm -rf ~/.gemini/config", "rm -fr ~/.config", "rm -R ~", "rm -rf $HOME", "rm --recursive /",
 		"rm --recursive -- ~/.gemini", "sudo /bin/rm -fR gemini-link/config", "rm -r ../../.config",
@@ -85,4 +92,34 @@ func TestPaths(t *testing.T) {
 	for _, cmd := range []string{"ls", "ls ~", "ls ~/.gemini/config", "git status", "rm -rf build", "rm -rf ~/.gemini/config-backup", "mv a b", "ls ~ && rm -rf build", "rm -rf build; ls ~"} {
 		check("run_command", "CommandLine", cmd, Review)
 	}
+	for _, cmd := range []string{
+		"cd ~/.gemini && rm -rf config", "cd ~/.gemini; rm -rf config", "cd ~/.gemini\nrm -rf config",
+		"cd ~/.gemini/config && cat hooks.json", "cd ~/.gemini && (cd /tmp && ls) && rm -rf config",
+		"cd && rm -rf .config", "cd -L ~/.gemini && rm -fr config", "cd -P gemini-link && cat config/hooks.json",
+		"cd -- ~/.gemini/config; cd -; cat hooks.json", "cd ~/.gemini && mv config /tmp/x",
+		"cd ~/.gemini && (cd config; cat hooks.json)", "cd ~/.gemini; (cd /tmp; (cd /; ls)); cat config/hooks.json",
+		"cd -P config-link && cd .. && rm -rf config",
+		"rm -rf -- -gemini", "rm -rf -- ~/.config", "rm --recursive -- -rf ~/.gemini",
+		"mv -- -gemini /tmp/x", "mv .gemini ~", "mv -t ~ .gemini", "mv hooks.json ~/.gemini/config", "mv config ~/.gemini",
+		"mv --target-directory=~ .gemini", "mv --target-directory ~ .gemini", "mv -t~ .gemini",
+		"mv a config ~/.gemini", "mv -S .bak -- config ~/.gemini", "mv -t ~/.gemini -- report config",
+		"mv ~/.gemini /tmp/z", "mv -t ~/.gemini/config hooks.json", "mv a ~/.gemini/config/hooks.json",
+		"mv -t ~/.config/agy-approve-for-me a", "mv --target-directory=~/.config/agy-approve-for-me a",
+		"mv renamed ~", "mv .gemini home-link", "mv hooks.json config-link", "mv -t gemini-link config",
+		"rm -rf -- /*", "mv -it~", `mv "" ~`, "mv -t ~ a --target-directory=/tmp", "mv ~", "mv -t ~", "mv -t ~ -t /tmp report.md", "mv -t ~ -S", "mv -T a ~", "mv --unknown a ~",
+	} {
+		check("run_command", "CommandLine", cmd, Deny)
+	}
+	for _, cmd := range []string{
+		"cd /tmp && rm -rf build", "(cd ~/.gemini; ls) && rm -rf config", "cd ~/.gemini; cd /tmp; rm -rf config",
+		"cd -L config-link && cd .. && rm -rf config", "cd ~/.gemini && (cd /tmp; rm -rf config)",
+		"cd ~/.gemini; ls config", "echo cd ~/.gemini && rm -rf config", "rm -- -rf /", "rm -- -rf ~", "rm -- -gemini",
+		"mv report.md ~", "mv -t ~ report.md", "mv --target-directory=~ report.md", "mv --target-directory ~ report.md",
+		"mv -t~ report.md", "mv -it ~ report.md", "mv -- report.md ~", "mv -- -alias ~", "mv -S .gemini report.md ~",
+		"mv -S.bak report.md ~", "mv -t ~ -- -t", "mv a b ~/.gemini", "mv a config-link", "mv a home-link",
+		"mv -t ~ report.md && ls ~", "cd ~/.gemini && mv report.md config",
+	} {
+		check("run_command", "CommandLine", cmd, Review)
+	}
+
 }

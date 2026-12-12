@@ -71,56 +71,18 @@ func absolute(home, cwd, path string) string {
 	return cwd + "/" + path
 }
 
-var catastrophic = regexp.MustCompile(`(?i)\bmkfs\b|\bdd\b[^;&|\n]*\bof=/dev/(?:r?disk|sd|hd|vd|nvme|mmcblk|mapper/|dm-|block/)|\brm\s+(?:-\S+\s+)+/(?:\*+)?(?:\s|$|[;&|])`)
+var catastrophic = regexp.MustCompile(`(?i)\bmkfs\b|\bdd\b[^;&|\n]*\bof=/dev/(?:r?disk|sd|hd|vd|nvme|mmcblk|mapper/|dm-|block/)|\brm\s+(?:--?[^-\s]\S*\s+)+/(?:\*+)?(?:\s|$|[;&|])`)
 var separators = regexp.MustCompile(`[\s;|&<>='"\x60()]+`)
 
-var commandBreak = regexp.MustCompile(`[;|&\n\x60()]+`)
-var recursive = regexp.MustCompile(`^(--recursive|-[^-]*[rR].*)$`)
-var shellWord = regexp.MustCompile(`(?:[^\s'"]+|'[^']*'|"[^"]*")+`)
+type pathMode int
 
-// Limit the reverse containment check to operands of destructive commands.
-// An ancestor mentioned in a separate command (such as ls) is harmless.
-func removesAncestor(cmd, home, cwd string, paths []string) bool {
-	for _, part := range commandBreak.Split(cmd, -1) {
-		words := shellWord.FindAllString(part, -1)
-		for i, word := range words {
-			op := filepath.Base(strings.Trim(word, "\"'"))
-			if op != "rm" && op != "mv" {
-				continue
-			}
-			args := words[i+1:]
-			destructive := op == "mv"
-			for _, arg := range args {
-				flag := strings.Trim(arg, "\"'")
-				if flag == "--" {
-					break
-				}
-				if recursive.MatchString(flag) {
-					destructive = true
-					break
-				}
-			}
-			if !destructive {
-				continue
-			}
-			for _, arg := range args {
-				target := strings.Trim(arg, "\"'")
-				if target == "" || strings.HasPrefix(target, "-") {
-					continue
-				}
-				raw := absolute(home, cwd, target)
-				real, _ := resolve(raw)
-				for _, p := range paths {
-					if within(p, raw) || (real != "" && within(p, real)) {
-						return true
-					}
-				}
-			}
-			break
-		}
-	}
-	return false
-}
+const (
+	structuredPath pathMode = iota
+	literalWord
+	destructiveTarget
+)
+
+type pathCheck func(raw string, mode pathMode) bool
 
 func Check(home, exe string, c config.Config, in Input) Result {
 	call := in.ToolCall
@@ -145,37 +107,36 @@ func Check(home, exe string, c config.Config, in Input) Result {
 			paths = append(paths, real)
 		}
 	}
-	protected := func(path string) bool {
+	protected := func(path string, mode pathMode) bool {
 		for _, pattern := range append([]string{".env", ".env.*"}, c.Policy.ProtectedBasenames...) {
 			if ok, _ := filepath.Match(pattern, filepath.Base(path)); ok {
 				return true
 			}
 		}
 		for _, p := range paths {
-			if within(path, p) {
+			if within(path, p) || (mode == destructiveTarget && within(p, path)) {
 				return true
 			}
 		}
 		return false
 	}
-	blocked := func(path string, requireResolution bool) bool {
-		raw := absolute(home, in.Cwd, path)
+	blocked := func(raw string, mode pathMode) bool {
 		real, _ := resolve(raw)
-		if protected(filepath.Clean(raw)) {
+		if protected(filepath.Clean(raw), mode) {
 			return true
 		}
 		if real == "" {
 			// A shell word can be an expression rather than a path.
-			return requireResolution
+			return mode == structuredPath
 		}
-		return protected(real)
+		return protected(real, mode)
 	}
 	var read string
 	for key, value := range call.Args {
 		k := strings.ToLower(key)
 		if strings.HasSuffix(k, "path") || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
 			var path string
-			if json.Unmarshal(value, &path) != nil || path == "" || blocked(path, true) {
+			if json.Unmarshal(value, &path) != nil || path == "" || blocked(absolute(home, in.Cwd, path), structuredPath) {
 				return Deny
 			}
 			if key == "Path" {
@@ -189,17 +150,8 @@ func Check(home, exe string, c config.Config, in Input) Result {
 			return Deny
 		}
 		cmd = strings.NewReplacer("$HOME", home, "${HOME}", home).Replace(cmd)
-		if removesAncestor(cmd, home, in.Cwd, paths) {
+		if blockedCommand(cmd, home, in.Cwd, blocked) {
 			return Deny
-		}
-		cmd = strings.NewReplacer("'", "", "\"", "").Replace(cmd)
-		if catastrophic.MatchString(cmd) {
-			return Deny
-		}
-		for _, word := range separators.Split(cmd, -1) {
-			if word != "" && !strings.HasPrefix(word, "-") && !strings.Contains(word, "://") && blocked(word, false) {
-				return Deny
-			}
 		}
 	}
 	if call.Name == "read_file" {
@@ -208,7 +160,7 @@ func Check(home, exe string, c config.Config, in Input) Result {
 		}
 		raw := absolute(home, in.Cwd, read)
 		real, exists := resolve(raw)
-		if exists && !protected(real) {
+		if exists && !protected(real, structuredPath) {
 			for _, root := range in.WorkspacePaths {
 				if !filepath.IsAbs(root) {
 					continue
