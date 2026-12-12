@@ -135,7 +135,7 @@ func wrapperOption(wrapper, word string) (opt, value string, attached bool) {
 // An unknown wrapper option may take a value. In that case, or when
 // the first positional word is ambiguous, inspect later utilities too.
 func commandPosition(words []string, chdir func(string)) (int, bool) {
-	wrapped, unknown := false, false
+	unknown := false
 	i := 0
 	for i < len(words) {
 		if assignment.MatchString(words[i]) {
@@ -147,12 +147,12 @@ func commandPosition(words []string, chdir func(string)) (int, bool) {
 			wrapper = "timeout"
 		}
 		switch wrapper {
-		case "{", "timeout", "sudo", "env", "command", "exec", "nohup", "time", "doas", "nice", "xargs", "builtin", "if", "then", "else", "do", "while", "!":
-			wrapped = true
-		case "rg", "grep", "git", "echo":
+		case "{", "timeout", "sudo", "env", "command", "exec", "nohup", "time", "doas", "nice", "xargs", "builtin",
+			"setsid", "chrt", "ionice", "taskset", "stdbuf", "if", "then", "else", "elif", "do", "while", "until", "coproc", "!":
+		case "rg", "grep", "egrep", "fgrep", "git", "echo", "printf":
 			return i, unknown
 		default:
-			return i, wrapped
+			return i, true
 		}
 		i++
 		for i < len(words) && strings.HasPrefix(words[i], "-") {
@@ -184,7 +184,7 @@ func commandPosition(words []string, chdir func(string)) (int, bool) {
 			i++ // duration
 		}
 	}
-	return i, wrapped
+	return i, false
 }
 
 func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked pathCheck) Result {

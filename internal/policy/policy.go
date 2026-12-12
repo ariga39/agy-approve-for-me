@@ -115,6 +115,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		return InvalidInput
 	}
 	fileTool := call.Name == "read_file" || call.Name == "write_file" || call.Name == "edit_file"
+	uiTool := call.Name == "update_steps" || call.Name == "ask_question"
 	if fileTool && call.Args == nil {
 		return InvalidInput
 	}
@@ -187,11 +188,12 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		k := strings.ToLower(key)
 		// A suffix alone cannot establish a non-filesystem field. Check
 		// every possible target before granting or redacting a file call.
-		if !fileTool && string(call.Args[key]) == "null" {
+		endpoint := k == "source" || k == "destination"
+		if !fileTool && !endpoint && string(call.Args[key]) == "null" {
 			continue
 		}
 		list := strings.HasSuffix(k, "paths") || k == "files"
-		if list || strings.HasSuffix(k, "path") || k == "source" || k == "destination" || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
+		if list || strings.HasSuffix(k, "path") || endpoint || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
 			values := []json.RawMessage{call.Args[key]}
 			if list && (json.Unmarshal(call.Args[key], &values) != nil || values == nil) {
 				return InvalidInput
@@ -199,6 +201,10 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 			for _, value := range values {
 				var path string
 				if json.Unmarshal(value, &path) != nil || path == "" {
+					// Other tools can use structured endpoints instead of paths.
+					if endpoint && !fileTool && !uiTool {
+						continue
+					}
 					return InvalidInput
 				}
 				raw := absolute(home, in.Cwd, path)
@@ -223,7 +229,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 	if parentRead && pathCount != 1 {
 		return Deny
 	}
-	if call.Name == "update_steps" || call.Name == "ask_question" {
+	if uiTool {
 		return Allow
 	}
 	if call.Name == "run_command" {

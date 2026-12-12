@@ -130,8 +130,9 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 		out.Failure = ReviewerInvalidResponse
 		return out
 	}
-	a := price(api, envelope.Usage)
-	out.Accounting = a
+	if strictjson.CheckFields(data, strictjson.Fields{"usage": usageFields}) == nil {
+		out.Accounting = price(api, envelope.Usage)
+	}
 	if !timely {
 		out.Failure = ReviewerDeadline
 		return out
@@ -140,19 +141,22 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 		out.Failure = ReviewerInvalidResponse
 		return out
 	}
-	out = provider.decode(api, data)
-	out.Accounting = a
-	out.Sent = true
-	return out
+	decoded := provider.decode(api, data)
+	decoded.Accounting = out.Accounting
+	decoded.Sent = true
+	return decoded
+}
+
+// Ambiguous billing data leaves accounting unknown without invalidating a verdict.
+var usageFields = strictjson.Fields{
+	"cost": {}, "input_tokens": {}, "output_tokens": {}, "cached_tokens": {}, "cache_write_tokens": {},
+	"input_tokens_details":  {"cached_tokens": {}, "cache_write_tokens": {}},
+	"output_tokens_details": {"reasoning_tokens": {}},
 }
 
 // Only fields actually read by the selected adapter have wire semantics.
 func envelopeFields(provider string) strictjson.Fields {
-	fields := strictjson.Fields{"error": {}, "usage": {
-		"cost": {}, "input_tokens": {}, "output_tokens": {}, "cached_tokens": {}, "cache_write_tokens": {},
-		"input_tokens_details":  {"cached_tokens": {}, "cache_write_tokens": {}},
-		"output_tokens_details": {"reasoning_tokens": {}},
-	}}
+	fields := strictjson.Fields{"error": {}}
 	switch provider {
 	case config.OpenAIResponses:
 		part := strictjson.Fields{"type": {}, "text": {}, "refusal": {}}

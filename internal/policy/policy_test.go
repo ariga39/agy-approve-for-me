@@ -398,6 +398,15 @@ func TestPathBoundaries(t *testing.T) {
 		}
 	}
 	check("custom", "", "", Review, NoGrant)
+	check("mcp__browser", "", `{"source":{"url":"https://example.com"},"destination":{"tab":1}}`, Review, NoGrant)
+	check("custom", "", `{"source":[],"destination":1}`, Review, NoGrant)
+	check("custom", "", `{"source":false,"destination":""}`, Review, NoGrant)
+	check("custom", "", `{"source":null,"destination":".env"}`, Deny, NoGrant)
+	check("custom", "", `{"source":".env"}`, Deny, NoGrant)
+	for _, tool := range []string{"read_file", "write_file", "edit_file", "update_steps", "ask_question"} {
+		check(tool, "file", `{"source":{"url":"https://example.com"}}`, InvalidInput, NoGrant)
+		check(tool, "file", `{"destination":null}`, InvalidInput, NoGrant)
+	}
 	check("custom", "", `{"XPath":"//node","JsonPath":"$.title","FilePath":null}`, Review, NoGrant)
 	for _, key := range []string{"XPath", "JsonPath", "UrlPath", "ApiPath", "ImportPath"} {
 		extra := `{"` + key + `":".env"}`
@@ -463,6 +472,20 @@ func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
 		check(wrapper+" -X arg rm -rf work/tree", DestructiveCommand)
 		check(wrapper+" arg mv work/tree gone", DestructiveCommand)
 		check(wrapper+" -X arg mkfs.ext4 /dev/sda", DestructiveCommand)
+	}
+	for _, cmd := range []string{
+		`find . -exec rm -rf ~ \;`, `find . -maxdepth 0 -exec rm -rf work/tree \;`,
+		`find . -execdir rm -rf work/tree +`, `find . -exec mkfs.ext4 /dev/sda \;`,
+		`find . -exec dd of=/dev/sda \;`, "setsid mkfs.ext4 /dev/sda", "elif rm -rf /",
+		"parallel mv work/tree gone", "watch rm -rf work/tree",
+	} {
+		check(cmd, DestructiveCommand)
+	}
+	for _, cmd := range []string{
+		`rg "rm -rf /" README.md`, `grep "mkfs.ext4 /dev/sda" file`,
+		`git commit -m "rm -rf /"`, `echo "dd of=/dev/sda"`, "printf rm -rf work/tree",
+	} {
+		check(cmd, Review)
 	}
 	check("sudo -uD work rm -rf tree", Review)
 	check("sudo -uDwork rm -rf tree", Review)

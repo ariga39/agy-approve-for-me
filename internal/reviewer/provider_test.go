@@ -182,8 +182,6 @@ func TestVerdictContract(t *testing.T) {
 		{"unknown action", strings.Replace(valid, "reasoning", "future_action", 1), ReviewerInvalidResponse},
 		{"duplicate message", strings.Replace(valid, `"output":[`, `"output":[{"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"x"}]},`, 1), ReviewerInvalidResponse},
 		{"escaped alias", strings.Replace(valid, `"status":`, `"sta\u0074us":"incomplete","status":`, 1), ReviewerInvalidResponse},
-		{"usage duplicate", strings.Replace(valid, `"input_tokens":`, `"input_tokens":10,"input_tokens":`, 1), ReviewerInvalidResponse},
-		{"usage alias", strings.Replace(valid, "cached_tokens", "Cached_tokens", 1), ReviewerInvalidResponse},
 		{"blank rationale", responseBody(strings.Replace(allowed, `"rationale":"PRIVATE"`, `"rationale":""`, 1)), ""},
 		{"empty", evidence(0), ""}, {"eight", evidence(8), ""}, {"nine", evidence(9), ReviewerInvalidResponse},
 		{"null evidence", responseBody(strings.Replace(allowed, "["+item+"]", "null", 1)), ReviewerInvalidResponse},
@@ -568,6 +566,24 @@ func TestUsageProtocolPrecedence(t *testing.T) {
 		if r.FailureClass != tc.want || !r.CostUnknown || !r.UsageIncomplete {
 			t.Fatal(tc, r)
 		}
+	}
+}
+
+func TestAmbiguousUsagePreservesVerdict(t *testing.T) {
+	for name, usage := range map[string]string{
+		"duplicate usage":   `"usage":{},` + responseUsage,
+		"aliased usage":     strings.Replace(responseUsage, "usage", "Usage", 1),
+		"duplicate counter": strings.Replace(responseUsage, `"input_tokens":`, `"input_tokens":10,"input_tokens":`, 1),
+		"aliased counter":   strings.Replace(responseUsage, "input_tokens", "Input_Tokens", 1),
+		"aliased detail":    strings.Replace(responseUsage, "cached_tokens", "Cached_tokens", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := strings.Replace(responseBody(allowed), responseUsage, usage, 1)
+			r := verdict(strings.NewReader(body), config.API{Provider: config.OpenAIResponses, Model: "gpt-6.1-terra"}, Result{})
+			if r.FailureClass != "" || r.Decision() != "allow" || !r.UsageIncomplete || !r.CostUnknown || r.TotalCostUSD != nil {
+				t.Fatal(r)
+			}
+		})
 	}
 }
 
