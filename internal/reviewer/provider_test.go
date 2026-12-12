@@ -402,6 +402,11 @@ func TestEscalationFailureIsFinal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var n atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Drain the POST so closing the connection cannot truncate the oversized reply.
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+					return
+				}
 				if n.Add(1) == 1 {
 					io.WriteString(w, routerBody(.21, 0, 0, "safe_and_authorized"))
 					return
