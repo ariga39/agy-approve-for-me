@@ -4,28 +4,21 @@ import (
 	"encoding/json"
 	"math"
 	"os"
-	"strings"
+	"slices"
 	"syscall"
 	"time"
+
+	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
 )
 
-type Usage struct {
-	Input   int64 `json:"input_tokens"`
-	Cached  int64 `json:"cached_tokens"`
-	Written int64 `json:"cache_write_tokens"`
-}
-
 type metrics struct {
-	Usage
+	reviewer.Usage
 	HitRate float64  `json:"cache_hit_rate"`
 	Cost    *float64 `json:"estimated_cost_usd,omitempty"`
 }
 
-func (u *Usage) metrics(model string) *metrics {
-	if u == nil {
-		return nil
-	}
-	m := &metrics{Usage: *u}
+func usageMetrics(u reviewer.Usage, model string) *metrics {
+	m := &metrics{Usage: u}
 	if u.Input > 0 {
 		m.HitRate = math.Round(float64(u.Cached)*10000/float64(u.Input)) / 10000
 	}
@@ -33,18 +26,37 @@ func (u *Usage) metrics(model string) *metrics {
 	return m
 }
 
-// EstimatedCostUSD returns nil for models without a known rate.
-func (u Usage) EstimatedCostUSD(model string) *float64 {
-	if model == "gpt-6-luna" || strings.HasPrefix(model, "gpt-6-luna-") {
-		uncached := max(0, u.Input-u.Cached-u.Written)
-		cost := (float64(uncached)*0.10 + float64(u.Cached)*0.01 + float64(u.Written)*0.125) / 1_000_000
-		return &cost
-	}
-	return nil
+func oneOf[T ~string](value T, allowed ...T) bool {
+	return slices.Contains(allowed, value)
+}
+
+func validDiagnostics(r reviewer.Result, decision string) bool {
+	return oneOf(r.Stage, "policy", "history", "review") &&
+		oneOf(decision, "allow", "deny") &&
+		oneOf(r.ToolFamily, reviewer.ReadFile, reviewer.WriteFile, reviewer.EditFile, reviewer.RunCommand, reviewer.UIBuiltin, reviewer.Other) &&
+		oneOf(r.FailureClass, "", reviewer.InvalidInput, reviewer.InvalidConfig, reviewer.ProtectedTarget, reviewer.DestructiveCommand, reviewer.InvalidSandboxFlag,
+			reviewer.HistoryOverBudget, reviewer.HistoryInvalid, reviewer.HistoryUntrusted, reviewer.AuthorizationChanged,
+			reviewer.ReviewerTransport, reviewer.ReviewerHTTPStatus, reviewer.ReviewerDeadline, reviewer.ReviewerInvalidResponse,
+			reviewer.ReasonCategoryDenied, reviewer.ViolationVeto, reviewer.CriticalRisk, reviewer.BelowThreshold,
+			reviewer.AuditFailure, reviewer.OuterDeadline, reviewer.InternalPanic) &&
+		oneOf(r.HTTPStatusClass, "", "1xx", "2xx", "3xx", "4xx", "5xx") &&
+		oneOf(r.SandboxState, reviewer.Bypass, reviewer.Sandboxed, reviewer.Omitted, reviewer.Invalid, reviewer.NotApplicable) &&
+		oneOf(r.SandboxSource, reviewer.Explicit, reviewer.HostDefault, reviewer.None) &&
+		oneOf(r.RetainedTurnBucket, "0", "1-5", "6-20", "21-60", "61+") &&
+		oneOf(r.RetainedByteBucket, "0", "1-2k", "2k-8k", "8k-32k", "32k+") &&
+		(r.ValidScores == nil || reviewer.ValidCategory(r.ValidScores.Category))
 }
 
 // Never record arguments, response text or reasons.
-func Append(path, stage, decision string, start time.Time, model string, usage *Usage) error {
+func Append(path string, start time.Time, model string, r reviewer.Result) error {
+	decision := r.Decision()
+	if !validDiagnostics(r, decision) {
+		return os.ErrInvalid
+	}
+	var m *metrics
+	if r.Stage == "review" {
+		m = usageMetrics(r.Usage, model)
+	}
 	f, e := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if e != nil {
 		return e
@@ -56,10 +68,28 @@ func Append(path, stage, decision string, start time.Time, model string, usage *
 	}
 	now := time.Now()
 	return json.NewEncoder(f).Encode(struct {
-		Time     time.Time `json:"time"`
-		Stage    string    `json:"stage"`
-		Decision string    `json:"decision"`
-		Latency  int64     `json:"latency_ms"`
+		Time     time.Time              `json:"time"`
+		Stage    string                 `json:"stage"`
+		Tool     reviewer.ToolFamily    `json:"tool_family"`
+		Decision string                 `json:"decision"`
+		Failure  reviewer.FailureClass  `json:"first_failing_check,omitempty"`
+		HTTP     string                 `json:"http_status_class,omitempty"`
+		Sandbox  reviewer.SandboxState  `json:"sandbox_state"`
+		Source   reviewer.SandboxSource `json:"sandbox_source"`
+		Floor    *float64               `json:"effective_floor,omitempty"`
+		*reviewer.Scores
+		Policy  string `json:"policy_version"`
+		Prompt  string `json:"prompt_version"`
+		Turns   string `json:"retained_turns_bucket"`
+		Bytes   string `json:"retained_bytes_bucket"`
+		Latency int64  `json:"latency_ms"`
 		*metrics
-	}{now.UTC(), stage, decision, now.Sub(start).Milliseconds(), usage.metrics(model)})
+	}{
+		Time: now.UTC(), Latency: now.Sub(start).Milliseconds(),
+		Stage: r.Stage, Tool: r.ToolFamily, Decision: decision,
+		Failure: r.FailureClass, HTTP: r.HTTPStatusClass,
+		Sandbox: r.SandboxState, Source: r.SandboxSource, Floor: r.EffectiveFloor, Scores: r.ValidScores,
+		Policy: reviewer.PolicyVersion, Prompt: reviewer.PromptVersion,
+		Turns: r.RetainedTurnBucket, Bytes: r.RetainedByteBucket, metrics: m,
+	})
 }

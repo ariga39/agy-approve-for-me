@@ -2,9 +2,11 @@ package policy
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
@@ -28,6 +30,8 @@ const (
 	Deny Result = iota
 	Allow
 	Review
+	InvalidInput
+	DestructiveCommand
 )
 
 func within(path, root string) bool {
@@ -82,12 +86,21 @@ const (
 	destructiveTarget
 )
 
-type pathCheck func(raw string, mode pathMode) bool
+type pathCheck func(raw string, mode pathMode) Result
 
 func Check(home, exe string, c config.Config, in Input) Result {
+	result := Diagnose(home, exe, c, in)
+	if result == DestructiveCommand {
+		return Deny
+	}
+	return result
+}
+
+// Diagnose preserves the specific cause of a shell denial for private telemetry.
+func Diagnose(home, exe string, c config.Config, in Input) Result {
 	call := in.ToolCall
 	if in.HookEventName != "PreToolUse" || !filepath.IsAbs(in.Cwd) || call.Name == "" || call.Args == nil {
-		return Deny
+		return InvalidInput
 	}
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
 	paths := []string{filepath.Join(home, config.Dir), filepath.Join(home, ".gemini/config/hooks.json"), filepath.Join(home, ".gemini/antigravity-cli/settings.json"), exe}
@@ -110,37 +123,47 @@ func Check(home, exe string, c config.Config, in Input) Result {
 			paths = append(paths, real)
 		}
 	}
-	protected := func(path string, mode pathMode) bool {
+	protected := func(path string, mode pathMode) Result {
 		for _, pattern := range append([]string{".env", ".env.*"}, c.Policy.ProtectedBasenames...) {
 			if ok, _ := filepath.Match(pattern, filepath.Base(path)); ok {
-				return true
+				return Deny
 			}
 		}
 		for _, p := range paths {
-			if within(path, p) || (mode == destructiveTarget && within(p, path)) {
-				return true
+			if within(path, p) {
+				return Deny
+			}
+			if mode == destructiveTarget && within(p, path) {
+				return DestructiveCommand
 			}
 		}
-		return false
+		return Review
 	}
-	blocked := func(raw string, mode pathMode) bool {
+	blocked := func(raw string, mode pathMode) Result {
 		real, _ := resolve(raw)
-		if protected(filepath.Clean(raw), mode) {
-			return true
+		if result := protected(filepath.Clean(raw), mode); result != Review {
+			return result
 		}
 		if real == "" {
 			// A shell word can be an expression rather than a path.
-			return mode == structuredPath
+			if mode == structuredPath {
+				return Deny
+			}
+			return Review
 		}
 		return protected(real, mode)
 	}
 	var target string
 	pathCount := 0
-	for key, value := range call.Args {
+	// Keep the first failing path check independent of map iteration order.
+	for _, key := range slices.Sorted(maps.Keys(call.Args)) {
 		k := strings.ToLower(key)
 		if strings.HasSuffix(k, "path") || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
 			var path string
-			if json.Unmarshal(value, &path) != nil || path == "" || blocked(absolute(home, in.Cwd, path), structuredPath) {
+			if json.Unmarshal(call.Args[key], &path) != nil || path == "" {
+				return InvalidInput
+			}
+			if blocked(absolute(home, in.Cwd, path), structuredPath) != Review {
 				return Deny
 			}
 			pathCount++
@@ -155,15 +178,15 @@ func Check(home, exe string, c config.Config, in Input) Result {
 	if call.Name == "run_command" {
 		var cmd string
 		if json.Unmarshal(call.Args["CommandLine"], &cmd) != nil || strings.TrimSpace(cmd) == "" {
-			return Deny
+			return InvalidInput
 		}
 		cmd = strings.NewReplacer("$HOME", home, "${HOME}", home).Replace(cmd)
-		if blockedCommand(cmd, home, in.Cwd, blocked) {
-			return Deny
+		if result := blockedCommand(cmd, home, in.Cwd, blocked); result != Review {
+			return result
 		}
 	}
 	if call.Name == "read_file" && target == "" {
-		return Deny
+		return InvalidInput
 	}
 	if target == "" || pathCount != 1 {
 		return Review

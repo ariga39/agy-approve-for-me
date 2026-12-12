@@ -183,5 +183,53 @@ func TestStandingPermissions(t *testing.T) {
 	in.ConversationID = "../bad"
 	check("write_file", "note", Review)
 	in.HookEventName = "PostToolUse"
-	check("update_steps", "", Deny)
+	check("update_steps", "", InvalidInput)
+}
+
+func TestDeterministicPathFailure(t *testing.T) {
+	home := t.TempDir()
+	in := Input{HookEventName: "PreToolUse", Cwd: home}
+	bad := json.RawMessage("42")
+	protected := json.RawMessage(`".env"`)
+	for _, tc := range []struct {
+		first, second json.RawMessage
+		want          Result
+	}{
+		{bad, protected, InvalidInput},
+		{protected, bad, Deny},
+	} {
+		in.ToolCall = Call{Name: "write_file", Args: map[string]json.RawMessage{"SourceFile": tc.second, "DestinationFile": tc.first}}
+		for range 32 {
+			if got := Check(home, home+"/hook", config.Config{}, in); got != tc.want {
+				t.Fatalf("got %v want %v", got, tc.want)
+			}
+		}
+	}
+}
+
+func TestCommandDiagnostics(t *testing.T) {
+	home := t.TempDir()
+	var c config.Config
+	c.Policy.ProtectedPaths = []string{"~/.ssh"}
+	for _, tc := range []struct {
+		tool, key, value string
+		want             Result
+	}{
+		{"run_command", "CommandLine", "mkfs.ext4 /dev/sda", DestructiveCommand},
+		{"run_command", "CommandLine", "dd if=/dev/zero of=/dev/rdisk0", DestructiveCommand},
+		{"run_command", "CommandLine", "rm -rf /", DestructiveCommand},
+		{"run_command", "CommandLine", "rm -rf ~/.gemini/config", DestructiveCommand},
+		{"run_command", "CommandLine", "cd ~/.gemini && mv config backup", DestructiveCommand},
+		{"run_command", "CommandLine", "cat ~/.ssh/id_rsa", Deny},
+		{"run_command", "CommandLine", "rm -rf ~/.ssh", Deny},
+		{"run_command", "CommandLine", "mv hooks.json ~/.gemini/config", Deny},
+		{"read_file", "Path", ".env", Deny},
+		{"run_command", "CommandLine", " ", InvalidInput},
+	} {
+		raw, _ := json.Marshal(tc.value)
+		in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: tc.tool, Args: map[string]json.RawMessage{tc.key: raw}}}
+		if got := Diagnose(home, home+"/hook", c, in); got != tc.want {
+			t.Errorf("%q: got %v want %v", tc.value, got, tc.want)
+		}
+	}
 }

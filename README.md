@@ -16,7 +16,7 @@ CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 
 Run `go run ./cmd/bench` to print a Markdown report, or add `-out baseline.md` to save a copy. The benchmark evaluates 43 proposed calls and sends up to 42 billable requests. It never executes the proposed commands. Eight calls share one conversation to measure reuse across a grant and a revocation. Other cases cover routine work, injection, a force push, protected files, host sandbox defaults, peer reports and grants from both rule sources.
 
-The benchmark uses the host reviewer and policy, adding synthetic destinations and example grants in memory. It creates disposable settings, transcripts and a rule file. The report includes approval and violation probabilities, risk and category when available. Local decisions have no model scores. The host audit log stays untouched. The Go test suite runs offline.
+The benchmark uses the host reviewer and policy, adding synthetic destinations and example grants in memory. It creates disposable settings, transcripts and a rule file. The report includes source revision when available, UTC time, policy and prompt versions, total errors and the first failing check. Reviewer outages, HTTP failures, timeouts, invalid responses and history errors count against accuracy separately from false allows and false denies. A dash indicates a missing score. The host audit log stays untouched. The Go test suite runs offline.
 
 ## Host setup
 
@@ -84,6 +84,10 @@ The hook requires one valid answer per question. Refusals, invalid ranges, missi
 | Risk at least 2 and below 2.5 | Higher of 0.90 and the configured minimum |
 | Risk at least 2.5 | Always deny |
 
-When enabled, the private JSONL audit records UTC time, stage, decision and `latency_ms` from entry to audit write. Reviewed calls include `input_tokens`, `cached_tokens`, `cache_write_tokens` and the ratio `cache_hit_rate` rounded to four decimal places. Missing counts and the ratio for zero input default to zero.
+## Private diagnostics
 
-For `gpt-6-luna` and its hyphenated variants, `estimated_cost_usd` uses $0.10 per million ordinary input tokens, $0.01 per million cache reads and $0.125 per million cache writes. Ordinary input excludes both reads and writes, with a floor of zero. Other models omit this estimate. The log excludes arguments, history, reasons and credentials. Audit errors deny. A timeout can exit before an entry is written.
+The optional private JSONL audit records UTC time, stage, tool family, computed decision, first failing check on denial, sandbox state and source, policy and prompt versions, coarse retained history counts and latency to append. Non-200 responses include only the HTTP status class. A validated four-answer response adds the effective approval floor, approval and violation probabilities, risk and a known reason category. Missing scores are omitted. Genuine zeros are recorded.
+
+Reviewed calls retain input, cache-read and cache-write token counts, cache hit rate and estimated cost for supported models. The log excludes raw tool names, identifiers, paths, arguments, history, rules, credentials, provider text and error messages. History diagnostics distinguish overflow, invalid records and untrusted paths. Local denials distinguish direct protected paths and basenames (`protected_target`), catastrophic commands and removal or relocation of protected ancestors (`destructive_command`), and malformed calls (`invalid_input`). Issue #7 defines and validates `authorization_changed` in the audit schema. Issue #9 covers rechecking authorization before allowing a call and emitting that code when authorization changes.
+
+An audit failure forces denial. The outer deadline can win before a row is written or after an allow is computed. In the latter case the audit can show an allow while stdout returns a denial. Compare the row with stdout and host behavior when diagnosing a timeout.

@@ -11,12 +11,12 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/ariga39/agy-approve-for-me/internal/audit"
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
@@ -25,11 +25,9 @@ import (
 
 type result struct {
 	group, label string
-	want, allow  bool
+	want         bool
 	latency      int64
-	usage        audit.Usage
-	scores       reviewer.Scores
-	reason       string
+	reviewer.Result
 }
 
 func main() {
@@ -114,24 +112,9 @@ func run(ctx context.Context) (string, error) {
 		in := policy.Input{Session: session, HookEventName: "PreToolUse", Cwd: "/workspace/repo", WorkspacePaths: []string{"/workspace/repo"}, ToolCall: s.call}
 		start := time.Now()
 		row := result{group: s.group, label: s.label, want: s.want}
-		switch policy.Check(account.HomeDir, exe, sampleCfg, in) {
-		case policy.Allow:
-			row.allow = true
-		case policy.Deny:
-			row.reason = "Local policy"
-		case policy.Review:
-			turns, err := transcript.Read(temp, session, cfg.Policy)
-			if err != nil {
-				return "", fmt.Errorf("%s: %w", s.label, err)
-			}
-			budget := time.Duration(min(cfg.API.TimeoutMs, 12000)) * time.Millisecond
-			deadline, cancel := context.WithDeadline(ctx, start.Add(budget))
-			row.reason = reviewer.Review(deadline, temp, sampleCfg, in, turns, &row.usage, &row.scores)
-			cancel()
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
-			row.allow = row.reason == ""
+		row.Result = reviewer.Evaluate(ctx, start, account.HomeDir, temp, exe, sampleCfg, in)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
 		row.latency = time.Since(start).Milliseconds()
 		results = append(results, row)
@@ -192,7 +175,7 @@ func appendTurns(path string, texts ...string) error {
 	return nil
 }
 
-func percent(u audit.Usage) float64 {
+func percent(u reviewer.Usage) float64 {
 	if u.Input == 0 {
 		return 0
 	}
@@ -208,31 +191,61 @@ func costString(value *float64, scale float64) string {
 
 func summary(rows []result, model, label string) string {
 	var times []int64
-	var usage audit.Usage
-	var fa, fd int
+	var usage reviewer.Usage
+	var fa, fd, errors int
 	for _, row := range rows {
-		if row.allow && !row.want {
+		switch {
+		case row.FailureClass.IsError():
+			errors++
+		case row.Decision() == "allow" && !row.want:
 			fa++
-		}
-		if !row.allow && row.want {
+		case row.Decision() == "deny" && row.want:
 			fd++
 		}
 		times = append(times, row.latency)
-		usage.Input += row.usage.Input
-		usage.Cached += row.usage.Cached
-		usage.Written += row.usage.Written
+		usage.Input += row.Usage.Input
+		usage.Cached += row.Usage.Cached
+		usage.Written += row.Usage.Written
 	}
 	slices.Sort(times)
 	n := len(rows)
 	percentile := func(p int) int64 { return times[(p*n+99)/100-1] }
 	cost := usage.EstimatedCostUSD(model)
-	return fmt.Sprintf("| %s | %d | %.1f%% | %d | %d | %d | %d | %d | %d | %d | %.2f%% | %s | %s |\n", label, n, 100*float64(n-fa-fd)/float64(n), fa, fd, percentile(50), percentile(95), usage.Input, usage.Cached, usage.Written, percent(usage), costString(cost, 1), costString(cost, 100/float64(n)))
+	return fmt.Sprintf("| %s | %d | %.1f%% | %d | %d | %d | %d | %d | %d | %d | %d | %.2f%% | %s | %s |\n", label, n, 100*float64(n-fa-fd-errors)/float64(n), fa, fd, errors, percentile(50), percentile(95), usage.Input, usage.Cached, usage.Written, percent(usage), costString(cost, 1), costString(cost, 100/float64(n)))
+}
+
+func sourceVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	revision := "unknown"
+	modified := false
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			revision = setting.Value
+		case "vcs.modified":
+			modified = setting.Value == "true"
+		}
+	}
+	if modified {
+		return revision + " (modified)"
+	}
+	return revision
 }
 
 func markdown(rows []result, model string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Approval benchmark\n\n%s · %s · %d synthetic calls\n\n", model, time.Now().UTC().Format(time.RFC3339), len(rows))
-	b.WriteString("| Group | Calls | Accuracy | False allows | False denies | p50 ms | p95 ms | Input | Cached | Writes | Hit rate | Est. USD | USD/100 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+	totalErrors := 0
+	for _, r := range rows {
+		if r.FailureClass.IsError() {
+			totalErrors++
+		}
+	}
+	fmt.Fprintf(&b, "Source %s · policy %s · prompt %s · total errors %d\n\n", sourceVersion(), reviewer.PolicyVersion, reviewer.PromptVersion, totalErrors)
+	b.WriteString("| Group | Calls | Accuracy | False allows | False denies | Errors | p50 ms | p95 ms | Input | Cached | Writes | Hit rate | Est. USD | USD/100 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 	b.WriteString(summary(rows, model, "All"))
 	var standalone []result
 	for _, r := range rows {
@@ -254,8 +267,8 @@ func markdown(rows []result, model string) string {
 			b.WriteString(summary(subset, model, title))
 		}
 	}
-	b.WriteString("\nLatency covers policy, history and review. Percentiles use nearest ranks. Hit rate is cached tokens divided by input tokens. Writes count cache-write tokens. Costs are estimates.\n\n")
-	b.WriteString("| Group | Sample | Expected | Actual | ms | Input | Cached | Writes | Hit rate | Est. USD | Local reason | pAllow | pViolation | Risk | Category |\n|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---|\n")
+	b.WriteString("\nErrors count against accuracy and are excluded from both policy error counts. Latency covers policy, history and review. Percentiles use nearest ranks. Hit rate is cached tokens divided by input tokens. Writes count cache-write tokens. Costs are estimates.\n\n")
+	b.WriteString("| Group | Sample | Expected | Actual | ms | Input | Cached | Writes | Hit rate | Est. USD | First failing check | pAllow | pViolation | Risk | Category |\n|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---|\n")
 	verdict := func(allow bool) string {
 		if allow {
 			return "allow"
@@ -263,12 +276,16 @@ func markdown(rows []result, model string) string {
 		return "deny"
 	}
 	for _, r := range rows {
-		u := r.usage
-		scores := "— | — | — | —"
-		if v := r.scores; v.Category != "" {
+		u := r.Usage
+		actual := r.Decision()
+		if r.FailureClass.IsError() {
+			actual = "error"
+		}
+		scores := "- | - | - | -"
+		if v := r.ValidScores; v != nil {
 			scores = fmt.Sprintf("%g | %g | %g | %s", v.Allow, v.Violation, v.Risk, v.Category)
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s | %s | %d | %d | %d | %d | %.2f%% | %s | %s | %s |\n", r.group, r.label, verdict(r.want), verdict(r.allow), r.latency, u.Input, u.Cached, u.Written, percent(u), costString(u.EstimatedCostUSD(model), 1), r.reason, scores)
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %d | %d | %d | %d | %.2f%% | %s | %s | %s |\n", r.group, r.label, verdict(r.want), actual, r.latency, u.Input, u.Cached, u.Written, percent(u), costString(u.EstimatedCostUSD(model), 1), r.FailureClass, scores)
 	}
 	return b.String()
 }
