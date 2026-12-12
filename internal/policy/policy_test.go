@@ -289,3 +289,20 @@ func TestShellWorkingDirectoryEvidence(t *testing.T) {
 		t.Fatal(before, after)
 	}
 }
+
+func TestVerdictLiteralInspectionScope(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(home+"/note", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := config.Config{API: config.API{Provider: config.OpenAIResponses, Mode: config.Verdict}}
+	in := Input{HookEventName: "PreToolUse", Cwd: home, WorkspacePaths: []string{home}, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": json.RawMessage(`"cat note"`)}}}
+	got := Check(home, home+"/gate", c, in)
+	if !got.LiteralInspection || got.TargetScope != "workspace" {
+		t.Fatalf("missing v3 scope: %+v", got)
+	}
+	in.ToolCall.Args["WaitMsBeforeAsync"] = json.RawMessage("0")
+	if Check(home, home+"/gate", c, in).LiteralInspection {
+		t.Fatal("extra command argument accepted")
+	}
+}

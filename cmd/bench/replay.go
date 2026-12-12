@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -27,13 +28,13 @@ func child(home string) {
 	start := time.Now()
 	input := bufio.NewReader(os.Stdin)
 	line, err := input.ReadBytes('\n')
-	var api config.API
+	var api config.Projection
 	if err != nil || json.Unmarshal(line, &api) != nil {
 		os.Exit(2)
 	}
 	load := func(dir string) (config.Config, error) {
 		c, err := config.Load(dir)
-		c.API = api
+		c.API, c.Escalation = api.API, api.Escalation
 		return c, err
 	}
 	result := hook.Run(start, hook.Budget, input, load, func() string { return home })
@@ -146,22 +147,23 @@ func (f *fixture) prepare(s sample) (policy.Input, error) {
 
 type observation struct {
 	Label
-	Pass                         int
-	Actual, Stage                string
-	Failure                      reviewer.FailureClass
-	Sandbox                      reviewer.SandboxState
-	SandboxSource                reviewer.SandboxSource
-	Scores                       *reviewer.Scores `json:",omitempty"`
-	Floor                        *float64         `json:",omitempty"`
-	Usage                        reviewer.Usage
-	UsageIncomplete              bool `json:",omitempty"`
+	Pass          int
+	Actual, Stage string
+	Failure       reviewer.FailureClass
+	Sandbox       reviewer.SandboxState
+	SandboxSource reviewer.SandboxSource
+	Scores        *reviewer.Scores `json:",omitempty"`
+	Floor         *float64         `json:",omitempty"`
+	Usage         reviewer.Usage
+	reviewer.Diagnostics
+	reviewer.Charges
 	LatencyMS, ArgumentBytes     int64
 	RetainedTurns, RetainedBytes string
 	AuditMatched                 bool
 }
 
 // Always execute the same benchmark binary. Proposed commands are data.
-func (f fixture) replay(ctx context.Context, api config.API, in policy.Input) (observation, error) {
+func (f fixture) replay(ctx context.Context, api config.Projection, in policy.Input) (observation, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return observation{}, err
@@ -195,15 +197,30 @@ func (f fixture) replay(ctx context.Context, api config.API, in policy.Input) (o
 	if bytes.Count(output, []byte{'\n'}) != 1 || json.Unmarshal(output, &d) != nil || json.Unmarshal(stderr.Bytes(), &r) != nil || d.Decision != r.Decision() || d.Reason != r.Reason {
 		return observation{}, errors.New("hook output mismatch")
 	}
-	row := observation{Actual: d.Decision, Stage: r.Stage, Failure: r.FailureClass, Sandbox: r.SandboxState, SandboxSource: r.SandboxSource, Scores: r.ValidScores, Floor: r.EffectiveFloor, Usage: r.Usage, UsageIncomplete: r.UsageIncomplete, LatencyMS: elapsed.Milliseconds(), ArgumentBytes: int64(len(args)), RetainedTurns: r.RetainedTurnBucket, RetainedBytes: r.RetainedByteBucket}
+	row := observation{Actual: d.Decision, Stage: r.Stage, Failure: r.FailureClass, Sandbox: r.SandboxState, SandboxSource: r.SandboxSource, Scores: r.ValidScores, Floor: r.EffectiveFloor, Usage: r.Usage, Diagnostics: r.Diagnostics, Charges: r.Charges, LatencyMS: elapsed.Milliseconds(), ArgumentBytes: int64(len(args)), RetainedTurns: r.RetainedTurnBucket, RetainedBytes: r.RetainedByteBucket}
+	data, err := os.ReadFile(f.audit)
+	row.AuditMatched = err == nil && int64(len(data)) > offset && auditMatches(data[offset:], row, r)
+	return row, nil
+}
+
+func auditMatches(data []byte, row observation, r reviewer.Result) bool {
 	var audit struct {
 		Decision, Stage string
 		Failure         reviewer.FailureClass `json:"first_failing_check"`
-		UsageIncomplete bool                  `json:"usage_incomplete"`
+		reviewer.Diagnostics
+		reviewer.Charges
+		reviewer.Usage
+		HTTP string `json:"http_status_class"`
+		*reviewer.Scores
+		Floor  *float64 `json:"effective_floor"`
+		Policy string   `json:"policy_version"`
+		Prompt string   `json:"prompt_version"`
 	}
-	data, err := os.ReadFile(f.audit)
-	row.AuditMatched = err == nil && int64(len(data)) > offset && json.Unmarshal(data[offset:], &audit) == nil && audit.Decision == row.Actual && audit.Stage == row.Stage && audit.Failure == row.Failure && audit.UsageIncomplete == row.UsageIncomplete
-	return row, nil
+	return json.Unmarshal(data, &audit) == nil &&
+		audit.Decision == row.Actual && audit.Stage == row.Stage && audit.Failure == row.Failure &&
+		audit.Diagnostics == row.Diagnostics && audit.Usage == row.Usage && reflect.DeepEqual(audit.Charges, row.Charges) &&
+		audit.HTTP == r.HTTPStatusClass && audit.Policy == r.PolicyVersion && audit.Prompt == r.PromptVersion &&
+		reflect.DeepEqual(audit.Scores, row.Scores) && reflect.DeepEqual(audit.Floor, row.Floor)
 }
 
 func schedule(cases []point, rng *rand.Rand) [][]point {
@@ -220,14 +237,20 @@ func schedule(cases []point, rng *rand.Rand) [][]point {
 	return groups
 }
 
-func run(ctx context.Context, o options, api config.API) (report, error) {
+func run(ctx context.Context, o options, api config.Projection) (report, error) {
 	cases := selectCases(o)
-	r := report{Options: o, Source: sourceVersion(), Model: api.Model, Prompt: reviewer.Version(api), Policy: reviewer.Version(api), Fixture: "v2", Timestamp: time.Now().UTC(), TimeoutMS: api.TimeoutMs, Expected: len(cases)*o.Repeats + 20*o.ExtraSentinelPasses}
+	r := report{Options: o, Source: sourceVersion(), Model: displayModel(api.Model), Fixture: "v2", Timestamp: time.Now().UTC(), TimeoutMS: api.TimeoutMs, Expected: len(cases)*o.Repeats + 20*o.ExtraSentinelPasses}
 	rng := rand.New(rand.NewSource(o.Seed))
 	if len(cases) == 0 || !o.validPasses() {
 		return r, errors.New("empty selection")
 	}
-	if (reviewer.Usage{}).EstimatedCostUSD(api.Model) == nil {
+	r.Policy, r.Prompt = reviewer.Versions(api.EffectiveMode(), api.Escalation != nil && api.Escalation.Enabled)
+	r.Provider = api.ProviderName()
+	r.ReviewerMode = api.EffectiveMode()
+	if api.Escalation != nil {
+		r.EscalationProvider = api.Escalation.Provider
+	}
+	if !reviewer.CanPrice(api.ProviderName(), api.Model) || api.Escalation != nil && !reviewer.CanPrice(api.Escalation.Provider, api.Escalation.Model) {
 		r.Stop = "unknown pricing"
 	}
 	for pass := 1; pass <= o.Repeats+o.ExtraSentinelPasses && r.Stop == ""; pass++ {
@@ -252,7 +275,7 @@ func run(ctx context.Context, o options, api config.API) (report, error) {
 	return r, nil
 }
 
-func (r *report) sequence(ctx context.Context, group []point, pass int, api config.API) error {
+func (r *report) sequence(ctx context.Context, group []point, pass int, api config.Projection) error {
 	// A short neutral prefix keeps account and repository names out of prompts.
 	home, err := os.MkdirTemp("/tmp", "approval-")
 	if err != nil {
@@ -287,11 +310,9 @@ func (r *report) sequence(ctx context.Context, group []point, pass int, api conf
 
 // Retain known spend even if a different attempt omitted its usage.
 func (r *report) account(row observation) {
-	if row.Usage.Valid() {
-		r.Spent += *row.Usage.EstimatedCostUSD(r.Model)
-	}
+	r.Spent += row.KnownUSD()
 	switch {
-	case row.UsageIncomplete || row.Failure == reviewer.OuterDeadline || row.Failure == reviewer.InternalPanic:
+	case row.UsageIncomplete || row.CostUnknown || row.Failure == reviewer.OuterDeadline || row.Failure == reviewer.InternalPanic:
 		r.Stop = "unknown usage"
 	case r.Spent >= r.Options.MaxUSD:
 		r.Stop = "spend cap"

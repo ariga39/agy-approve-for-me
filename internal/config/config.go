@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,48 +13,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/ariga39/agy-approve-for-me/internal/evidence"
+	"github.com/ariga39/agy-approve-for-me/internal/strictjson"
 )
 
 const Dir = ".config/agy-approve-for-me"
-
-type API struct {
-	BaseURL, APIKey, Model string
-	TimeoutMs              int64
-	MinAllowProbability    *float64 `json:"minAllowProbability,omitempty"`
-	MaxDenyProbability     *float64 `json:"maxDenyProbability,omitempty"`
-}
-
-// UnmarshalJSON distinguishes an absent probability from an explicit null.
-// The same decoder is used by the hook and the benchmark API projection.
-func (a *API) UnmarshalJSON(data []byte) error {
-	type plain API
-	v := plain{Model: "gpt-6-luna"}
-	input := struct {
-		*plain
-		Min json.RawMessage `json:"minAllowProbability"`
-		Max json.RawMessage `json:"maxDenyProbability"`
-	}{plain: &v}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&input) != nil || input.Min != nil && input.Max != nil {
-		return invalid
-	}
-	switch {
-	case input.Max != nil:
-		if json.Unmarshal(input.Max, &v.MaxDenyProbability) != nil || v.MaxDenyProbability == nil {
-			return invalid
-		}
-	case input.Min != nil:
-		if json.Unmarshal(input.Min, &v.MinAllowProbability) != nil || v.MinAllowProbability == nil {
-			return invalid
-		}
-	default:
-		floor := .85
-		v.MinAllowProbability = &floor
-	}
-	*a = API(v)
-	return nil
-}
 
 type Policy struct {
 	StandingRules       []string `json:"standingRules"`
@@ -73,10 +33,11 @@ type Audit struct {
 	Path    string
 }
 type Config struct {
-	Files  []evidence.FileEvidence `json:"-"`
-	API    API
-	Policy Policy
-	Audit  Audit
+	Files      []evidence.FileEvidence `json:"-"`
+	API        API
+	Escalation *Escalation `json:"escalation,omitempty"`
+	Policy     Policy
+	Audit      Audit
 }
 
 func Expand(home, path string) string {
@@ -97,17 +58,6 @@ var invalid = errors.New("invalid host configuration")
 
 func Load(home string) (Config, error) {
 	var c Config
-	limit := 16384
-	// A pointer distinguishes an omitted budget from explicit JSON null.
-	input := struct {
-		*Config
-		Policy struct {
-			*Policy
-			Limit *int `json:"maxTrustedRuleBytes"`
-		}
-	}{Config: &c}
-	input.Policy.Policy = &c.Policy
-	input.Policy.Limit = &limit
 	f, e := openConfig(home)
 	if e != nil {
 		return c, e
@@ -117,18 +67,16 @@ func Load(home string) (Config, error) {
 	if e != nil {
 		return c, invalid
 	}
-	dec := json.NewDecoder(reader)
-	dec.DisallowUnknownFields()
-	if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF || input.Policy.Limit == nil {
-		return c, invalid
+	if err := decode(reader, &c, true); err != nil {
+		return c, err
 	}
 	file, e := reader.Finish()
 	if e != nil || file.Mode != 0600 {
 		return c, invalid
 	}
 	c.Files = []evidence.FileEvidence{file}
-	c.Policy.MaxTrustedRuleBytes = *input.Policy.Limit
-	if !validAPI(c.API) || c.Policy.MaxUserHistoryBytes <= 0 {
+
+	if c.Policy.MaxUserHistoryBytes <= 0 {
 		return c, invalid
 	}
 	if err := c.loadRules(home); err != nil {
@@ -211,33 +159,78 @@ func openConfig(home string) (*os.File, error) {
 	return f, nil
 }
 
-func validAPI(a API) bool {
-	u, e := url.Parse(a.BaseURL)
-	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-		!(u.Scheme == "https" || (u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()))) ||
-		strings.TrimSpace(a.APIKey) == "" || a.APIKey == "REPLACE_ME" || strings.TrimSpace(a.Model) == "" {
-		return false
-	}
-	if a.TimeoutMs <= 0 {
-		return false
-	}
-	if cap := a.MaxDenyProbability; cap != nil {
-		return a.MinAllowProbability == nil && *cap > 0 && *cap < 1
-	}
-	return a.MinAllowProbability != nil && *a.MinAllowProbability > 0 && *a.MinAllowProbability <= 1
-}
-
-// LoadAPI projects only the reviewer connection and thresholds. It never opens rule files.
-func LoadAPI(home string) (API, error) {
+// Projection decoding intentionally ignores host policy and never opens rule files.
+func LoadAPI(home string) (Projection, error) {
 	f, err := openConfig(home)
 	if err != nil {
-		return API{}, err
+		return Projection{}, err
 	}
 	defer f.Close()
-	var input struct{ API API }
-	dec := json.NewDecoder(f)
-	if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF || !validAPI(input.API) {
-		return API{}, invalid
+	var c Config
+	if err := decode(f, &c, false); err != nil {
+		return Projection{}, err
 	}
-	return input.API, nil
+	return Projection{API: c.API, Escalation: c.Escalation}, nil
+}
+
+// Validate applies the same resolver after benchmark overrides.
+func (p Projection) Validate() error {
+	data, err := json.Marshal(p)
+	if err != nil {
+		return invalid
+	}
+	return decode(bytes.NewReader(data), &Config{}, false)
+}
+
+func isASCII(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r >= utf8.RuneSelf }) < 0
+}
+
+func decode(r io.Reader, c *Config, full bool) error {
+	data, err := io.ReadAll(r)
+	if err != nil || strictjson.CheckKeys(data, func(key, folded string) bool {
+		// Preserve ASCII aliases without letting Unicode spellings bind ASCII fields.
+		return isASCII(key) || !isASCII(folded)
+	}) != nil {
+		return invalid
+	}
+	var input struct{ API, Escalation, Policy, Audit json.RawMessage }
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if full {
+		dec.DisallowUnknownFields()
+	}
+	if dec.Decode(&input) != nil {
+		return invalid
+	}
+	p, err := resolve(input.API, input.Escalation)
+	if err != nil {
+		return err
+	}
+	c.API, c.Escalation = p.API, p.Escalation
+	if !full {
+		return nil
+	}
+	limit := 16384
+	policy := struct {
+		*Policy
+		Limit *int `json:"maxTrustedRuleBytes"`
+	}{&c.Policy, &limit}
+	for _, part := range []struct {
+		raw json.RawMessage
+		dst any
+	}{{input.Policy, &policy}, {input.Audit, &c.Audit}} {
+		if part.raw == nil {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(part.raw))
+		dec.DisallowUnknownFields()
+		if dec.Decode(part.dst) != nil {
+			return invalid
+		}
+	}
+	if policy.Limit == nil {
+		return invalid
+	}
+	c.Policy.MaxTrustedRuleBytes = *policy.Limit
+	return nil
 }

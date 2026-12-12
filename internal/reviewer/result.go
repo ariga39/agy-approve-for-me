@@ -13,11 +13,17 @@ import (
 const LegacyVersion = "v2"
 const DenialVersion = "v3"
 
-func Version(api config.API) string {
-	if api.MaxDenyProbability != nil {
-		return DenialVersion
+func Versions(mode string, cascade bool) (policy, prompt string) {
+	switch {
+	case mode == config.AllowFloor:
+		return LegacyVersion, LegacyVersion
+	case mode == config.Verdict:
+		return DenialVersion, "v3-responses"
+	case cascade:
+		return DenialVersion, "v3+responses"
+	default:
+		return DenialVersion, DenialVersion
 	}
-	return LegacyVersion
 }
 
 type FailureClass string
@@ -88,18 +94,57 @@ type Scores struct {
 	Category  string   `json:"reason_category"`
 }
 
+// Diagnostics separates the final route from cumulative request history.
+type Diagnostics struct {
+	PrimaryProvider           string       `json:"provider,omitempty"`
+	PrimaryMode               string       `json:"mode,omitempty"`
+	EffectiveRoute            string       `json:"effective_route,omitempty"`
+	DecisionSource            string       `json:"decision_source,omitempty"`
+	PrimarySent               bool         `json:"primary_sent,omitempty"`
+	EscalationSendCount       int          `json:"escalation_send_count,omitempty"`
+	PrimaryLatencyMS          int64        `json:"primary_latency_ms,omitempty"`
+	EscalationLatencyMS       int64        `json:"escalation_latency_ms,omitempty"`
+	EscalationTriggered       bool         `json:"escalation_triggered,omitempty"`
+	EscalationSent            bool         `json:"escalation_sent,omitempty"`
+	EscalationProvider        string       `json:"escalation_provider,omitempty"`
+	EscalationFailureClass    FailureClass `json:"escalation_failure_class,omitempty"`
+	EscalationHTTPStatusClass string       `json:"escalation_http_status_class,omitempty"`
+	VerdictCategory           string       `json:"verdict_reason_category,omitempty"`
+	VerdictRisk               string       `json:"verdict_risk_level,omitempty"`
+}
+
+// IncludePrior preserves the last triggered escalation even when freshness
+// revalidation replaces the verdict with a local or single-provider decision.
+func (r *Result) IncludePrior(prior Result) {
+	// Keep earlier subtotals if the later counters overflow.
+	totals := prior.Accounting
+	totals.Add(r.Accounting)
+	r.Accounting = totals
+	r.PrimarySent = r.PrimarySent || prior.PrimarySent
+	r.EscalationSendCount += prior.EscalationSendCount
+	r.PrimaryLatencyMS += prior.PrimaryLatencyMS
+	r.EscalationLatencyMS += prior.EscalationLatencyMS
+	r.EscalationSent = r.EscalationSent || prior.EscalationSent
+	if !r.EscalationTriggered && prior.EscalationTriggered {
+		r.EscalationTriggered = true
+		r.EscalationProvider = prior.EscalationProvider
+		r.EscalationFailureClass = prior.EscalationFailureClass
+		r.EscalationHTTPStatusClass = prior.EscalationHTTPStatusClass
+	}
+}
+
 type Result struct {
-	Reason                                 string
-	FailureClass                           FailureClass
-	Stage                                  string
-	ToolFamily                             ToolFamily
-	SandboxState                           SandboxState
-	SandboxSource                          SandboxSource
-	HTTPStatusClass                        string
-	ValidScores                            *Scores
-	EffectiveFloor                         *float64
-	Usage                                  Usage
-	UsageIncomplete                        bool `json:",omitempty"`
+	Reason          string
+	FailureClass    FailureClass
+	Stage           string
+	ToolFamily      ToolFamily
+	SandboxState    SandboxState
+	SandboxSource   SandboxSource
+	HTTPStatusClass string
+	ValidScores     *Scores
+	EffectiveFloor  *float64
+	Accounting
+	Diagnostics
 	PolicyVersion, PromptVersion           string
 	RetainedTurnBucket, RetainedByteBucket string
 }
@@ -216,8 +261,14 @@ func Prepare(home, exe string, c config.Config, in policy.Input) Plan {
 func (p *Plan) prepare(home string, c config.Config, in policy.Input) Result {
 	const blocked = "Protected target or invalid tool call."
 	r := newResult(in.ToolCall)
-	r.PolicyVersion = Version(c.API)
-	r.PromptVersion = r.PolicyVersion
+	r.PrimaryProvider = c.API.ProviderName()
+	r.PrimaryMode = c.API.EffectiveMode()
+	r.EffectiveRoute = "single"
+	if c.Escalation != nil && c.Escalation.Enabled {
+		r.EffectiveRoute = "cascade"
+	}
+	r.DecisionSource = "local"
+	r.PolicyVersion, r.PromptVersion = Versions(r.PrimaryMode, r.EffectiveRoute == "cascade")
 	switch p.assessment.Result {
 	case policy.Allow:
 		return r

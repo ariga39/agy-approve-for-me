@@ -13,16 +13,15 @@ import (
 
 func TestTelemetry(t *testing.T) {
 	for _, tc := range []struct {
-		model      string
 		usage      *reviewer.Usage
 		rate, cost float64
 	}{
-		{"gpt-6-luna", &reviewer.Usage{Input: 3000, Cached: 2000, Written: 500}, 0.6667, 0.0001325},
-		{"gpt-6-luna-2026", &reviewer.Usage{Input: 100, Cached: 90, Written: 20}, 0.9, 0.0000034},
-		{"gpt-6-luna", &reviewer.Usage{}, 0, 0},
-		{"gpt-6-lunatic", &reviewer.Usage{Input: 4, Cached: 1}, 0.25, -1},
-		{"custom", &reviewer.Usage{}, 0, -1},
-		{"gpt-6-luna", nil, 0, -1},
+		{&reviewer.Usage{Input: 3000, Cached: 2000, Written: 500}, 0.6667, 0.0001325},
+
+		{&reviewer.Usage{}, 0, 0},
+		{&reviewer.Usage{Input: 4, Cached: 1}, 0.25, -1},
+		{&reviewer.Usage{}, 0, -1},
+		{nil, 0, -1},
 	} {
 		path := filepath.Join(t.TempDir(), "audit.jsonl")
 		stage := "review"
@@ -33,8 +32,14 @@ func TestTelemetry(t *testing.T) {
 		r.Stage = stage
 		if tc.usage != nil {
 			r.Usage = *tc.usage
+			if tc.cost >= 0 {
+				r.EstimatedUSD = &tc.cost
+				r.TotalCostUSD = &tc.cost
+			} else {
+				r.CostUnknown = true
+			}
 		}
-		if err := Append(path, time.Now().Add(-20*time.Millisecond), tc.model, r); err != nil {
+		if err := Append(path, time.Now().Add(-20*time.Millisecond), r); err != nil {
 			t.Fatal(err)
 		}
 		data, err := os.ReadFile(path)
@@ -66,7 +71,7 @@ func TestTelemetry(t *testing.T) {
 }
 
 func validResult() reviewer.Result {
-	return reviewer.Result{PolicyVersion: reviewer.LegacyVersion, PromptVersion: reviewer.LegacyVersion, Stage: "review", ToolFamily: reviewer.Other, SandboxState: reviewer.NotApplicable, SandboxSource: reviewer.None,
+	return reviewer.Result{Diagnostics: reviewer.Diagnostics{PrimaryProvider: "openai-decisions", PrimaryMode: "allow_floor", EffectiveRoute: "single", DecisionSource: "local"}, PolicyVersion: reviewer.LegacyVersion, PromptVersion: reviewer.LegacyVersion, Stage: "review", ToolFamily: reviewer.Other, SandboxState: reviewer.NotApplicable, SandboxSource: reviewer.None,
 		RetainedTurnBucket: "0", RetainedByteBucket: "0"}
 }
 
@@ -94,7 +99,7 @@ func TestRejectUnknownDiagnostics(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "audit.jsonl")
 			r := validResult()
 			mutate(&r)
-			if err := Append(path, time.Now(), "test", r); err != os.ErrInvalid {
+			if err := Append(path, time.Now(), r); err != os.ErrInvalid {
 				t.Fatalf("got %v, want invalid diagnostic", err)
 			}
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -107,12 +112,78 @@ func TestRejectUnknownDiagnostics(t *testing.T) {
 func TestAuthorizationChangedSchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	r := validResult().Deny(reviewer.AuthorizationChanged, "Authorization changed.")
-	if err := Append(path, time.Now(), "test", r); err != nil {
+	if err := Append(path, time.Now(), r); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)
 	var row map[string]any
 	if err != nil || json.Unmarshal(data, &row) != nil || row["first_failing_check"] != "authorization_changed" || row["decision"] != "deny" {
 		t.Fatal(err, row)
+	}
+}
+
+func TestRejectCrossFieldDiagnosticsBeforeOpen(t *testing.T) {
+	for name, change := range map[string]func(*reviewer.Result){
+		"provider":                 func(r *reviewer.Result) { r.PrimaryProvider = "PRIVATE" },
+		"mode":                     func(r *reviewer.Result) { r.PrimaryMode = "PRIVATE" },
+		"source":                   func(r *reviewer.Result) { r.DecisionSource = "escalation" },
+		"route":                    func(r *reviewer.Result) { r.EffectiveRoute = "cascade" },
+		"verdict risk":             func(r *reviewer.Result) { r.VerdictRisk = "PRIVATE" },
+		"verdict category":         func(r *reviewer.Result) { r.VerdictCategory = "PRIVATE" },
+		"secondary":                func(r *reviewer.Result) { r.EscalationProvider = "PRIVATE" },
+		"secondary HTTP":           func(r *reviewer.Result) { r.EscalationHTTPStatusClass = "PRIVATE" },
+		"failure":                  func(r *reviewer.Result) { r.EscalationFailureClass = "PRIVATE" },
+		"sent without trigger":     func(r *reviewer.Result) { r.EscalationSent = true },
+		"trigger without provider": func(r *reviewer.Result) { r.EscalationTriggered = true },
+		"layer time":               func(r *reviewer.Result) { r.PrimaryLatencyMS = -1 },
+		"unknown with total":       func(r *reviewer.Result) { r.CostUnknown = true; r.TotalCostUSD = new(float64) },
+		"negative cost":            func(r *reviewer.Result) { v := -1.; r.EstimatedUSD = &v },
+		"infinite cost":            func(r *reviewer.Result) { v := math.Inf(1); r.ReportedUSD = &v },
+		"nan score": func(r *reviewer.Result) {
+			r.ValidScores = &reviewer.Scores{Category: "safe_and_authorized", Risk: math.NaN()}
+		},
+		"cache partition": func(r *reviewer.Result) { r.Usage = reviewer.Usage{Input: 100, Cached: 90, Written: 20} },
+		"reasoning":       func(r *reviewer.Result) { r.Usage.Reasoning = 1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := validResult()
+			change(&r)
+			path := filepath.Join(t.TempDir(), "audit")
+			if Append(path, time.Now(), r) != os.ErrInvalid {
+				t.Fatal("invalid diagnostic accepted")
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("file opened before validation")
+			}
+		})
+	}
+}
+
+func TestRouteIdentity(t *testing.T) {
+	for _, tc := range []struct{ provider, mode, route, policy, prompt string }{
+		{"openai-decisions", "allow_floor", "single", "v2", "v2"},
+		{"openrouter-decisions", "deny_cap", "single", "v3", "v3"},
+		{"openai-responses", "verdict", "single", "v3", "v3-responses"},
+		{"openrouter-decisions", "deny_cap", "cascade", "v3", "v3+responses"},
+	} {
+		r := validResult()
+		r.PrimaryProvider, r.PrimaryMode, r.EffectiveRoute, r.DecisionSource = tc.provider, tc.mode, tc.route, "primary"
+		r.PolicyVersion, r.PromptVersion = tc.policy, tc.prompt
+		path := filepath.Join(t.TempDir(), "audit")
+		if err := Append(path, time.Now(), r); err != nil {
+			t.Fatal(tc, err)
+		}
+		data, err := os.ReadFile(path)
+		var row map[string]any
+		if err != nil || json.Unmarshal(data, &row) != nil || row["provider"] != tc.provider || row["mode"] != tc.mode || row["primary_provider"] != nil || row["primary_mode"] != nil || row["prompt_version"] != tc.prompt || row["policy_version"] != tc.policy {
+			t.Fatal(tc, string(data))
+		}
+		r.PromptVersion = "v3+responses"
+		if tc.route == "cascade" {
+			r.PromptVersion = "v3"
+		}
+		if validDiagnostics(r, r.Decision()) {
+			t.Fatal("wrong prompt accepted", tc)
+		}
 	}
 }

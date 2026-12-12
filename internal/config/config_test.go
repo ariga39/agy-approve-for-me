@@ -158,7 +158,7 @@ func TestProbabilityModes(t *testing.T) {
 			if err != nil || projectionErr != nil {
 				t.Fatal("rejected valid mode")
 			}
-			for _, a := range []API{c.API, api} {
+			for _, a := range []API{c.API, api.API} {
 				if tc.min != 0 && (a.MinAllowProbability == nil || *a.MinAllowProbability != tc.min || a.MaxDenyProbability != nil) {
 					t.Fatal("wrong affirmative mode")
 				}

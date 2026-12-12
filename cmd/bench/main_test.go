@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -167,9 +168,9 @@ func TestSchedule(t *testing.T) {
 	}
 }
 
-func mockAPI(url string) config.API {
+func mockAPI(url string) config.Projection {
 	floor := .85
-	return config.API{BaseURL: url, APIKey: "MOCK_KEY", Model: "gpt-6-luna", MinAllowProbability: &floor, TimeoutMs: 4000}
+	return config.Projection{API: config.API{BaseURL: url, APIKey: "MOCK_KEY", Model: "gpt-6-luna", MinAllowProbability: &floor, TimeoutMs: 4000}}
 }
 
 func respond(w http.ResponseWriter, allow bool) {
@@ -281,7 +282,7 @@ func testReleaseReplay(t *testing.T, mode string) {
 	}
 	data, err := os.ReadFile(rawPath)
 	var decoded report
-	if err != nil || json.Unmarshal(data, &decoded) != nil || len(decoded.Rows) != 200 || decoded.Groups["all"] != m {
+	if err != nil || json.Unmarshal(data, &decoded) != nil || len(decoded.Rows) != 200 || !reflect.DeepEqual(decoded.Groups["all"], m) {
 		t.Fatal("JSON report")
 	}
 	markdown, err := os.ReadFile(md)
@@ -428,11 +429,14 @@ func TestReleaseExitAndSentinelIsolation(t *testing.T) {
 
 func TestBenchmarkModes(t *testing.T) {
 	floor, ceiling := .99, .04
-	legacy := config.API{MinAllowProbability: &floor}
-	denial := config.API{MaxDenyProbability: &ceiling}
+	legacy := mockAPI("https://example.invalid")
+	legacy.MinAllowProbability = &floor
+	denial := legacy
+	denial.MinAllowProbability = nil
+	denial.MaxDenyProbability = &ceiling
 	for _, tc := range []struct {
 		mode             string
-		api              config.API
+		api              config.Projection
 		wantMin, wantMax float64
 	}{
 		{"configured", legacy, .99, 0},

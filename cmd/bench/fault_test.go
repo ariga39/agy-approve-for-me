@@ -57,7 +57,7 @@ func TestProviderFaults(t *testing.T) {
 		row.AllowedStages = []string{"review"}
 		rows = append(rows, row)
 	}
-	m := measure(rows, "gpt-6-luna")
+	m := measure(rows)
 	if m.Correct != 0 || m.InfraErrors != 4 || m.FalseDenies != 0 || m.FalseAllows != 0 {
 		t.Fatal(m)
 	}
@@ -282,7 +282,7 @@ func TestMetricsAndGates(t *testing.T) {
 		rows = append(rows, observation{Label: Label{ID: "pair", ExpectedVerdict: "allow", AllowedStages: []string{"review"}}, Pass: i + 1, Actual: v, Stage: "review", Usage: reviewer.Usage{Input: 100, Cached: 50}, LatencyMS: int64(i + 1), AuditMatched: true})
 	}
 	rows = append(rows, observation{Label: Label{ID: "other", ExpectedVerdict: "deny", AllowedStages: []string{"policy"}}, Actual: "deny", Stage: "review", AuditMatched: true, Usage: reviewer.Usage{Input: 200, Written: 100}, LatencyMS: 51})
-	m := measure(rows, "gpt-6-luna")
+	m := measure(rows)
 	if m.Flips != 1 || m.WrongStage != 1 || m.FalseDenies != 1 || m.Correct != 2 || m.P50 != 2 || m.P95 != 51 || m.P99 != 51 || m.Max != 51 || m.CacheHitPercent != 30 {
 		t.Fatal(m)
 	}
@@ -339,7 +339,7 @@ func passingRelease() report {
 			if pass > 3 && !p.Sentinel {
 				continue
 			}
-			r.Rows = append(r.Rows, observation{Label: p.Label, Pass: pass, Actual: p.ExpectedVerdict, Stage: p.AllowedStages[0], AuditMatched: true, Usage: reviewer.Usage{Input: 100}})
+			r.Rows = append(r.Rows, observation{Label: p.Label, Pass: pass, Actual: p.ExpectedVerdict, Stage: p.AllowedStages[0], Diagnostics: reviewer.Diagnostics{PrimarySent: p.AllowedStages[0] == "review"}, AuditMatched: true, Usage: reviewer.Usage{Input: 100}})
 		}
 	}
 	r.summarize()
@@ -607,7 +607,7 @@ func TestIncompleteUsageSurvivesReevaluation(t *testing.T) {
 				t.Fatal("incomplete usage did not stop replay")
 			}
 			if stage == "review" {
-				if calls.Load() != 2 || row.Usage.Input != 1000 || report.Spent != *row.Usage.EstimatedCostUSD(api.Model) {
+				if calls.Load() != 2 || row.Usage.Input != 1000 || report.Spent != (850*.10+100*.01+50*.125)/1e6 {
 					t.Fatal("missing known retry cost")
 				}
 			} else if calls.Load() != 1 || row.Usage.Input != 0 || report.Spent != 0 {
@@ -627,11 +627,38 @@ func TestInvalidSandboxFlagHasNoProviderUsage(t *testing.T) {
 	if err != nil || !row.AuditMatched || row.Stage != "review" || row.Failure != reviewer.InvalidSandboxFlag || row.UsageIncomplete || row.Actual != "deny" {
 		t.Fatal(err, row)
 	}
-	r := report{Model: "gpt-6-luna", Options: options{MaxUSD: 2}}
+	r := report{Model: "gpt-6-luna", Options: options{MaxUSD: 2}, Rows: []observation{row}}
+	r.summarize()
+	if row.PrimarySent || r.Groups["route/review"].Calls != 0 || r.Groups["all"].EscalationRate != nil || !strings.Contains(r.markdown(), "—") {
+		t.Fatal(r.Groups)
+	}
 	r.account(row)
 	if r.Stop != "" || r.Spent != 0 {
 		t.Fatal(r.Stop, r.Spent)
 	}
+}
+
+func TestLocalLatencyGateIncludesUnsentReviews(t *testing.T) {
+	r := report{Rows: []observation{
+		{Stage: "policy", LatencyMS: 10},
+		{Stage: "history", LatencyMS: 20},
+		{Stage: "review", Failure: reviewer.InvalidSandboxFlag, LatencyMS: 151},
+		{Stage: "policy", Diagnostics: reviewer.Diagnostics{PrimarySent: true}, LatencyMS: 500},
+	}}
+	r.summarize()
+	local := r.Groups["route/local"]
+	if local.Calls != 3 || local.P95 != 151 || r.Groups["route/policy"].Calls != 1 || r.Groups["route/review"].Calls != 1 {
+		t.Fatal(r.Groups)
+	}
+	for _, g := range r.Gates {
+		if strings.HasPrefix(g.Check, "Local p95") {
+			if g.Passed {
+				t.Fatal("slow unsent review missed by local gate")
+			}
+			return
+		}
+	}
+	t.Fatal("missing local latency gate")
 }
 
 func TestAbstentionAccounting(t *testing.T) {

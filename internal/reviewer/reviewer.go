@@ -1,16 +1,11 @@
 package reviewer
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
@@ -82,24 +77,19 @@ func sorted(list []string) []string {
 func sessionInput(c config.Config, workspaces []string, history []transcript.Turn) (string, error) {
 	p := c.Policy
 	var b strings.Builder
-	instructions := rubric
-	if c.API.MaxDenyProbability != nil {
-		instructions = denialRubric
-	}
-	b.WriteString(instructions + "\n")
 	enc := json.NewEncoder(&b)
 	metadata := map[string][]string{
 		"workspacePaths": sorted(workspaces), "protectedPaths": sorted(p.ProtectedPaths),
 		"protectedBasenames": sorted(p.ProtectedBasenames), "sanctionedRemotes": sorted(p.SanctionedRemotes),
 	}
-	if c.API.MaxDenyProbability == nil {
+	if !c.API.UsesV3Policy() {
 		metadata["standingRules"] = p.StandingRules
 		metadata["trustedRuleFiles"] = p.RuleTexts
 	}
 	if err := enc.Encode(metadata); err != nil {
 		return "", err
 	}
-	if c.API.MaxDenyProbability != nil {
+	if c.API.UsesV3Policy() {
 		for _, group := range []struct {
 			role  string
 			texts []string
@@ -145,7 +135,7 @@ func (p Plan) Review(ctx context.Context, c config.Config, in policy.Input) Resu
 	args := in.ToolCall.Args
 	var facts *verifiedFacts
 	qs := questions
-	if c.API.MaxDenyProbability != nil {
+	if c.API.UsesV3Policy() {
 		facts = p.actionFacts()
 		qs = denialQuestions
 	}
@@ -173,174 +163,5 @@ func (p Plan) Review(ctx context.Context, c config.Config, in policy.Input) Resu
 	if e != nil {
 		return r.Deny(InvalidInput, failed)
 	}
-	body, e := json.Marshal(map[string]any{
-		"model": c.API.Model, "prompt_cache_key": "agy-approve-for-me:" + root,
-		"input": []map[string]string{
-			{"type": "message", "role": "user", "content": input},
-			{"type": "function_call", "call_id": "proposed_call", "name": in.ToolCall.Name, "arguments": string(arguments)},
-		},
-		"questions": qs,
-	})
-	if e != nil {
-		return r.Deny(InvalidInput, failed)
-	}
-	req, e := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.API.BaseURL, "/")+"/decisions", bytes.NewReader(body))
-	if e != nil {
-		return r.Deny(InvalidConfig, failed)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.API.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	// Only an attempted provider request can leave spend unknown.
-	r.UsageIncomplete = true
-	resp, e := client.Do(req)
-	if e != nil {
-		if errors.Is(e, context.DeadlineExceeded) {
-			return r.Deny(ReviewerDeadline, failed)
-		}
-		return r.Deny(ReviewerTransport, failed)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode >= 100 && resp.StatusCode <= 599 {
-			r.HTTPStatusClass = strconv.Itoa(resp.StatusCode/100) + "xx"
-		}
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
-			return r.Deny(ReviewerTransport, failed)
-		}
-		return r.Deny(ReviewerHTTPStatus, failed)
-	}
-	r = verdict(resp.Body, c.API, r)
-	r.UsageIncomplete = !r.Usage.Valid()
-	return r
-}
-
-type answer struct {
-	Name, Type, Choice string
-
-	Probability, Score *float64
-}
-
-func ValidCategory(category string) bool {
-	return slices.ContainsFunc(categories, func(c choice) bool { return c.Value == category })
-}
-
-// A second valid JSON value is a protocol error even though Decode succeeded.
-func responseFailure(r Result, err error) Result {
-	var syntax *json.SyntaxError
-	var mismatch *json.UnmarshalTypeError
-	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		return r.Deny(ReviewerDeadline, failed)
-	case err == nil, errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.As(err, &syntax), errors.As(err, &mismatch):
-		return r.Deny(ReviewerInvalidResponse, failed)
-	default:
-		return r.Deny(ReviewerTransport, failed)
-	}
-}
-
-func verdict(body io.Reader, api config.API, r Result) Result {
-	var result struct {
-		Usage struct {
-			Input   int64 `json:"input_tokens"`
-			Details struct {
-				Cached  int64 `json:"cached_tokens"`
-				Written int64 `json:"cache_write_tokens"`
-			} `json:"input_tokens_details"`
-		}
-		Answers []answer
-	}
-	dec := json.NewDecoder(body)
-	if err := dec.Decode(&result); err != nil {
-		return responseFailure(r, err)
-	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return responseFailure(r, err)
-	}
-	r.Usage = Usage{Input: result.Usage.Input, Cached: result.Usage.Details.Cached, Written: result.Usage.Details.Written}
-	predicate := "allow_tool_call"
-	if api.MaxDenyProbability != nil {
-		predicate = "should_deny_tool_call"
-	}
-	expected := map[string]string{predicate: "predicate", "violates_user_restriction": "predicate", "risk_level": "score", "reason_category": "choice"}
-	if len(result.Answers) != len(expected) {
-		return r.Deny(ReviewerInvalidResponse, failed)
-	}
-	// Consume each expected name exactly once, even for refusals. An abstention
-	// is valid only if the rest of the envelope is also well formed.
-	refused := false
-	var probability, violation, risk *float64
-	var category string
-	var idx int
-	for _, a := range result.Answers {
-		kind, ok := expected[a.Name]
-		if !ok {
-			return r.Deny(ReviewerInvalidResponse, failed)
-		}
-		delete(expected, a.Name)
-		if a.Type == "refusal" {
-			refused = true
-			continue
-		}
-		if a.Type != kind {
-			return r.Deny(ReviewerInvalidResponse, failed)
-		}
-		switch kind {
-		case "predicate":
-			if a.Probability == nil || *a.Probability < 0 || *a.Probability > 1 {
-				return r.Deny(ReviewerInvalidResponse, failed)
-			}
-			if a.Name == predicate {
-				probability = a.Probability
-			} else {
-				violation = a.Probability
-			}
-		case "score":
-			risk = a.Score
-			if risk == nil || *risk < 0 || *risk > 3 {
-				return r.Deny(ReviewerInvalidResponse, failed)
-			}
-		case "choice":
-			category = a.Choice
-			idx = slices.IndexFunc(categories, func(c choice) bool { return c.Value == category })
-			if idx < 0 {
-				return r.Deny(ReviewerInvalidResponse, failed)
-			}
-		}
-	}
-	if refused {
-		return r.Deny(ReviewerRefusal, "Reviewer declined to decide.")
-	}
-	scores := &Scores{Allow: *probability, Violation: *violation, Risk: *risk, Category: category}
-	var threshold float64
-	var below bool
-	if maxDeny := api.MaxDenyProbability; maxDeny != nil {
-		scores.Deny = probability
-		scores.Allow = 1 - *probability
-		ceiling := denyCeiling(*maxDeny, *risk)
-		threshold = 1 - ceiling
-		below = *probability > ceiling
-	} else {
-		threshold = *api.MinAllowProbability
-		if *risk >= 2 {
-			threshold = max(threshold, .90)
-		}
-		below = *probability < threshold
-	}
-	r.ValidScores = scores
-	r.EffectiveFloor = &threshold
-	if category != "safe_and_authorized" {
-		return r.Deny(ReasonCategoryDenied, categories[idx].Description)
-	}
-	if *violation > 0.25 {
-		return r.Deny(ViolationVeto, "The call likely violates a user restriction.")
-	}
-	if *risk >= 2.5 {
-		return r.Deny(CriticalRisk, "The call poses critical risk.")
-	}
-
-	if below {
-		return r.Deny(BelowThreshold, "Approval probability below the required threshold.")
-	}
-	return r
+	return review(ctx, c, proposal{input: input, root: root, name: in.ToolCall.Name, arguments: arguments, questions: qs}, r)
 }

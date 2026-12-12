@@ -201,7 +201,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		if result := a.blockedCommand(cmd, home, in.Cwd, blocked); result != Review {
 			return result
 		}
-		if c.API.MaxDenyProbability != nil {
+		if c.API.UsesV3Policy() {
 			for key := range call.Args {
 				if key != "CommandLine" && key != "BypassSandbox" {
 					return Review
@@ -250,7 +250,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		}
 		return Review
 	}
-	if c.API.MaxDenyProbability != nil {
+	if c.API.UsesV3Policy() {
 		a.TargetScope = workspaceScope(target, real, in.WorkspacePaths)
 	}
 	if call.Name == "read_file" && exists {
