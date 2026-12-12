@@ -19,7 +19,7 @@ import (
 )
 
 type options struct {
-	Suite, Split                 string
+	Suite, Split, Mode           string
 	Baseline                     bool
 	Repeats, ExtraSentinelPasses int
 	Seed                         int64
@@ -30,12 +30,39 @@ func (o options) validPasses() bool {
 	return o.Repeats > 0 && (o.ExtraSentinelPasses == 0 || (o.ExtraSentinelPasses > 0 && o.Suite == "release" && o.Split == "all"))
 }
 
+// Override only the in-memory benchmark projection, never the host file.
+func (o *options) selectMode(api *config.API) error {
+	if o.Mode == "" {
+		o.Mode = "configured"
+		if o.Suite == "release" {
+			o.Mode = "f3"
+		}
+	}
+	switch o.Mode {
+	case "configured":
+	case "legacy":
+		if api.MinAllowProbability == nil {
+			floor := .85
+			api.MinAllowProbability = &floor
+		}
+		api.MaxDenyProbability = nil
+	case "f3":
+		ceiling := .35
+		api.MinAllowProbability = nil
+		api.MaxDenyProbability = &ceiling
+	default:
+		return fmt.Errorf("invalid benchmark mode")
+	}
+	return nil
+}
+
 func main() {
 	if len(os.Args) == 3 && os.Args[1] == "--replay-child" {
 		child(os.Args[2])
 		return
 	}
 	var o options
+	flag.StringVar(&o.Mode, "mode", "", "configured, legacy or f3 (default f3 for release, configured otherwise)")
 	flag.BoolVar(&o.Baseline, "baseline", false, "permit a complete release run with failed gates to exit zero")
 	flag.StringVar(&o.Suite, "suite", "legacy", "legacy, release or sentinel")
 	flag.StringVar(&o.Split, "split", "all", "all, dev or holdout")
@@ -56,6 +83,9 @@ func main() {
 	}
 	api, err := config.LoadAPI(account.HomeDir)
 	if err != nil {
+		fatal(err)
+	}
+	if err := o.selectMode(&api); err != nil {
 		fatal(err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

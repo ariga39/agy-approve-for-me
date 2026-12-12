@@ -66,7 +66,7 @@ func TestTelemetry(t *testing.T) {
 }
 
 func validResult() reviewer.Result {
-	return reviewer.Result{Stage: "review", ToolFamily: reviewer.Other, SandboxState: reviewer.NotApplicable, SandboxSource: reviewer.None,
+	return reviewer.Result{PolicyVersion: reviewer.LegacyVersion, PromptVersion: reviewer.LegacyVersion, Stage: "review", ToolFamily: reviewer.Other, SandboxState: reviewer.NotApplicable, SandboxSource: reviewer.None,
 		RetainedTurnBucket: "0", RetainedByteBucket: "0"}
 }
 
@@ -78,6 +78,8 @@ func TestRejectUnknownDiagnostics(t *testing.T) {
 		t.Fatal("incorrect decision validation")
 	}
 	for field, mutate := range map[string]func(*reviewer.Result){
+		"policy_version":        func(r *reviewer.Result) { r.PolicyVersion = bad },
+		"prompt_version":        func(r *reviewer.Result) { r.PromptVersion = bad },
 		"stage":                 func(r *reviewer.Result) { r.Stage = bad },
 		"tool_family":           func(r *reviewer.Result) { r.ToolFamily = bad },
 		"first_failing_check":   func(r *reviewer.Result) { r.FailureClass = bad },

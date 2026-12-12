@@ -34,7 +34,7 @@ func TestHostConfig(t *testing.T) {
 	write(valid)
 	c, e := Load(home)
 	must(e)
-	if c.API.APIKey != "test-only" || *c.API.MinAllowProbability != .85 {
+	if c.API.APIKey != "test-only" || c.API.MinAllowProbability == nil || *c.API.MinAllowProbability != .85 || c.API.MaxDenyProbability != nil {
 		t.Fatal("incorrect config")
 	}
 	info, e := os.Stat(path)
@@ -107,4 +107,65 @@ func TestTrustedRules(t *testing.T) {
 	load(rules, true)
 	must(os.WriteFile(file, []byte{0xff}, 0600))
 	load(rules, false)
+}
+
+func TestProbabilityModes(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, Dir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, field string
+		min, max    float64
+	}{
+		{"default", "", .85, 0},
+		{"legacy", `"minAllowProbability":0.99`, .99, 0},
+		{"legacy exact", `"minAllowProbability":1`, 1, 0},
+		{"denial", `"maxDenyProbability":0.35`, 0, .35},
+		{"tight denial", `"maxDenyProbability":0.01`, 0, .01},
+		{"both", `"minAllowProbability":0.99,"maxDenyProbability":0.35`, 0, 0},
+		{"min null", `"minAllowProbability":null`, 0, 0},
+		{"max null", `"maxDenyProbability":null`, 0, 0},
+		{"both with null", `"maxDenyProbability":null,"minAllowProbability":0.8`, 0, 0},
+		{"max one", `"maxDenyProbability":1`, 0, 0},
+		{"max zero", `"maxDenyProbability":0`, 0, 0},
+		{"max negative", `"maxDenyProbability":-0.2`, 0, 0},
+		{"max string", `"maxDenyProbability":"0.35"`, 0, 0},
+		{"min zero", `"minAllowProbability":0`, 0, 0},
+		{"min negative", `"minAllowProbability":-1`, 0, 0},
+		{"min large", `"minAllowProbability":1.1`, 0, 0},
+		{"min boolean", `"minAllowProbability":true`, 0, 0},
+		{"misspelled", `"maxDenyProbabilty":0.35`, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := tc.field
+			if fields != "" {
+				fields = "," + fields
+			}
+			body := `{"api":{"baseUrl":"https://example.org","apiKey":"test","timeoutMs":1000` + fields + `},"policy":{"maxUserHistoryBytes":10}}`
+			if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			c, err := Load(home)
+			api, projectionErr := LoadAPI(home)
+			if tc.min == 0 && tc.max == 0 {
+				if err == nil || projectionErr == nil {
+					t.Fatal("accepted invalid mode")
+				}
+				return
+			}
+			if err != nil || projectionErr != nil {
+				t.Fatal("rejected valid mode")
+			}
+			for _, a := range []API{c.API, api} {
+				if tc.min != 0 && (a.MinAllowProbability == nil || *a.MinAllowProbability != tc.min || a.MaxDenyProbability != nil) {
+					t.Fatal("wrong affirmative mode")
+				}
+				if tc.max != 0 && (a.MaxDenyProbability == nil || *a.MaxDenyProbability != tc.max || a.MinAllowProbability != nil) {
+					t.Fatal("wrong denial mode")
+				}
+			}
+		})
+	}
 }

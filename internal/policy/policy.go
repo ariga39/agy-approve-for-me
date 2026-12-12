@@ -96,9 +96,11 @@ const (
 )
 
 type PolicyOutcome struct {
-	Result  Result
-	Grant   BaselineGrant
-	Targets []string
+	Result            Result
+	Grant             BaselineGrant
+	Targets           []string
+	TargetScope       string
+	LiteralInspection bool
 }
 
 func Check(home, exe string, c config.Config, in Input) PolicyOutcome {
@@ -194,9 +196,41 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		if json.Unmarshal(call.Args["CommandLine"], &cmd) != nil || strings.TrimSpace(cmd) == "" {
 			return InvalidInput
 		}
+		original := cmd
 		cmd = strings.NewReplacer("$HOME", home, "${HOME}", home).Replace(cmd)
 		if result := a.blockedCommand(cmd, home, in.Cwd, blocked); result != Review {
 			return result
+		}
+		if c.API.MaxDenyProbability != nil {
+			for key := range call.Args {
+				if key != "CommandLine" && key != "BypassSandbox" {
+					return Review
+				}
+			}
+			operands, ok := inspectionOperands(original)
+			if !ok {
+				return Review
+			}
+			scope := ""
+			for _, operand := range operands {
+				raw := absolute(home, in.Cwd, operand)
+				resolved, exists := resolve(raw)
+				if !exists || protected(filepath.Clean(raw)) || protected(resolved) || isolated(brain, raw, in.ConversationID) || isolated(canonical, resolved, in.ConversationID) {
+					return Review
+				}
+				a.Targets = append(a.Targets, resolved)
+				current := workspaceScope(raw, resolved, in.WorkspacePaths)
+				if scratchPermission(brain, canonical, in.ConversationID, raw, resolved) {
+					current = "session_scratch"
+				}
+				if scope != "" && scope != current {
+					scope = "unknown"
+				} else {
+					scope = current
+				}
+			}
+			a.TargetScope = scope
+			a.LiteralInspection = true
 		}
 	}
 	if call.Name == "read_file" && target == "" {
@@ -215,6 +249,9 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 			a.Grant = SessionScratch
 		}
 		return Review
+	}
+	if c.API.MaxDenyProbability != nil {
+		a.TargetScope = workspaceScope(target, real, in.WorkspacePaths)
 	}
 	if call.Name == "read_file" && exists {
 		for _, root := range in.WorkspacePaths {

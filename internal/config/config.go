@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,8 +22,42 @@ const Dir = ".config/agy-approve-for-me"
 type API struct {
 	BaseURL, APIKey, Model string
 	TimeoutMs              int64
-	MinAllowProbability    *float64
+	MinAllowProbability    *float64 `json:"minAllowProbability,omitempty"`
+	MaxDenyProbability     *float64 `json:"maxDenyProbability,omitempty"`
 }
+
+// UnmarshalJSON distinguishes an absent probability from an explicit null.
+// The same decoder is used by the hook and the benchmark API projection.
+func (a *API) UnmarshalJSON(data []byte) error {
+	type plain API
+	v := plain{Model: "gpt-6-luna"}
+	input := struct {
+		*plain
+		Min json.RawMessage `json:"minAllowProbability"`
+		Max json.RawMessage `json:"maxDenyProbability"`
+	}{plain: &v}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&input) != nil || input.Min != nil && input.Max != nil {
+		return invalid
+	}
+	switch {
+	case input.Max != nil:
+		if json.Unmarshal(input.Max, &v.MaxDenyProbability) != nil || v.MaxDenyProbability == nil {
+			return invalid
+		}
+	case input.Min != nil:
+		if json.Unmarshal(input.Min, &v.MinAllowProbability) != nil || v.MinAllowProbability == nil {
+			return invalid
+		}
+	default:
+		floor := .85
+		v.MinAllowProbability = &floor
+	}
+	*a = API(v)
+	return nil
+}
+
 type Policy struct {
 	StandingRules       []string `json:"standingRules"`
 	TrustedRuleFiles    []string `json:"trustedRuleFiles"`
@@ -61,8 +96,7 @@ func secure(info os.FileInfo, mode os.FileMode) bool {
 var invalid = errors.New("invalid host configuration")
 
 func Load(home string) (Config, error) {
-	threshold := 0.85
-	c := Config{API: API{Model: "gpt-6-luna", MinAllowProbability: &threshold}}
+	var c Config
 	limit := 16384
 	// A pointer distinguishes an omitted budget from explicit JSON null.
 	input := struct {
@@ -184,11 +218,13 @@ func validAPI(a API) bool {
 		strings.TrimSpace(a.APIKey) == "" || a.APIKey == "REPLACE_ME" || strings.TrimSpace(a.Model) == "" {
 		return false
 	}
-	if a.MinAllowProbability == nil || *a.MinAllowProbability <= 0 || *a.MinAllowProbability > 1 || a.TimeoutMs <= 0 {
+	if a.TimeoutMs <= 0 {
 		return false
 	}
-
-	return true
+	if cap := a.MaxDenyProbability; cap != nil {
+		return a.MinAllowProbability == nil && *cap > 0 && *cap < 1
+	}
+	return a.MinAllowProbability != nil && *a.MinAllowProbability > 0 && *a.MinAllowProbability <= 1
 }
 
 // LoadAPI projects only the reviewer connection and thresholds. It never opens rule files.
@@ -198,9 +234,7 @@ func LoadAPI(home string) (API, error) {
 		return API{}, err
 	}
 	defer f.Close()
-	floor := .85
 	var input struct{ API API }
-	input.API = API{Model: "gpt-6-luna", MinAllowProbability: &floor}
 	dec := json.NewDecoder(f)
 	if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF || !validAPI(input.API) {
 		return API{}, invalid
