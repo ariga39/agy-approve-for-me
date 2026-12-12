@@ -23,13 +23,20 @@ func TestShellAST(t *testing.T) {
 	if err := os.Mkdir(home+"/work", 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, src := range []string{"echo hello", "echo mkfs.ext4 /dev/sda", "printf '%s\\n' 'two words'", "echo ''"} {
+	// The host utility may or may not exist. Only its argument position matters here.
+	if got := shellOutcome(home, "ls /usr/sbin/mkfs.ext4"); got.Result != Review {
+		t.Errorf("ls /usr/sbin/mkfs.ext4: %+v", got)
+	}
+	if err := os.WriteFile(home+"/mkfs.ext4", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{"ls '" + home + "/mkfs.ext4'", "echo hello", "echo mkfs.ext4 /dev/sda", "printf '%s\\n' 'two words'", "echo ''"} {
 		if got := shellOutcome(home, src); got.Result != Review || !got.LiteralInspection {
 			t.Errorf("%q: %+v", src, got)
 		}
 	}
 	for _, src := range []string{
-		"ls /usr/sbin/mkfs.ext4", "sudo ls /usr/sbin/mkfs.ext4",
+		"ls '" + home + "/missing/mkfs.ext4'", "sudo ls /usr/sbin/mkfs.ext4",
 		"echo $x", "echo ~", "echo *", "echo a?", "echo [a-z]", "echo $((1+2))", "echo $(date)", "cat <(echo hi)",
 		"echo 'a'b", "echo x # comment", "echo x;", "echo x | cat", "echo x && echo y", "echo x >log",
 		"cat <<'EOF'\n$(rm -rf /)\nEOF", "cat <<EOF\nmkfs.ext4 /dev/sda\nEOF",
