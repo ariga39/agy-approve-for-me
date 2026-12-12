@@ -28,7 +28,10 @@ func changeDir(home, cwd string, args []string) string {
 	if len(args) == 0 {
 		return home
 	}
-	if len(args) != 1 || args[0] == "-" || args[0] == "" {
+	if len(args) == 1 && args[0] == "-" {
+		return unknownDir
+	}
+	if len(args) != 1 || args[0] == "" {
 		return cwd
 	}
 	if cwd == unknownDir && !filepath.IsAbs(args[0]) {
@@ -84,6 +87,12 @@ func wrapperOptions(wrapper string, words []string, chdir func(string)) (int, bo
 		i++
 		if word == "--" {
 			break
+		}
+		if wrapper == "flock" {
+			switch word {
+			case "--shared", "--exclusive", "--nonblock", "--unlock":
+				continue
+			}
 		}
 		opt, value, attached := wrapperOption(wrapper, word)
 		if opt == "" {
@@ -386,20 +395,20 @@ func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, 
 			if strings.HasPrefix(arg, dynamicWord) && !readStdin {
 				return Deny
 			}
-			if !strings.HasPrefix(arg, "-") || arg == "-" {
+			if arg == "-" || !strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "+") {
 				if !readStdin && arg != "-" {
 					return Review
 				}
 				break
 			}
-			if arg == "-o" || arg == "-O" || arg == "--rcfile" || arg == "--init-file" {
+			if arg == "-o" || arg == "+o" || arg == "-O" || arg == "+O" || arg == "--rcfile" || arg == "--init-file" {
 				i++
 				continue
 			}
 			if strings.HasPrefix(arg, "--command=") {
 				return a.script(strings.TrimPrefix(arg, "--command="), cwd, blocked)
 			}
-			short := !strings.HasPrefix(arg, "--")
+			short := strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--")
 			if arg == "--command" || short && strings.Contains(arg, "c") {
 				if i+1 >= len(args) {
 					return Deny

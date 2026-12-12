@@ -67,18 +67,23 @@ func mergeDirs(dirs, more []string) []string {
 
 // Revisit the loop only for new working directories. Each iteration
 // consumes the same node and directory budgets as the outer traversal.
-func (a *shellAnalysis) loop(dirs []string, cond, body []*syntax.Stmt) []string {
+func (a *shellAnalysis) loop(dirs []string, cond, body []*syntax.Stmt, stdin *syntax.Redirect) []string {
 	for pending := dirs; len(pending) > 0 && a.result == Review; {
 		next := pending
 		for _, stmt := range cond {
-			next = mergeDirs(next, a.visit(stmt, next))
+			next = mergeDirs(next, a.visitNode(stmt, next, stdin))
 		}
-		exits := next
 		for _, stmt := range body {
-			next = a.visit(stmt, next)
+			next = mergeDirs(next, a.visitNode(stmt, next, stdin))
+			// A direct break exits with the directories reached so far.
+			if call, ok := stmt.Cmd.(*syntax.CallExpr); ok && !stmt.Background && len(stmt.Redirs) == 0 && len(call.Args) == 1 {
+				if name, known := shellWord(call.Args[0], a.home); known && name == "break" {
+					return mergeDirs(dirs, next)
+				}
+			}
 		}
 		old := len(dirs)
-		dirs = mergeDirs(dirs, mergeDirs(exits, next))
+		dirs = mergeDirs(dirs, next)
 		if len(dirs) > maxShellDirs {
 			a.result = Deny
 			break
@@ -142,34 +147,34 @@ func (a *shellAnalysis) visitNode(node syntax.Node, dirs []string, stdin *syntax
 		}
 		return next
 	case *syntax.BinaryCmd:
-		left := a.visit(n.X, dirs)
+		left := a.visitNode(n.X, dirs, stdin)
 		switch n.Op {
 		case syntax.AndStmt:
-			right := a.visit(n.Y, left)
+			right := a.visitNode(n.Y, left, stdin)
 			return mergeDirs(mergeDirs(dirs, left), right)
 		case syntax.OrStmt:
-			return mergeDirs(left, a.visit(n.Y, mergeDirs(dirs, left)))
+			return mergeDirs(left, a.visitNode(n.Y, mergeDirs(dirs, left), stdin))
 		default:
 			a.visit(n.Y, dirs)
 			return dirs
 		}
 	case *syntax.IfClause:
 		for _, s := range n.Cond {
-			dirs = mergeDirs(dirs, a.visit(s, dirs))
+			dirs = mergeDirs(dirs, a.visitNode(s, dirs, stdin))
 		}
 		other := mergeDirs(before, dirs)
 		if n.Else != nil {
-			other = a.visit(n.Else, other)
+			other = a.visitNode(n.Else, other, stdin)
 		}
 		for _, s := range n.Then {
-			dirs = a.visit(s, dirs)
+			dirs = mergeDirs(dirs, a.visitNode(s, dirs, stdin))
 		}
 		return mergeDirs(dirs, other)
 	case *syntax.CaseClause:
 		a.visit(n.Word, dirs)
 		entry, resume := before, before
 		for _, item := range n.Items {
-			exit := a.visit(item, entry)
+			exit := a.visitNode(item, entry, stdin)
 			dirs = mergeDirs(dirs, exit)
 			switch item.Op {
 			case syntax.Resume:
@@ -190,9 +195,9 @@ func (a *shellAnalysis) visitNode(node syntax.Node, dirs []string, stdin *syntax
 		}
 	case *syntax.ForClause:
 		a.visit(n.Loop, dirs)
-		return a.loop(dirs, nil, n.Do)
+		return a.loop(dirs, nil, n.Do, stdin)
 	case *syntax.WhileClause:
-		return a.loop(dirs, n.Cond, n.Do)
+		return a.loop(dirs, n.Cond, n.Do, stdin)
 	case *syntax.ExtGlob:
 		// Its pattern is opaque text, potentially containing substitutions.
 		a.result = Deny
@@ -202,8 +207,11 @@ func (a *shellAnalysis) visitNode(node syntax.Node, dirs []string, stdin *syntax
 		if child == node {
 			return true
 		}
-		if child != nil {
-			dirs = a.visit(child, dirs)
+		if _, ok := child.(*syntax.Stmt); ok {
+			// Unconditional sequencing can continue after a failed cd.
+			dirs = mergeDirs(dirs, a.visitNode(child, dirs, stdin))
+		} else if child != nil {
+			dirs = a.visitNode(child, dirs, stdin)
 		}
 		return false
 	})
@@ -286,7 +294,10 @@ func (a *shellAnalysis) call(n *syntax.CallExpr, dirs []string, stdin *syntax.Re
 	argv := words[len(n.Assigns):]
 	for len(argv) > 0 && (argv[0] == "command" || argv[0] == "builtin" || argv[0] == "time") {
 		argv = argv[1:]
-		if len(argv) > 0 && (argv[0] == "--" || argv[0] == "-p") {
+		for len(argv) > 0 && argv[0] == "-p" {
+			argv = argv[1:]
+		}
+		if len(argv) > 0 && argv[0] == "--" {
 			argv = argv[1:]
 		}
 	}

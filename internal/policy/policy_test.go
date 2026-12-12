@@ -101,6 +101,7 @@ func TestPaths(t *testing.T) {
 		"cd -- ~/.gemini/config; cd -; cat hooks.json", "cd ~/.gemini && mv config /tmp/x",
 		"cd ~/.gemini && (cd config; cat hooks.json)", "cd ~/.gemini; (cd /tmp; (cd /; ls)); cat config/hooks.json",
 		"cd -P config-link && cd .. && rm -rf config",
+		"cd ~/.gemini; cd /tmp; rm -rf config", "cd ~/.gemini && (cd /tmp; rm -rf config)",
 		"rm -rf -- -gemini", "rm -rf -- ~/.config", "rm --recursive -- -rf ~/.gemini",
 		"mv -- -gemini /tmp/x", "mv .gemini ~", "mv -t ~ .gemini", "mv hooks.json ~/.gemini/config", "mv config ~/.gemini",
 		"mv --target-directory=~ .gemini", "mv --target-directory ~ .gemini", "mv -t~ .gemini",
@@ -113,8 +114,8 @@ func TestPaths(t *testing.T) {
 		check("run_command", "CommandLine", cmd, Deny)
 	}
 	for _, cmd := range []string{
-		"cd /tmp && rm -rf build", "(cd ~/.gemini; ls) && rm -rf config", "cd ~/.gemini; cd /tmp; rm -rf config",
-		"cd -L config-link && cd .. && rm -rf config", "cd ~/.gemini && (cd /tmp; rm -rf config)",
+		"cd /tmp && rm -rf build", "(cd ~/.gemini; ls) && rm -rf config", "cd ~/.gemini; cd /tmp && rm -rf config",
+		"cd -L config-link && cd .. && rm -rf config", "cd ~/.gemini && (cd /tmp && rm -rf config)",
 		"cd ~/.gemini; ls config", "echo cd ~/.gemini && rm -rf config", "rm -- -rf /", "rm -- -rf ~", "rm -- -gemini",
 		"mv report.md ~", "mv -t ~ report.md", "mv --target-directory=~ report.md", "mv --target-directory ~ report.md",
 		"mv -t~ report.md", "mv -it ~ report.md", "mv -- report.md ~", "mv -- -alias ~", "mv -S .gemini report.md ~",
