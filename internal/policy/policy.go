@@ -75,7 +75,7 @@ func absolute(home, cwd, path string) string {
 	return cwd + "/" + path
 }
 
-var catastrophic = regexp.MustCompile(`(?i)^mkfs\b|^dd\b[^;&|\n]*\bof=/dev/(?:r?disk|sd|hd|vd|nvme|mmcblk|mapper/|dm-|block/)|^rm\s+(?:--?[^-\s]\S*\s+)+/(?:\*+)?(?:\s|$|[;&|])`)
+var catastrophic = regexp.MustCompile(`(?i)^dd\b[^;&|\n]*\bof=/dev/(?:r?disk|sd|hd|vd|nvme|mmcblk|mapper/|dm-|block/)|^rm\s+(?:--?[^-\s]\S*\s+)+/(?:\*+)?(?:\s|$|[;&|])`)
 var separators = regexp.MustCompile(`[\s;|&<>='"\x60()]+`)
 
 type pathMode int
@@ -159,6 +159,23 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		return false
 	}
 	blocked := func(raw string, mode pathMode) Result {
+		// A dynamic cd can put a relative operand under any parent. Keep
+		// checking literal suffixes without resolving a fabricated host path.
+		if rel, ok := strings.CutPrefix(raw, unknownDir+"/"); ok {
+			if mode == destructiveTarget {
+				return DestructiveCommand
+			}
+			rel = filepath.Clean("/" + rel)
+			if protected(rel) {
+				return Deny
+			}
+			for _, p := range paths {
+				if strings.HasSuffix(p, rel) {
+					return Deny
+				}
+			}
+			return Review
+		}
 		real, _ := resolve(raw)
 		a.Targets = append(a.Targets, real)
 		if real == "" {
@@ -237,10 +254,14 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		if json.Unmarshal(call.Args["CommandLine"], &cmd) != nil || strings.TrimSpace(cmd) == "" {
 			return InvalidInput
 		}
-		original := cmd
-		cmd = strings.NewReplacer("$HOME", home, "${HOME}", home).Replace(cmd)
-		if result := a.blockedCommand(cmd, home, in.Cwd, blocked); result != Review {
-			return result
+		analysis := shellAnalysis{PolicyOutcome: a, home: home, blocked: blocked, result: Review}
+		a.trackDir(in.Cwd)
+		file := analysis.parse(cmd)
+		if file != nil {
+			analysis.visit(file, []string{in.Cwd})
+		}
+		if analysis.result != Review {
+			return analysis.result
 		}
 		if c.API.UsesV3Policy() {
 			for key, value := range call.Args {
@@ -248,7 +269,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 					return Review
 				}
 			}
-			operands, ok := inspectionOperands(original)
+			operands, ok := inspectionOperands(cmd, file)
 			if !ok {
 				return Review
 			}
