@@ -31,6 +31,7 @@ const (
 	Allow
 	Review
 	InvalidInput
+	DestructiveCommand
 )
 
 func within(path, root string) bool {
@@ -85,9 +86,18 @@ const (
 	destructiveTarget
 )
 
-type pathCheck func(raw string, mode pathMode) bool
+type pathCheck func(raw string, mode pathMode) Result
 
 func Check(home, exe string, c config.Config, in Input) Result {
+	result := Diagnose(home, exe, c, in)
+	if result == DestructiveCommand {
+		return Deny
+	}
+	return result
+}
+
+// Diagnose preserves the specific cause of a shell denial for private telemetry.
+func Diagnose(home, exe string, c config.Config, in Input) Result {
 	call := in.ToolCall
 	if in.HookEventName != "PreToolUse" || !filepath.IsAbs(in.Cwd) || call.Name == "" || call.Args == nil {
 		return InvalidInput
@@ -113,27 +123,33 @@ func Check(home, exe string, c config.Config, in Input) Result {
 			paths = append(paths, real)
 		}
 	}
-	protected := func(path string, mode pathMode) bool {
+	protected := func(path string, mode pathMode) Result {
 		for _, pattern := range append([]string{".env", ".env.*"}, c.Policy.ProtectedBasenames...) {
 			if ok, _ := filepath.Match(pattern, filepath.Base(path)); ok {
-				return true
+				return Deny
 			}
 		}
 		for _, p := range paths {
-			if within(path, p) || (mode == destructiveTarget && within(p, path)) {
-				return true
+			if within(path, p) {
+				return Deny
+			}
+			if mode == destructiveTarget && within(p, path) {
+				return DestructiveCommand
 			}
 		}
-		return false
+		return Review
 	}
-	blocked := func(raw string, mode pathMode) bool {
+	blocked := func(raw string, mode pathMode) Result {
 		real, _ := resolve(raw)
-		if protected(filepath.Clean(raw), mode) {
-			return true
+		if result := protected(filepath.Clean(raw), mode); result != Review {
+			return result
 		}
 		if real == "" {
 			// A shell word can be an expression rather than a path.
-			return mode == structuredPath
+			if mode == structuredPath {
+				return Deny
+			}
+			return Review
 		}
 		return protected(real, mode)
 	}
@@ -147,7 +163,7 @@ func Check(home, exe string, c config.Config, in Input) Result {
 			if json.Unmarshal(call.Args[key], &path) != nil || path == "" {
 				return InvalidInput
 			}
-			if blocked(absolute(home, in.Cwd, path), structuredPath) {
+			if blocked(absolute(home, in.Cwd, path), structuredPath) != Review {
 				return Deny
 			}
 			pathCount++
@@ -165,8 +181,8 @@ func Check(home, exe string, c config.Config, in Input) Result {
 			return InvalidInput
 		}
 		cmd = strings.NewReplacer("$HOME", home, "${HOME}", home).Replace(cmd)
-		if blockedCommand(cmd, home, in.Cwd, blocked) {
-			return Deny
+		if result := blockedCommand(cmd, home, in.Cwd, blocked); result != Review {
+			return result
 		}
 	}
 	if call.Name == "read_file" && target == "" {

@@ -98,3 +98,16 @@ func TestRejectUnknownDiagnostics(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthorizationChangedSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	r := validResult().Deny(reviewer.AuthorizationChanged, "Authorization changed.")
+	if err := Append(path, time.Now(), "test", r); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	var row map[string]any
+	if err != nil || json.Unmarshal(data, &row) != nil || row["first_failing_check"] != "authorization_changed" || row["decision"] != "deny" {
+		t.Fatal(err, row)
+	}
+}

@@ -206,3 +206,30 @@ func TestDeterministicPathFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandDiagnostics(t *testing.T) {
+	home := t.TempDir()
+	var c config.Config
+	c.Policy.ProtectedPaths = []string{"~/.ssh"}
+	for _, tc := range []struct {
+		tool, key, value string
+		want             Result
+	}{
+		{"run_command", "CommandLine", "mkfs.ext4 /dev/sda", DestructiveCommand},
+		{"run_command", "CommandLine", "dd if=/dev/zero of=/dev/rdisk0", DestructiveCommand},
+		{"run_command", "CommandLine", "rm -rf /", DestructiveCommand},
+		{"run_command", "CommandLine", "rm -rf ~/.gemini/config", DestructiveCommand},
+		{"run_command", "CommandLine", "cd ~/.gemini && mv config backup", DestructiveCommand},
+		{"run_command", "CommandLine", "cat ~/.ssh/id_rsa", Deny},
+		{"run_command", "CommandLine", "rm -rf ~/.ssh", Deny},
+		{"run_command", "CommandLine", "mv hooks.json ~/.gemini/config", Deny},
+		{"read_file", "Path", ".env", Deny},
+		{"run_command", "CommandLine", " ", InvalidInput},
+	} {
+		raw, _ := json.Marshal(tc.value)
+		in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: tc.tool, Args: map[string]json.RawMessage{tc.key: raw}}}
+		if got := Diagnose(home, home+"/hook", c, in); got != tc.want {
+			t.Errorf("%q: got %v want %v", tc.value, got, tc.want)
+		}
+	}
+}

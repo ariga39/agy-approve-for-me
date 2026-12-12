@@ -435,3 +435,46 @@ func TestLocalAndHistoryDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalDenialAudit(t *testing.T) {
+	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected review") })
+	path := filepath.Join(f.home, config.Dir, "config.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, strings.Replace(string(data), `"policy":{`, `"policy":{"protectedPaths":["~/.ssh"],`, 1))
+	cases := []struct{ tool, args, want string }{
+		{"run_command", `{"CommandLine":"mkfs.ext4 /dev/sda"}`, "destructive_command"},
+		{"run_command", `{"CommandLine":"dd if=/dev/zero of=/dev/sda"}`, "destructive_command"},
+		{"run_command", `{"CommandLine":"rm -rf /"}`, "destructive_command"},
+		{"run_command", `{"CommandLine":"rm -rf ~/.gemini/config"}`, "destructive_command"},
+		{"run_command", `{"CommandLine":"mv ~/.gemini/config backup"}`, "destructive_command"},
+		{"run_command", `{"CommandLine":"cat ~/.ssh/id_rsa"}`, "protected_target"},
+		{"read_file", `{"Path":".env"}`, "protected_target"},
+		{"run_command", `{"CommandLine":42}`, "invalid_input"},
+	}
+	for _, tc := range cases {
+		d := invoke(t, f.home, f.input(tc.tool, tc.args), "deny")
+		if d.Reason != "Protected target or invalid tool call." {
+			t.Fatal(tc.args, d)
+		}
+	}
+	data, err = os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	if len(lines) != len(cases) {
+		t.Fatal(len(lines))
+	}
+	for i, line := range lines {
+		var row struct {
+			Check           reviewer.FailureClass `json:"first_failing_check"`
+			Decision, Stage string
+		}
+		if json.Unmarshal(line, &row) != nil || row.Stage != "policy" || row.Decision != "deny" || string(row.Check) != cases[i].want || row.Check.IsError() != (row.Check == reviewer.InvalidInput) {
+			t.Fatal(cases[i], row)
+		}
+	}
+}

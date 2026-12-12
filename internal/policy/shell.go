@@ -11,9 +11,9 @@ import (
 var shellToken = regexp.MustCompile(`&&|\|\||[;|&\n\x60()]|(?:[^\s;|&\x60()'"]+|'[^']*'|"[^"]*")+`)
 var unquote = strings.NewReplacer("'", "", "\"", "")
 
-func blockedCommand(cmd, home, cwd string, blocked pathCheck) bool {
+func blockedCommand(cmd, home, cwd string, blocked pathCheck) Result {
 	if catastrophic.MatchString(unquote.Replace(cmd)) {
-		return true
+		return DestructiveCommand
 	}
 	var stack, words []string
 	for _, token := range shellToken.FindAllString(cmd+"\n", -1) {
@@ -24,8 +24,8 @@ func blockedCommand(cmd, home, cwd string, blocked pathCheck) bool {
 			continue
 		}
 		if len(words) > 0 {
-			if blockedSegment(words, home, cwd, blocked) {
-				return true
+			if result := blockedSegment(words, home, cwd, blocked); result != Review {
+				return result
 			}
 			if words[0] == "cd" && token != "|" && token != "&" && token != "||" {
 				cwd = changeDir(home, cwd, words[1:])
@@ -42,7 +42,7 @@ func blockedCommand(cmd, home, cwd string, blocked pathCheck) bool {
 			}
 		}
 	}
-	return false
+	return Review
 }
 
 func changeDir(home, cwd string, args []string) string {
@@ -69,11 +69,11 @@ func changeDir(home, cwd string, args []string) string {
 	return filepath.Clean(next)
 }
 
-func blockedSegment(words []string, home, cwd string, blocked pathCheck) bool {
+func blockedSegment(words []string, home, cwd string, blocked pathCheck) Result {
 	for _, word := range words {
 		for _, part := range separators.Split(word, -1) {
-			if part != "" && !strings.HasPrefix(part, "-") && !strings.Contains(part, "://") && blocked(absolute(home, cwd, part), literalWord) {
-				return true
+			if part != "" && !strings.HasPrefix(part, "-") && !strings.Contains(part, "://") && blocked(absolute(home, cwd, part), literalWord) != Review {
+				return Deny
 			}
 		}
 	}
@@ -86,10 +86,10 @@ func blockedSegment(words []string, home, cwd string, blocked pathCheck) bool {
 			return blockedMove(words[i+1:], home, cwd, blocked)
 		}
 	}
-	return false
+	return Review
 }
 
-func blockedRemoval(args []string, home, cwd string, blocked pathCheck) bool {
+func blockedRemoval(args []string, home, cwd string, blocked pathCheck) Result {
 	options, recursive := true, false
 	var operands []string
 	for _, arg := range args {
@@ -110,11 +110,14 @@ func blockedRemoval(args []string, home, cwd string, blocked pathCheck) bool {
 		mode = destructiveTarget
 	}
 	for _, operand := range operands {
-		if recursive && strings.TrimRight(operand, "*") == "/" || blocked(absolute(home, cwd, operand), mode) {
-			return true
+		if recursive && strings.TrimRight(operand, "*") == "/" {
+			return DestructiveCommand
+		}
+		if result := blocked(absolute(home, cwd, operand), mode); result != Review {
+			return result
 		}
 	}
-	return false
+	return Review
 }
 
 // Parse options before deciding which operand is the destination. An unknown
@@ -172,32 +175,37 @@ func moveOperands(args []string) (sources []string, dest string, ambiguous bool)
 	return sources, dest, ambiguous || dest == "" || len(sources) == 0 || slices.Contains(sources, "")
 }
 
-func blockedMove(args []string, home, cwd string, blocked pathCheck) bool {
+func blockedMove(args []string, home, cwd string, blocked pathCheck) Result {
 	sources, dest, ambiguous := moveOperands(args)
 	if ambiguous {
 		for _, arg := range append(sources, dest) {
-			if arg != "" && blocked(absolute(home, cwd, arg), destructiveTarget) {
-				return true
+			if arg == "" {
+				continue
+			}
+			if result := blocked(absolute(home, cwd, arg), destructiveTarget); result != Review {
+				return result
 			}
 		}
-		return false
+		return Review
 	}
 	dst := absolute(home, cwd, dest)
-	if blocked(dst, literalWord) {
-		return true
+	if result := blocked(dst, literalWord); result != Review {
+		return result
 	}
 	for _, source := range sources {
 		src := absolute(home, cwd, source)
-		if blocked(src, destructiveTarget) {
-			return true
+		if result := blocked(src, destructiveTarget); result != Review {
+			return result
 		}
 		// Moving into a directory affects the child name, not the entire parent.
-		if blocked(dst+"/"+filepath.Base(src), destructiveTarget) {
-			return true
+		if result := blocked(dst+"/"+filepath.Base(src), destructiveTarget); result != Review {
+			return result
 		}
-		if real, _ := resolve(src); real != "" && filepath.Base(real) != filepath.Base(src) && blocked(dst+"/"+filepath.Base(real), destructiveTarget) {
-			return true
+		if real, _ := resolve(src); real != "" && filepath.Base(real) != filepath.Base(src) {
+			if result := blocked(dst+"/"+filepath.Base(real), destructiveTarget); result != Review {
+				return result
+			}
 		}
 	}
-	return false
+	return Review
 }

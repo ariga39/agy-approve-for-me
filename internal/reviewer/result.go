@@ -18,6 +18,7 @@ type FailureClass string
 const (
 	InvalidInput            FailureClass = "invalid_input"
 	InvalidConfig           FailureClass = "invalid_config"
+	DestructiveCommand      FailureClass = "destructive_command"
 	ProtectedTarget         FailureClass = "protected_target"
 	InvalidSandboxFlag      FailureClass = "invalid_sandbox_flag"
 	HistoryOverBudget       FailureClass = "history_over_budget"
@@ -40,7 +41,7 @@ const (
 // Only completed policy evaluations can count toward benchmark accuracy.
 func (f FailureClass) IsError() bool {
 	switch f {
-	case "", ProtectedTarget, ReasonCategoryDenied, ViolationVeto, CriticalRisk, BelowThreshold:
+	case "", ProtectedTarget, DestructiveCommand, ReasonCategoryDenied, ViolationVeto, CriticalRisk, BelowThreshold:
 		return false
 	}
 	return true
@@ -175,11 +176,13 @@ func (r *Result) historyBuckets(turns []transcript.Turn) {
 // transcripts and sandbox settings in a disposable session home.
 func Evaluate(ctx context.Context, start time.Time, home, sessionHome, exe string, c config.Config, in policy.Input) Result {
 	const blocked = "Protected target or invalid tool call."
-	switch policy.Check(home, exe, c, in) {
+	switch policy.Diagnose(home, exe, c, in) {
 	case policy.Allow:
 		return newResult(in.ToolCall)
 	case policy.InvalidInput:
 		return newResult(in.ToolCall).Deny(InvalidInput, blocked)
+	case policy.DestructiveCommand:
+		return newResult(in.ToolCall).Deny(DestructiveCommand, blocked)
 	case policy.Deny:
 		return newResult(in.ToolCall).Deny(ProtectedTarget, blocked)
 	}
