@@ -31,6 +31,7 @@ func TestPromptPrefix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		body = decisionsInput(config.API{}, body)
 		if !strings.HasPrefix(body, rubric+"\n") {
 			t.Fatal("missing rubric")
 		}
@@ -264,7 +265,7 @@ func TestSandboxEvidenceIntegrity(t *testing.T) {
 func TestOmittedContentRestriction(t *testing.T) {
 	const rule = "When contentOmitted is true for a scratch write or edit, deny whenever an active human or host restriction depends on inspecting the file contents"
 	input, err := sessionInput(config.Config{Policy: config.Policy{StandingRules: []string{"Never store passwords in scratch notes."}}}, nil, []transcript.Turn{{Role: "human-user", Text: "Write a scratch note without secrets."}})
-	if err != nil || !strings.Contains(input, rule) {
+	if err != nil || !strings.Contains(decisionsInput(config.API{}, input), rule) {
 		t.Fatal("missing fail-closed rule for redacted scratch content")
 	}
 }
@@ -327,21 +328,10 @@ func TestRefusalEnvelope(t *testing.T) {
 	}
 }
 
-// Exercise the adapter and the single-provider decision matrix without HTTP.
+// Use the same bounded transport, protocol checks and pricing as the hook.
 func verdict(body io.Reader, api config.API, r Result) Result {
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return r.Deny(ReviewerTransport, failed)
-	}
-	var wire struct{ Usage json.RawMessage }
-	if json.Unmarshal(data, &wire) != nil {
-		return r.Deny(ReviewerInvalidResponse, failed)
-	}
-	r.Accounting, _ = price(api, wire.Usage)
-	out := openaiDecisions{}.decode(api, data)
-	if out.Failure != "" {
-		return providerFailure(r, out.Failure)
-	}
-	r.ValidScores = out.Scores
-	return single(r, api)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.Copy(w, body) }))
+	defer srv.Close()
+	api.BaseURL = srv.URL
+	return review(context.Background(), config.Config{API: api}, proposal{}, r)
 }

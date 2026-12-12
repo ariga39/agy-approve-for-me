@@ -32,30 +32,48 @@ func (openrouterDecisions) request(api config.API, p proposal) (string, any) {
 		}
 		qs[q["name"].(string)] = map[string]any{"type": kind, "criteria": criteria, "instructions": q["instructions"]}
 	}
-	return "/decisions", map[string]any{"model": api.Model, "state": p.state(), "questions": qs}
+	return "/decisions", map[string]any{"model": api.Model, "state": decisionsInput(api, p.state()), "questions": qs}
 }
 
 func (openrouterDecisions) decode(api config.API, data []byte) ProviderOutcome {
 	var result struct {
-		Answers map[string]struct {
-			Type, Choice string
-			Noul, Score  *float64
-		}
+		Answers map[string]map[string]json.RawMessage
 	}
 	invalid := ProviderOutcome{Failure: ReviewerInvalidResponse}
 	if json.Unmarshal(data, &result) != nil {
 		return invalid
 	}
 	answers := make([]answer, 0, len(result.Answers))
-	for name, a := range result.Answers {
+	for name, fields := range result.Answers {
+		var a answer
+		a.Name = name
+		if json.Unmarshal(fields["type"], &a.Type) != nil {
+			return invalid
+		}
+		for _, key := range []string{"noul", "score", "choice", "refusal", "probability"} {
+			if fields[key] != nil && key != a.Type {
+				return invalid
+			}
+		}
 		switch a.Type {
 		case "noul":
 			a.Type = "predicate"
-		case "choice", "score", "refusal":
+			if json.Unmarshal(fields["noul"], &a.Probability) != nil {
+				return invalid
+			}
+		case "choice":
+			if json.Unmarshal(fields["choice"], &a.Choice) != nil {
+				return invalid
+			}
+		case "score":
+			if json.Unmarshal(fields["score"], &a.Score) != nil {
+				return invalid
+			}
+		case "refusal":
 		default:
 			return invalid
 		}
-		answers = append(answers, answer{Name: name, Type: a.Type, Choice: a.Choice, Probability: a.Noul, Score: a.Score})
+		answers = append(answers, a)
 	}
 	return decisions(api, answers)
 }

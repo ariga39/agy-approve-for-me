@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/url"
 	"strings"
+
+	"github.com/ariga39/agy-approve-for-me/internal/strictjson"
 )
 
 const (
@@ -13,7 +15,7 @@ const (
 	OpenRouterDecisions = "openrouter-decisions"
 	OpenAIResponses     = "openai-responses"
 	AllowFloor          = "allow_floor"
-	DenyCeiling         = "deny_ceiling"
+	DenyCap             = "deny_cap"
 	Verdict             = "verdict"
 )
 
@@ -40,9 +42,9 @@ type Escalation struct {
 	MinRemainingBudgetMs int64    `json:"minRemainingBudgetMs,omitempty"`
 	ReasoningEffort      string   `json:"reasoningEffort,omitempty"`
 	MaxOutputTokens      int      `json:"maxOutputTokens,omitempty"`
-	Above                float64  `json:"above"`
-	Below                float64  `json:"below"`
-	RiskAtLeast          *float64 `json:"riskAtLeast,omitempty"`
+	Above                float64  `json:"escalateAboveDenyProbability"`
+	Below                float64  `json:"escalateBelowDenyProbability"`
+	RiskAtLeast          *float64 `json:"escalateOnRiskAtLeast,omitempty"`
 }
 
 type Projection struct {
@@ -65,7 +67,7 @@ func (a API) EffectiveMode() string {
 		return Verdict
 	}
 	if a.MaxDenyProbability != nil {
-		return DenyCeiling
+		return DenyCap
 	}
 	return AllowFloor
 }
@@ -98,7 +100,7 @@ func fields(raw json.RawMessage, dst any) (map[string]bool, error) {
 		if bytes.Equal(v, []byte("null")) {
 			return nil, invalid
 		}
-		present[strings.ToLower(k)] = true
+		present[strictjson.Fold(k)] = true
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -141,12 +143,8 @@ func resolve(primary, secondary json.RawMessage) (Projection, error) {
 			if a.MaxDenyProbability != nil || *a.MinAllowProbability <= 0 || *a.MinAllowProbability > 1 {
 				return p, invalid
 			}
-		case DenyCeiling:
-			if a.MaxDenyProbability == nil {
-				v := .35
-				a.MaxDenyProbability = &v
-			}
-			if a.MinAllowProbability != nil || *a.MaxDenyProbability <= 0 || *a.MaxDenyProbability >= 1 {
+		case DenyCap:
+			if a.MaxDenyProbability == nil || a.MinAllowProbability != nil || *a.MaxDenyProbability <= 0 || *a.MaxDenyProbability >= 1 {
 				return p, invalid
 			}
 		default:
@@ -168,7 +166,8 @@ func resolve(primary, secondary json.RawMessage) (Projection, error) {
 	if secondary == nil {
 		return p, nil
 	}
-	e := &Escalation{ReasoningEffort: "low", MaxOutputTokens: 512}
+	risk := 2.5
+	e := &Escalation{RiskAtLeast: &risk, MinRemainingBudgetMs: 2000, ReasoningEffort: "low", MaxOutputTokens: 512}
 	k, err := fields(secondary, e)
 	if err != nil || !k["enabled"] {
 		return p, invalid
@@ -179,16 +178,16 @@ func resolve(primary, secondary json.RawMessage) (Projection, error) {
 		}
 		return p, nil
 	}
-	if a.Mode != DenyCeiling || e.Provider != OpenAIResponses || !connection(e.BaseURL, e.APIKey, e.Model) || !responseOptions(e.ReasoningEffort, e.MaxOutputTokens) {
+	if a.Mode != DenyCap || e.Provider != OpenAIResponses || !connection(e.BaseURL, e.APIKey, e.Model) || !responseOptions(e.ReasoningEffort, e.MaxOutputTokens) {
 		return p, invalid
 	}
-	if e.TimeoutMs <= 0 || e.TimeoutMs > min(a.TimeoutMs, 12000) || e.MinRemainingBudgetMs <= 0 || e.MinRemainingBudgetMs > e.TimeoutMs {
+	if e.TimeoutMs <= 0 || e.MinRemainingBudgetMs < 500 || e.MinRemainingBudgetMs > min(e.TimeoutMs, a.TimeoutMs, 12000) {
 		return p, invalid
 	}
-	if !k["above"] || !k["below"] || e.Above < 0 || e.Above > *a.MaxDenyProbability || e.Above >= e.Below || e.Below > 1 {
+	if e.Above <= 0 || e.Above > *a.MaxDenyProbability || *a.MaxDenyProbability >= e.Below || e.Below >= 1 {
 		return p, invalid
 	}
-	if risk := e.RiskAtLeast; risk != nil && (*risk < 0 || *risk > 3) {
+	if *e.RiskAtLeast <= 0 || *e.RiskAtLeast > 2.5 {
 		return p, invalid
 	}
 	p.Escalation = e

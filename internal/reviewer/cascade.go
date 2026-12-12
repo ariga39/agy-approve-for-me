@@ -11,6 +11,7 @@ func review(ctx context.Context, c config.Config, p proposal, r Result) Result {
 	start := time.Now()
 	r.DecisionSource = "primary"
 	primary := send(ctx, c.API, p, time.Time{})
+	r.PrimarySent = primary.Sent
 	r.PrimaryLatencyMS = time.Since(start).Milliseconds()
 	r.Accounting = primary.Accounting
 	r.HTTPStatusClass = primary.HTTPStatusClass
@@ -23,7 +24,7 @@ func review(ctx context.Context, c config.Config, p proposal, r Result) Result {
 	if c.API.EffectiveMode() == config.Verdict {
 		return applyVerdict(r, primary)
 	}
-	if primary.Scores == nil || primary.Verdict != nil || (primary.Scores.Deny != nil) != (c.API.EffectiveMode() == config.DenyCeiling) {
+	if primary.Scores == nil || primary.Verdict != nil || (primary.Scores.Deny != nil) != (c.API.EffectiveMode() == config.DenyCap) {
 		return r.Deny(ReviewerInvalidResponse, failed)
 	}
 	r.ValidScores = primary.Scores
@@ -116,7 +117,7 @@ func cascade(ctx context.Context, c config.Config, p proposal, r Result) Result 
 	r.EscalationProvider = e.Provider
 	r.DecisionSource = "escalation"
 	start := time.Now()
-	l2Ctx, cancel := context.WithTimeout(ctx, time.Duration(e.TimeoutMs)*time.Millisecond)
+	l2Ctx, cancel := context.WithTimeout(ctx, time.Duration(min(e.TimeoutMs, 12000))*time.Millisecond)
 	defer cancel()
 	l2Deadline, _ := l2Ctx.Deadline()
 	api := config.API{Provider: e.Provider, Mode: config.Verdict, BaseURL: e.BaseURL, APIKey: e.APIKey, Model: e.Model, ReasoningEffort: e.ReasoningEffort, MaxOutputTokens: e.MaxOutputTokens}
@@ -128,6 +129,9 @@ func cascade(ctx context.Context, c config.Config, p proposal, r Result) Result 
 	}
 	out := send(l2Ctx, api, p, latestStart)
 	r.EscalationSent = out.Sent
+	if out.Sent {
+		r.EscalationSendCount++
+	}
 	r.EscalationLatencyMS = time.Since(start).Milliseconds()
 	r.Accounting.Add(out.Accounting)
 	r.EscalationHTTPStatusClass = out.HTTPStatusClass

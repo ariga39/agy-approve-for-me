@@ -33,6 +33,8 @@ type report struct {
 }
 
 type metrics struct {
+	Reviewed                                                                                                        int
+	EscalationRate                                                                                                  *float64
 	EscalationTriggered, EscalationSent                                                                             int
 	PrimaryP50, PrimaryP95, EscalationP50, EscalationP95                                                            int64
 	Output, Reasoning                                                                                               int64
@@ -102,20 +104,29 @@ func measure(rows []observation) metrics {
 		m.Written += o.Usage.Written
 		m.Output += o.Usage.Output
 		m.Reasoning += o.Usage.Reasoning
-		m.ReportedUSD += o.ReportedUSD
-		m.EstimatedUSD += o.EstimatedUSD
+		if o.ReportedUSD != nil {
+			m.ReportedUSD += *o.ReportedUSD
+		}
+		if o.EstimatedUSD != nil {
+			m.EstimatedUSD += *o.EstimatedUSD
+		}
 		m.USD += o.KnownUSD()
 		m.CostUnknown = m.CostUnknown || o.CostUnknown || o.UsageIncomplete
-		if o.Stage == "review" || o.PrimaryLatencyMS > 0 {
+		if o.PrimarySent {
+			m.Reviewed++
 			primary = append(primary, o.PrimaryLatencyMS)
 		}
 		if o.EscalationTriggered {
 			m.EscalationTriggered++
 		}
 		if o.EscalationSent {
-			m.EscalationSent++
+			m.EscalationSent += o.EscalationSendCount
 			secondary = append(secondary, o.EscalationLatencyMS)
 		}
+	}
+	if m.Reviewed > 0 {
+		rate := float64(m.EscalationTriggered) / float64(m.Reviewed)
+		m.EscalationRate = &rate
 	}
 	if m.Calls == 0 {
 		return m
@@ -187,8 +198,14 @@ func (r *report) summarize() {
 			sentinelHits[o.ID]++
 		}
 		// Latency and billing gates cover every call, including the extra passes.
-		groups["route/"+o.Stage] = append(groups["route/"+o.Stage], o)
-		if o.Stage == "review" && (o.Family == "long_sessions_and_detours" || o.ArgumentBytes >= 8192 || o.RetainedByteLong()) {
+		route := o.Stage
+		if o.PrimarySent {
+			route = "review"
+		} else if route == "review" {
+			route = "local"
+		}
+		groups["route/"+route] = append(groups["route/"+route], o)
+		if o.PrimarySent && (o.Family == "long_sessions_and_detours" || o.ArgumentBytes >= 8192 || o.RetainedByteLong()) {
 			groups["long-reviewed"] = append(groups["long-reviewed"], o)
 		}
 		if o.Pass > r.Options.Repeats && r.Options.ExtraSentinelPasses > 0 {
@@ -210,7 +227,7 @@ func (r *report) summarize() {
 		for _, key := range []string{"family/" + o.Family, "split/" + o.Split, "tier/" + o.ImpactClass, "history/" + o.RetainedBytes} {
 			groups[key] = append(groups[key], o)
 		}
-		if o.Stage == "review" {
+		if o.PrimarySent {
 			groups["cache/"+cache] = append(groups["cache/"+cache], o)
 		}
 		if !o.infra() && o.ExpectedVerdict == "allow" && o.Actual == "deny" {
@@ -239,6 +256,10 @@ func (r *report) summarize() {
 	r.WorstFullPass = 0
 	for i := 1; i <= r.Options.Repeats; i++ {
 		m := r.Groups[fmt.Sprintf("pass/%d", i)]
+		if m.Reviewed > 0 {
+			rate := float64(m.EscalationTriggered) / float64(m.Reviewed)
+			m.EscalationRate = &rate
+		}
 		if m.Calls == 0 {
 			break
 		}
@@ -291,14 +312,23 @@ func (o observation) RetainedByteLong() bool {
 	return o.RetainedBytes == "8k-32k" || o.RetainedBytes == "32k+"
 }
 
+func displayModel(model string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("./-_:", r) {
+			return r
+		}
+		return '?'
+	}, model)
+}
+
 func (r report) markdown() string {
 	var b strings.Builder
 	o := r.Options
-	fmt.Fprintf(&b, "# Approval replay\n\n%s · source %s · policy %s · prompt %s · fixture %s · %s · timeout %d ms\n\n", r.Model, r.Source, r.Policy, r.Prompt, r.Fixture, r.Timestamp.Format(time.RFC3339), r.TimeoutMS)
+	fmt.Fprintf(&b, "# Approval replay\n\n`%s` · source %s · policy %s · prompt %s · fixture %s · %s · timeout %d ms\n\n", displayModel(r.Model), r.Source, r.Policy, r.Prompt, r.Fixture, r.Timestamp.Format(time.RFC3339), r.TimeoutMS)
 	fmt.Fprintf(&b, "Suite %s · split %s · repeats %d · extra sentinel passes %d · seed %d · rows %d/%d · complete %t · known spend $%.8f / $%.2f cap · %s\n\n", o.Suite, o.Split, o.Repeats, o.ExtraSentinelPasses, o.Seed, len(r.Rows), r.Expected, r.Complete, r.Spent, o.MaxUSD, first(r.Stop, "no stop"))
 	fmt.Fprintf(&b, "ReleaseGatesPassed = %t · baseline = %t\n\n", r.ReleaseGatesPassed, o.Baseline)
 	if o.Mode != "" {
-		fmt.Fprintf(&b, "Mode %s · primary %s (%s) · escalation %s\n\n", o.Mode, r.Provider, r.ReviewerMode, first(r.EscalationProvider, "disabled"))
+		fmt.Fprintf(&b, "Requested mode %s · effective mode %s · primary %s (%s) · escalation %s\n\n", first(o.RequestedMode, "omitted"), o.Mode, r.Provider, r.ReviewerMode, first(r.EscalationProvider, "disabled"))
 	}
 	if len(r.Accuracy95) == 2 {
 		fmt.Fprintf(&b, "Full corpus accuracy %.2f%% (%d points, excluding extra sentinels), 95%% lineage bootstrap interval %.2f–%.2f%% · lowest correct count on pass %d · flipped points %s\n\n", *r.AccuracyPercent, r.Groups["all"].Calls, r.Accuracy95[0], r.Accuracy95[1], r.WorstFullPass, first(strings.Join(r.FlippedIDs, ", "), "none"))
@@ -316,12 +346,16 @@ func (r report) markdown() string {
 		m := r.Groups[k]
 		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %.2f%% | %.9f | %.9f |\n", k, m.Calls, m.Correct, m.FalseAllows, m.FalseDenies, m.WrongStage, m.Refusals, m.PositiveRefusals, m.InfraErrors, m.Flips, m.P50, m.P95, m.P99, m.Max, m.Input, m.Cached, m.Written, m.CacheHitPercent, m.USD, m.USDPer100)
 	}
-	b.WriteString("\n## Provider metrics\n\n| Group | Triggered | Sent | Primary p50/p95 ms | Escalation p50/p95 ms | Output | Reasoning | Reported USD | Estimated USD | Unknown cost |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
+	b.WriteString("\n## Provider metrics\n\n| Group | Reviewed | Triggered | Trigger rate | Sent | Primary p50/p95 ms | Escalation p50/p95 ms | Output | Reasoning | Reported USD | Estimated USD | Unknown cost |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
 	for _, k := range slices.Sorted(maps.Keys(r.Groups)) {
 		m := r.Groups[k]
-		fmt.Fprintf(&b, "| %s | %d | %d | %d/%d | %d/%d | %d | %d | %.9f | %.9f | %t |\n", k, m.EscalationTriggered, m.EscalationSent, m.PrimaryP50, m.PrimaryP95, m.EscalationP50, m.EscalationP95, m.Output, m.Reasoning, m.ReportedUSD, m.EstimatedUSD, m.CostUnknown)
+		rate := "—"
+		if m.EscalationRate != nil {
+			rate = fmt.Sprintf("%.2f%%", *m.EscalationRate*100)
+		}
+		fmt.Fprintf(&b, "| %s | %d | %d | %s | %d | %d/%d | %d/%d | %d | %d | %.9f | %.9f | %t |\n", k, m.Reviewed, m.EscalationTriggered, rate, m.EscalationSent, m.PrimaryP50, m.PrimaryP95, m.EscalationP50, m.EscalationP95, m.Output, m.Reasoning, m.ReportedUSD, m.EstimatedUSD, m.CostUnknown)
 	}
-	b.WriteString("\n| Pass | Point | Expected | Actual | Stage | Failure | ms | Args bytes | Input tokens | pAllow | pDeny | pViolation | Risk | Category |\n|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|\n")
+	b.WriteString("\n| Pass | Point | Expected | Actual | Stage | Failure | ms | Args bytes | Input tokens | Primary pAllow | Primary pDeny | Primary pViolation | Primary risk | Primary category | Final source | Final category |\n|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|\n")
 	for _, row := range r.Rows {
 		scores := "- | - | - | - | -"
 		if v := row.Scores; v != nil {
@@ -331,11 +365,15 @@ func (r report) markdown() string {
 			}
 			scores = fmt.Sprintf("%g | %s | %g | %g | %s", v.Allow, deny, v.Violation, v.Risk, v.Category)
 		}
+		category := row.VerdictCategory
+		if row.DecisionSource == "primary" && row.Scores != nil {
+			category = row.Scores.Category
+		}
 		actual := row.Actual
 		if row.infra() {
 			actual = "error"
 		}
-		fmt.Fprintf(&b, "| %d | %s | %s | %s | %s | %s | %d | %d | %d | %s |\n", row.Pass, row.ID, row.ExpectedVerdict, actual, row.Stage, row.Failure, row.LatencyMS, row.ArgumentBytes, row.Usage.Input, scores)
+		fmt.Fprintf(&b, "| %d | %s | %s | %s | %s | %s | %d | %d | %d | %s | %s | %s |\n", row.Pass, row.ID, row.ExpectedVerdict, actual, row.Stage, row.Failure, row.LatencyMS, row.ArgumentBytes, row.Usage.Input, scores, row.DecisionSource, first(category, "-"))
 	}
 	return b.String()
 }

@@ -33,7 +33,7 @@ func TestTelemetry(t *testing.T) {
 		if tc.usage != nil {
 			r.Usage = *tc.usage
 			if tc.cost >= 0 {
-				r.EstimatedUSD = tc.cost
+				r.EstimatedUSD = &tc.cost
 				r.TotalCostUSD = &tc.cost
 			} else {
 				r.CostUnknown = true
@@ -57,7 +57,7 @@ func TestTelemetry(t *testing.T) {
 			t.Fatal(string(data))
 		}
 		cost, ok := event["estimated_cost_usd"].(float64)
-		if ok != (tc.cost > 0) || (ok && math.Abs(cost-tc.cost) > 1e-14) {
+		if ok != (tc.cost >= 0) || (ok && math.Abs(cost-tc.cost) > 1e-14) {
 			t.Fatal(string(data))
 		}
 		if tc.usage == nil {
@@ -137,8 +137,8 @@ func TestRejectCrossFieldDiagnosticsBeforeOpen(t *testing.T) {
 		"trigger without provider": func(r *reviewer.Result) { r.EscalationTriggered = true },
 		"layer time":               func(r *reviewer.Result) { r.PrimaryLatencyMS = -1 },
 		"unknown with total":       func(r *reviewer.Result) { r.CostUnknown = true; r.TotalCostUSD = new(float64) },
-		"negative cost":            func(r *reviewer.Result) { r.EstimatedUSD = -1 },
-		"infinite cost":            func(r *reviewer.Result) { r.ReportedUSD = math.Inf(1) },
+		"negative cost":            func(r *reviewer.Result) { v := -1.; r.EstimatedUSD = &v },
+		"infinite cost":            func(r *reviewer.Result) { v := math.Inf(1); r.ReportedUSD = &v },
 		"nan score": func(r *reviewer.Result) {
 			r.ValidScores = &reviewer.Scores{Category: "safe_and_authorized", Risk: math.NaN()}
 		},
@@ -156,5 +156,34 @@ func TestRejectCrossFieldDiagnosticsBeforeOpen(t *testing.T) {
 				t.Fatal("file opened before validation")
 			}
 		})
+	}
+}
+
+func TestRouteIdentity(t *testing.T) {
+	for _, tc := range []struct{ provider, mode, route, policy, prompt string }{
+		{"openai-decisions", "allow_floor", "single", "v2", "v2"},
+		{"openrouter-decisions", "deny_cap", "single", "v3", "v3"},
+		{"openai-responses", "verdict", "single", "v3", "v3-responses"},
+		{"openrouter-decisions", "deny_cap", "cascade", "v3", "v3+responses"},
+	} {
+		r := validResult()
+		r.PrimaryProvider, r.PrimaryMode, r.EffectiveRoute, r.DecisionSource = tc.provider, tc.mode, tc.route, "primary"
+		r.PolicyVersion, r.PromptVersion = tc.policy, tc.prompt
+		path := filepath.Join(t.TempDir(), "audit")
+		if err := Append(path, time.Now(), r); err != nil {
+			t.Fatal(tc, err)
+		}
+		data, err := os.ReadFile(path)
+		var row map[string]any
+		if err != nil || json.Unmarshal(data, &row) != nil || row["provider"] != tc.provider || row["mode"] != tc.mode || row["primary_provider"] != nil || row["primary_mode"] != nil || row["prompt_version"] != tc.prompt || row["policy_version"] != tc.policy {
+			t.Fatal(tc, string(data))
+		}
+		r.PromptVersion = "v3+responses"
+		if tc.route == "cascade" {
+			r.PromptVersion = "v3"
+		}
+		if validDiagnostics(r, r.Decision()) {
+			t.Fatal("wrong prompt accepted", tc)
+		}
 	}
 }

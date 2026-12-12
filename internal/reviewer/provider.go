@@ -23,6 +23,13 @@ type proposal struct {
 	questions         []map[string]any
 }
 
+func decisionsInput(api config.API, data string) string {
+	if api.UsesV3Policy() {
+		return denialRubric + "\n" + data
+	}
+	return rubric + "\n" + data
+}
+
 func (p proposal) state() string {
 	name, _ := json.Marshal(p.name)
 	return p.input + "\n" + `{"role":"proposed_function_call","name":` + string(name) + `,"arguments":` + string(p.arguments) + "}"
@@ -63,6 +70,11 @@ func providerFor(name string) Provider {
 
 var client = http.Client{Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
+func canDispatch(ctx context.Context, now, latestStart time.Time) bool {
+	end, ok := ctx.Deadline()
+	return ctx.Err() == nil && (!ok || now.Before(end)) && (latestStart.IsZero() || !now.After(latestStart))
+}
+
 func send(ctx context.Context, api config.API, p proposal, latestStart time.Time) ProviderOutcome {
 	provider := providerFor(api.ProviderName())
 	if provider == nil {
@@ -79,8 +91,7 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 	}
 	req.Header.Set("Authorization", "Bearer "+api.APIKey)
 	req.Header.Set("Content-Type", "application/json")
-	now := time.Now()
-	if end, ok := ctx.Deadline(); ctx.Err() != nil || ok && !now.Before(end) || !latestStart.IsZero() && now.After(latestStart) {
+	if !canDispatch(ctx, time.Now(), latestStart) {
 		return ProviderOutcome{Failure: ReviewerDeadline}
 	}
 	out := ProviderOutcome{Sent: true, Accounting: unknownUsage}
@@ -95,7 +106,7 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 			out.HTTPStatusClass = strconv.Itoa(resp.StatusCode/100) + "xx"
 		}
 		out.Failure = ReviewerHTTPStatus
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			out.Failure = ReviewerTransport
 		}
 		return out
@@ -105,7 +116,7 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 		out.Failure = transportFailure(ctx, err)
 		return out
 	}
-	if len(data) > MaxResponseBytes || strictjson.Check(data) != nil {
+	if len(data) > MaxResponseBytes || strictjson.CheckKeys(data, canonicalField) != nil {
 		out.Failure = ReviewerInvalidResponse
 		return out
 	}
@@ -127,6 +138,18 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 	out.Accounting = a
 	out.Sent = true
 	return out
+}
+
+// Unknown provider metadata may use its own naming convention. Fields
+// consumed by the adapters must use the exact wire spelling.
+func canonicalField(key, folded string) bool {
+	switch folded {
+	case "usage", "error", "answers", "name", "type", "choice", "score", "probability", "noul", "refusal",
+		"status", "incomplete_details", "output", "role", "content", "text", "decision", "reason_category", "risk_level", "evidence", "source", "fact", "rationale",
+		"input_tokens", "output_tokens", "input_tokens_details", "output_tokens_details", "cached_tokens", "cache_write_tokens", "reasoning_tokens", "cost":
+		return key == folded
+	}
+	return true
 }
 
 func transportFailure(ctx context.Context, err error) FailureClass {

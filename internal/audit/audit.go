@@ -31,7 +31,8 @@ func oneOf[T ~string](value T, allowed ...T) bool {
 }
 
 func validDiagnostics(r reviewer.Result, decision string) bool {
-	return validRoute(r) && validNumbers(r) && oneOf(r.PolicyVersion, reviewer.LegacyVersion, reviewer.DenialVersion) && r.PromptVersion == r.PolicyVersion && oneOf(r.Stage, "policy", "history", "review") &&
+	policy, prompt := reviewer.Versions(r.PrimaryMode, r.EffectiveRoute == "cascade")
+	return validRoute(r) && validNumbers(r) && r.PolicyVersion == policy && r.PromptVersion == prompt && oneOf(r.Stage, "policy", "history", "review") &&
 		oneOf(decision, "allow", "deny") &&
 		oneOf(r.ToolFamily, reviewer.ReadFile, reviewer.WriteFile, reviewer.EditFile, reviewer.RunCommand, reviewer.UIBuiltin, reviewer.Other) &&
 		oneOf(r.FailureClass, "", reviewer.InvalidInput, reviewer.InvalidConfig, reviewer.ProtectedTarget, reviewer.DestructiveCommand, reviewer.InvalidSandboxFlag,
@@ -98,16 +99,21 @@ func Append(path string, start time.Time, r reviewer.Result) error {
 
 func validRoute(r reviewer.Result) bool {
 	if !oneOf(r.PrimaryProvider, config.OpenAIDecisions, config.OpenRouterDecisions, config.OpenAIResponses) ||
-		!oneOf(r.PrimaryMode, config.AllowFloor, config.DenyCeiling, config.Verdict) ||
+		!oneOf(r.PrimaryMode, config.AllowFloor, config.DenyCap, config.Verdict) ||
 		!oneOf(r.EffectiveRoute, "single", "cascade") || !oneOf(r.DecisionSource, "local", "primary", "escalation") {
 		return false
 	}
 	if (r.PrimaryProvider == config.OpenAIResponses) != (r.PrimaryMode == config.Verdict) ||
-		(r.PrimaryMode == config.AllowFloor) != (r.PolicyVersion == reviewer.LegacyVersion) ||
-		r.EffectiveRoute == "cascade" && r.PrimaryMode != config.DenyCeiling {
+		r.EffectiveRoute == "cascade" && r.PrimaryMode != config.DenyCap {
+		return false
+	}
+	if r.FailureClass == reviewer.AuthorizationChanged && r.DecisionSource != "local" {
 		return false
 	}
 	if r.DecisionSource != "local" && r.Stage != "review" || r.DecisionSource == "escalation" && (!r.EscalationTriggered || r.EffectiveRoute != "cascade") {
+		return false
+	}
+	if r.EscalationSendCount < 0 || r.EscalationSendCount > 2 || r.EscalationSent != (r.EscalationSendCount > 0) {
 		return false
 	}
 	if !r.EscalationTriggered {
@@ -123,14 +129,14 @@ func validRoute(r reviewer.Result) bool {
 	if r.EscalationHTTPStatusClass != "" && !oneOf(r.EscalationFailureClass, reviewer.ReviewerHTTPStatus, reviewer.ReviewerTransport, reviewer.ReviewerDeadline) {
 		return false
 	}
-	if r.DecisionSource == "escalation" && (!r.EscalationSent && r.FailureClass == "" || r.EscalationFailureClass != r.FailureClass && r.FailureClass != reviewer.AuthorizationChanged) {
+	if r.DecisionSource == "escalation" && (!r.EscalationSent && r.FailureClass == "" || r.EscalationFailureClass != r.FailureClass) {
 		return false
 	}
 	if r.PrimaryMode == config.Verdict && (r.ValidScores != nil || r.EffectiveFloor != nil) {
 		return false
 	}
 	if r.VerdictCategory != "" || r.VerdictRisk != "" {
-		if r.DecisionSource != "escalation" && r.PrimaryMode != config.Verdict || !reviewer.ValidCategory(r.VerdictCategory) || !oneOf(r.VerdictRisk, "low", "moderate", "high", "critical") ||
+		if r.DecisionSource == "local" || r.DecisionSource != "escalation" && r.PrimaryMode != config.Verdict || !reviewer.ValidCategory(r.VerdictCategory) || !oneOf(r.VerdictRisk, "low", "moderate", "high", "critical") ||
 			r.FailureClass == "" && (r.VerdictCategory != "safe_and_authorized" || r.VerdictRisk == "critical") {
 			return false
 		}
@@ -140,7 +146,7 @@ func validRoute(r reviewer.Result) bool {
 
 func validNumbers(r reviewer.Result) bool {
 	if !r.Usage.Valid() || r.PrimaryLatencyMS < 0 || r.EscalationLatencyMS < 0 || r.UsageIncomplete && !r.CostUnknown ||
-		r.ReportedUSD < 0 || r.EstimatedUSD < 0 || math.IsInf(r.KnownUSD(), 0) || math.IsNaN(r.KnownUSD()) {
+		r.ReportedUSD != nil && *r.ReportedUSD < 0 || r.EstimatedUSD != nil && *r.EstimatedUSD < 0 || math.IsInf(r.KnownUSD(), 0) || math.IsNaN(r.KnownUSD()) {
 		return false
 	}
 	if r.TotalCostUSD != nil && (r.CostUnknown || *r.TotalCostUSD != r.KnownUSD()) || r.TotalCostUSD == nil && !r.CostUnknown && r.KnownUSD() != 0 {
@@ -154,7 +160,7 @@ func validNumbers(r reviewer.Result) bool {
 	if s == nil {
 		return r.EffectiveFloor == nil
 	}
-	if r.EffectiveFloor == nil || (s.Deny != nil) != (r.PrimaryMode == config.DenyCeiling) {
+	if r.EffectiveFloor == nil || (s.Deny != nil) != (r.PrimaryMode == config.DenyCap) {
 		return false
 	}
 	return prob(s.Allow) && prob(s.Violation) && s.Risk >= 0 && s.Risk <= 3 && (s.Deny == nil || prob(*s.Deny) && s.Allow == 1-*s.Deny)

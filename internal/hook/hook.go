@@ -36,7 +36,7 @@ type Decision struct {
 }
 
 func deny(f reviewer.FailureClass, reason string) reviewer.Result {
-	return reviewer.Result{}.Deny(f, reason)
+	return reviewer.Result{Diagnostics: reviewer.Diagnostics{DecisionSource: "local"}}.Deny(f, reason)
 }
 
 type Loader func(string) (config.Config, error)
@@ -164,5 +164,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 }
 
 func changed(r reviewer.Result) reviewer.Result {
+	r.DecisionSource = "local"
+	r.VerdictCategory, r.VerdictRisk = "", ""
 	return r.Deny(reviewer.AuthorizationChanged, "Authorization changed during review.")
 }

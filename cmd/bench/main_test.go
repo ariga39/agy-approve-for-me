@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -281,7 +282,7 @@ func testReleaseReplay(t *testing.T, mode string) {
 	}
 	data, err := os.ReadFile(rawPath)
 	var decoded report
-	if err != nil || json.Unmarshal(data, &decoded) != nil || len(decoded.Rows) != 200 || decoded.Groups["all"] != m {
+	if err != nil || json.Unmarshal(data, &decoded) != nil || len(decoded.Rows) != 200 || !reflect.DeepEqual(decoded.Groups["all"], m) {
 		t.Fatal("JSON report")
 	}
 	markdown, err := os.ReadFile(md)
@@ -428,8 +429,11 @@ func TestReleaseExitAndSentinelIsolation(t *testing.T) {
 
 func TestBenchmarkModes(t *testing.T) {
 	floor, ceiling := .99, .04
-	legacy := config.Projection{API: config.API{MinAllowProbability: &floor}}
-	denial := config.Projection{API: config.API{MaxDenyProbability: &ceiling}}
+	legacy := mockAPI("https://example.invalid")
+	legacy.MinAllowProbability = &floor
+	denial := legacy
+	denial.MinAllowProbability = nil
+	denial.MaxDenyProbability = &ceiling
 	for _, tc := range []struct {
 		mode             string
 		api              config.Projection

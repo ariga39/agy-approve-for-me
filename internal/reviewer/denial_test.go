@@ -13,6 +13,7 @@ func TestDenialEvidence(t *testing.T) {
 	ceiling := .35
 	c := config.Config{API: config.API{MaxDenyProbability: &ceiling}, Policy: config.Policy{StandingRules: []string{"b", "a"}, RuleTexts: []string{"c"}}}
 	s, err := sessionInput(c, nil, []transcript.Turn{{Role: "human-user", Text: "d"}})
+	s = decisionsInput(c.API, s)
 	if err != nil || !strings.HasSuffix(s, `{"role":"host-standing-rule","text":"b"}
 {"role":"host-standing-rule","text":"a"}
 {"role":"trusted-rule-file","text":"c"}

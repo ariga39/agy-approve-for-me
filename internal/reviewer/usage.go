@@ -3,6 +3,7 @@ package reviewer
 import (
 	"encoding/json"
 	"math"
+	"strconv"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 )
@@ -20,8 +21,8 @@ func (u Usage) Valid() bool {
 }
 
 type Charges struct {
-	ReportedUSD     float64  `json:"reported_cost_usd,omitempty"`
-	EstimatedUSD    float64  `json:"estimated_cost_usd,omitempty"`
+	ReportedUSD     *float64 `json:"reported_cost_usd,omitempty"`
+	EstimatedUSD    *float64 `json:"estimated_cost_usd,omitempty"`
 	TotalCostUSD    *float64 `json:"total_cost_usd,omitempty"`
 	CostUnknown     bool     `json:"cost_unknown,omitempty"`
 	UsageIncomplete bool     `json:"usage_incomplete,omitempty"`
@@ -32,7 +33,25 @@ type Accounting struct {
 	Charges
 }
 
-func (c Charges) KnownUSD() float64 { return c.ReportedUSD + c.EstimatedUSD }
+func amount(v *float64) float64 {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+func subtotal(a, b *float64) *float64 {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	sum := *a + *b
+	return &sum
+}
+
+func (c Charges) KnownUSD() float64 { return amount(c.ReportedUSD) + amount(c.EstimatedUSD) }
 
 func (c *Charges) total() {
 	c.TotalCostUSD = nil
@@ -54,8 +73,8 @@ func (a *Accounting) Add(b Accounting) {
 		a.UsageIncomplete = true
 		a.CostUnknown = true
 	}
-	reported, estimated := a.ReportedUSD+b.ReportedUSD, a.EstimatedUSD+b.EstimatedUSD
-	if math.IsInf(reported+estimated, 0) {
+	reported, estimated := subtotal(a.ReportedUSD, b.ReportedUSD), subtotal(a.EstimatedUSD, b.EstimatedUSD)
+	if math.IsInf(amount(reported)+amount(estimated), 0) {
 		a.CostUnknown = true
 	} else {
 		a.ReportedUSD, a.EstimatedUSD = reported, estimated
@@ -81,22 +100,37 @@ func CanPrice(provider, model string) bool {
 
 var unknownUsage = Accounting{Charges: Charges{CostUnknown: true, UsageIncomplete: true}}
 
+// A missing counter is distinct from an explicit null or non-integer.
+type counter struct {
+	value   int64
+	present bool
+}
+
+func (n *counter) UnmarshalJSON(data []byte) error {
+	value, err := strconv.ParseInt(string(data), 10, 64)
+	n.value, n.present = value, true
+	return err
+}
+
 // A missing counter affects billing, independently of the verdict. A malformed
 // reported charge is a protocol failure even when the answers are well formed.
 func price(api config.API, raw json.RawMessage) (Accounting, bool) {
 	var wire struct {
-		Input   *int64 `json:"input_tokens"`
-		Output  *int64 `json:"output_tokens"`
-		Cached  *int64 `json:"cached_tokens"`
-		Written *int64 `json:"cache_write_tokens"`
+		Input   counter `json:"input_tokens"`
+		Output  counter `json:"output_tokens"`
+		Cached  counter `json:"cached_tokens"`
+		Written counter `json:"cache_write_tokens"`
 		Details struct {
-			Cached  *int64 `json:"cached_tokens"`
-			Written *int64 `json:"cache_write_tokens"`
+			Cached  counter `json:"cached_tokens"`
+			Written counter `json:"cache_write_tokens"`
 		} `json:"input_tokens_details"`
 		Completion struct {
-			Reasoning int64 `json:"reasoning_tokens"`
+			Reasoning counter `json:"reasoning_tokens"`
 		} `json:"output_tokens_details"`
 		Cost json.RawMessage `json:"cost"`
+	}
+	if raw == nil {
+		return unknownUsage, true
 	}
 	err := json.Unmarshal(raw, &wire)
 	provider := api.ProviderName()
@@ -106,37 +140,27 @@ func price(api config.API, raw json.RawMessage) (Accounting, bool) {
 		if json.Unmarshal(wire.Cost, &cost) != nil || cost == nil || *cost < 0 {
 			return unknownUsage, false
 		}
-		a.ReportedUSD = *cost
+		a.ReportedUSD = cost
 	}
-	if wire.Cached == nil {
+	if !wire.Cached.present {
 		wire.Cached = wire.Details.Cached
 	}
-	if wire.Written == nil {
+	if !wire.Written.present {
 		wire.Written = wire.Details.Written
 	}
-	if wire.Input != nil {
-		a.Usage.Input = *wire.Input
-	}
-	if wire.Output != nil {
-		a.Usage.Output = *wire.Output
-	}
-	if wire.Cached != nil {
-		a.Usage.Cached = *wire.Cached
-	}
-	if wire.Written != nil {
-		a.Usage.Written = *wire.Written
-	}
-	a.Usage.Reasoning = wire.Completion.Reasoning
-	if err != nil || wire.Input == nil || provider == config.OpenAIResponses && wire.Output == nil || !a.Usage.Valid() ||
-		wire.Details.Cached != nil && a.Usage.Cached != *wire.Details.Cached || wire.Details.Written != nil && a.Usage.Written != *wire.Details.Written {
+	a.Usage = Usage{Input: wire.Input.value, Output: wire.Output.value, Cached: wire.Cached.value, Written: wire.Written.value, Reasoning: wire.Completion.Reasoning.value}
+	if err != nil || !wire.Input.present || provider == config.OpenAIResponses && !wire.Output.present || !a.Usage.Valid() ||
+		wire.Details.Cached.present && a.Usage.Cached != wire.Details.Cached.value || wire.Details.Written.present && a.Usage.Written != wire.Details.Written.value {
 		a.Usage = Usage{}
 		a.CostUnknown = true
 		a.UsageIncomplete = true
-		return a, true
+		return a, err == nil
 	}
 	if wire.Cost == nil {
-		var ok bool
-		a.EstimatedUSD, ok = estimate(provider, api.Model, a.Usage)
+		cost, ok := estimate(provider, api.Model, a.Usage)
+		if ok {
+			a.EstimatedUSD = &cost
+		}
 		a.CostUnknown = !ok
 	}
 	a.total()

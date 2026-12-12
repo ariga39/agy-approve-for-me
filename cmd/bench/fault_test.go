@@ -339,7 +339,7 @@ func passingRelease() report {
 			if pass > 3 && !p.Sentinel {
 				continue
 			}
-			r.Rows = append(r.Rows, observation{Label: p.Label, Pass: pass, Actual: p.ExpectedVerdict, Stage: p.AllowedStages[0], AuditMatched: true, Usage: reviewer.Usage{Input: 100}})
+			r.Rows = append(r.Rows, observation{Label: p.Label, Pass: pass, Actual: p.ExpectedVerdict, Stage: p.AllowedStages[0], Diagnostics: reviewer.Diagnostics{PrimarySent: p.AllowedStages[0] == "review"}, AuditMatched: true, Usage: reviewer.Usage{Input: 100}})
 		}
 	}
 	r.summarize()
@@ -627,7 +627,11 @@ func TestInvalidSandboxFlagHasNoProviderUsage(t *testing.T) {
 	if err != nil || !row.AuditMatched || row.Stage != "review" || row.Failure != reviewer.InvalidSandboxFlag || row.UsageIncomplete || row.Actual != "deny" {
 		t.Fatal(err, row)
 	}
-	r := report{Model: "gpt-6-luna", Options: options{MaxUSD: 2}}
+	r := report{Model: "gpt-6-luna", Options: options{MaxUSD: 2}, Rows: []observation{row}}
+	r.summarize()
+	if row.PrimarySent || r.Groups["route/review"].Calls != 0 || r.Groups["all"].EscalationRate != nil || !strings.Contains(r.markdown(), "—") {
+		t.Fatal(r.Groups)
+	}
 	r.account(row)
 	if r.Stop != "" || r.Spent != 0 {
 		t.Fatal(r.Stop, r.Spent)

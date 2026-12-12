@@ -173,9 +173,25 @@ func LoadAPI(home string) (Projection, error) {
 	return Projection{API: c.API, Escalation: c.Escalation}, nil
 }
 
+// Validate applies the same resolver after benchmark overrides.
+func (p Projection) Validate() error {
+	data, err := json.Marshal(p)
+	if err != nil {
+		return invalid
+	}
+	return decode(bytes.NewReader(data), &Config{}, false)
+}
+
+func isASCII(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r >= utf8.RuneSelf }) < 0
+}
+
 func decode(r io.Reader, c *Config, full bool) error {
 	data, err := io.ReadAll(r)
-	if err != nil || strictjson.Check(data) != nil {
+	if err != nil || strictjson.CheckKeys(data, func(key, folded string) bool {
+		// Preserve ASCII aliases without letting Unicode spellings bind ASCII fields.
+		return isASCII(key) || !isASCII(folded)
+	}) != nil {
 		return invalid
 	}
 	var input struct{ API, Escalation, Policy, Audit json.RawMessage }

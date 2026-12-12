@@ -26,14 +26,16 @@ func TestEscalatedFreshness(t *testing.T) {
 		failure       reviewer.FailureClass
 	}{
 		{"unchanged", 2, "escalation", "cascade", ""},
+		{"fast first", 3, "escalation", "cascade", ""},
+		{"retry exhausted", 2, "local", "cascade", reviewer.AuthorizationChanged},
 		{"transcript", 4, "escalation", "cascade", ""},
 		{"rule", 4, "escalation", "cascade", ""},
 		{"sandbox", 4, "escalation", "cascade", ""},
 		{"switch provider", 3, "primary", "single", ""},
 		{"fast on retry", 3, "primary", "cascade", ""},
 		{"protected", 2, "local", "cascade", reviewer.ProtectedTarget},
-		{"second drift", 4, "escalation", "cascade", reviewer.AuthorizationChanged},
-		{"target", 2, "escalation", "cascade", reviewer.AuthorizationChanged},
+		{"second drift", 4, "local", "cascade", reviewer.AuthorizationChanged},
+		{"target", 2, "local", "cascade", reviewer.AuthorizationChanged},
 		{"invalid config", 2, "local", "cascade", reviewer.InvalidConfig},
 		{"unknown first", 4, "escalation", "cascade", ""},
 	} {
@@ -63,12 +65,12 @@ func TestEscalatedFreshness(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := calls.Add(1)
 				if r.URL.Path == "/responses" {
-					const doc = `{"decision":"allow","risk_level":"low","reason_category":"safe_and_authorized","evidence":[{"source":"user","quote_or_fact":"PRIVATE"}],"rationale":"PRIVATE"}`
-					fmt.Fprintf(w, `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":100,"output_tokens":10}}`, doc)
+					const doc = `{"decision":"allow","risk_level":"low","reason_category":"safe_and_authorized","evidence":[{"source":"user","fact":"PRIVATE"}],"rationale":"PRIVATE"}`
+					fmt.Fprintf(w, `{"status":"completed","error":null,"incomplete_details":null,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":100,"output_tokens":10}}`, doc)
 					return
 				}
 				prob := .4
-				if n == 3 && tc.name == "fast on retry" {
+				if n == 1 && tc.name == "fast first" || n == 3 && tc.name == "fast on retry" {
 					prob = .01
 				}
 				charge := `,"cost":0.001`
@@ -79,14 +81,14 @@ func TestEscalatedFreshness(t *testing.T) {
 			}))
 			defer srv.Close()
 			path := filepath.Join(home, config.Dir, "config.json")
-			cfg := fmt.Sprintf(`{"api":{"provider":"openrouter-decisions","baseUrl":%q,"model":"primary-model","apiKey":"private-key","timeoutMs":6000,"maxDenyProbability":0.35},"escalation":{"enabled":true,"provider":"openai-responses","model":"gpt-6.1-terra","apiKey":"private-secondary","baseUrl":%q,"timeoutMs":3000,"minRemainingBudgetMs":200,"above":0.05,"below":0.85},"policy":{"trustedRuleFiles":["~/rule"],"maxUserHistoryBytes":4096},"audit":{"enabled":true,"path":"~/audit"}}`, srv.URL, srv.URL)
+			cfg := fmt.Sprintf(`{"api":{"provider":"openrouter-decisions","baseUrl":%q,"model":"primary-model","apiKey":"private-key","timeoutMs":6000,"maxDenyProbability":0.35},"escalation":{"enabled":true,"provider":"openai-responses","model":"gpt-6.1-terra","apiKey":"private-secondary","baseUrl":%q,"timeoutMs":3000,"minRemainingBudgetMs":500,"escalateAboveDenyProbability":0.05,"escalateBelowDenyProbability":0.85},"policy":{"trustedRuleFiles":["~/rule"],"maxUserHistoryBytes":4096},"audit":{"enabled":true,"path":"~/audit"}}`, srv.URL, srv.URL)
 			write(path, cfg)
 			loads := 0
 			load := func(dir string) (config.Config, error) {
 				loads++
 				if loads == 2 || tc.name == "second drift" && loads == 3 {
 					switch tc.name {
-					case "transcript", "second drift", "fast on retry", "unknown first":
+					case "fast first", "retry exhausted", "transcript", "second drift", "fast on retry", "unknown first":
 						write(log, strings.Repeat(turn+"\n", loads))
 					case "rule":
 						write(home+"/rule", "Inspect only.")
@@ -110,7 +112,11 @@ func TestEscalatedFreshness(t *testing.T) {
 				return config.Load(dir)
 			}
 			start := time.Now()
-			r := Evaluate(start, start.Add(Budget), home, in, load)
+			var opts Options
+			if tc.name == "retry exhausted" {
+				opts.MinimumRetryTime = Budget
+			}
+			r := opts.Evaluate(start, start.Add(Budget), home, in, load)
 			if r.FailureClass != tc.failure || r.EffectiveRoute != tc.route || r.DecisionSource != tc.source || calls.Load() != tc.calls || !r.EscalationTriggered || !r.EscalationSent || r.EscalationProvider != config.OpenAIResponses {
 				t.Fatal(r, calls.Load())
 			}
@@ -119,7 +125,7 @@ func TestEscalatedFreshness(t *testing.T) {
 				l2 = 2
 			}
 			l1 := int64(tc.calls) - l2
-			if r.Usage.Input != 20*l1+100*l2 || r.Usage.Output != 10*l2 || r.EstimatedUSD != float64(l2)*.00015 {
+			if r.Usage.Input != 20*l1+100*l2 || r.Usage.Output != 10*l2 || r.EstimatedUSD == nil || *r.EstimatedUSD != float64(l2)*.00015 {
 				t.Fatal(r.Accounting)
 			}
 			if tc.name == "unknown first" {
@@ -130,10 +136,17 @@ func TestEscalatedFreshness(t *testing.T) {
 			} else if r.CostUnknown || r.TotalCostUSD == nil {
 				t.Fatal(r.Accounting)
 			}
-			if r.ReportedUSD != float64(l1)*.001 {
+			if r.ReportedUSD == nil || *r.ReportedUSD != float64(l1)*.001 {
 				t.Fatal(r.Accounting)
 			}
 			data, err := os.ReadFile(home + "/audit")
+			prompt := "v3+responses"
+			if tc.route == "single" {
+				prompt = "v3-responses"
+			}
+			if r.PolicyVersion != "v3" || r.PromptVersion != prompt || tc.failure == reviewer.AuthorizationChanged && (r.VerdictRisk != "" || r.VerdictCategory != "" || !strings.Contains(string(data), `"first_failing_check":"authorization_changed"`)) {
+				t.Fatal(string(data))
+			}
 			var event reviewer.Diagnostics
 			if err != nil || json.Unmarshal(data, &event) != nil || event != r.Diagnostics || strings.Contains(string(data), "PRIVATE") || strings.Contains(string(data), "private-") || strings.Contains(string(data), "terra") {
 				t.Fatal(err, string(data))

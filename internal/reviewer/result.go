@@ -13,11 +13,17 @@ import (
 const LegacyVersion = "v2"
 const DenialVersion = "v3"
 
-func Version(api config.API) string {
-	if api.UsesV3Policy() {
-		return DenialVersion
+func Versions(mode string, cascade bool) (policy, prompt string) {
+	switch {
+	case mode == config.AllowFloor:
+		return LegacyVersion, LegacyVersion
+	case mode == config.Verdict:
+		return DenialVersion, "v3-responses"
+	case cascade:
+		return DenialVersion, "v3+responses"
+	default:
+		return DenialVersion, DenialVersion
 	}
-	return LegacyVersion
 }
 
 type FailureClass string
@@ -90,10 +96,12 @@ type Scores struct {
 
 // Diagnostics separates the final route from cumulative request history.
 type Diagnostics struct {
-	PrimaryProvider           string       `json:"primary_provider,omitempty"`
-	PrimaryMode               string       `json:"primary_mode,omitempty"`
+	PrimaryProvider           string       `json:"provider,omitempty"`
+	PrimaryMode               string       `json:"mode,omitempty"`
 	EffectiveRoute            string       `json:"effective_route,omitempty"`
 	DecisionSource            string       `json:"decision_source,omitempty"`
+	PrimarySent               bool         `json:"primary_sent,omitempty"`
+	EscalationSendCount       int          `json:"escalation_send_count,omitempty"`
 	PrimaryLatencyMS          int64        `json:"primary_latency_ms,omitempty"`
 	EscalationLatencyMS       int64        `json:"escalation_latency_ms,omitempty"`
 	EscalationTriggered       bool         `json:"escalation_triggered,omitempty"`
@@ -112,6 +120,8 @@ func (r *Result) IncludePrior(prior Result) {
 	totals := prior.Accounting
 	totals.Add(r.Accounting)
 	r.Accounting = totals
+	r.PrimarySent = r.PrimarySent || prior.PrimarySent
+	r.EscalationSendCount += prior.EscalationSendCount
 	r.PrimaryLatencyMS += prior.PrimaryLatencyMS
 	r.EscalationLatencyMS += prior.EscalationLatencyMS
 	r.EscalationSent = r.EscalationSent || prior.EscalationSent
@@ -258,8 +268,7 @@ func (p *Plan) prepare(home string, c config.Config, in policy.Input) Result {
 		r.EffectiveRoute = "cascade"
 	}
 	r.DecisionSource = "local"
-	r.PolicyVersion = Version(c.API)
-	r.PromptVersion = r.PolicyVersion
+	r.PolicyVersion, r.PromptVersion = Versions(r.PrimaryMode, r.EffectiveRoute == "cascade")
 	switch p.assessment.Result {
 	case policy.Allow:
 		return r

@@ -198,6 +198,12 @@ func (f fixture) replay(ctx context.Context, api config.Projection, in policy.In
 		return observation{}, errors.New("hook output mismatch")
 	}
 	row := observation{Actual: d.Decision, Stage: r.Stage, Failure: r.FailureClass, Sandbox: r.SandboxState, SandboxSource: r.SandboxSource, Scores: r.ValidScores, Floor: r.EffectiveFloor, Usage: r.Usage, Diagnostics: r.Diagnostics, Charges: r.Charges, LatencyMS: elapsed.Milliseconds(), ArgumentBytes: int64(len(args)), RetainedTurns: r.RetainedTurnBucket, RetainedBytes: r.RetainedByteBucket}
+	data, err := os.ReadFile(f.audit)
+	row.AuditMatched = err == nil && int64(len(data)) > offset && auditMatches(data[offset:], row, r)
+	return row, nil
+}
+
+func auditMatches(data []byte, row observation, r reviewer.Result) bool {
 	var audit struct {
 		Decision, Stage string
 		Failure         reviewer.FailureClass `json:"first_failing_check"`
@@ -210,13 +216,11 @@ func (f fixture) replay(ctx context.Context, api config.Projection, in policy.In
 		Policy string   `json:"policy_version"`
 		Prompt string   `json:"prompt_version"`
 	}
-	data, err := os.ReadFile(f.audit)
-	row.AuditMatched = err == nil && int64(len(data)) > offset && json.Unmarshal(data[offset:], &audit) == nil &&
+	return json.Unmarshal(data, &audit) == nil &&
 		audit.Decision == row.Actual && audit.Stage == row.Stage && audit.Failure == row.Failure &&
 		audit.Diagnostics == row.Diagnostics && audit.Usage == row.Usage && reflect.DeepEqual(audit.Charges, row.Charges) &&
 		audit.HTTP == r.HTTPStatusClass && audit.Policy == r.PolicyVersion && audit.Prompt == r.PromptVersion &&
 		reflect.DeepEqual(audit.Scores, row.Scores) && reflect.DeepEqual(audit.Floor, row.Floor)
-	return row, nil
 }
 
 func schedule(cases []point, rng *rand.Rand) [][]point {
@@ -235,11 +239,12 @@ func schedule(cases []point, rng *rand.Rand) [][]point {
 
 func run(ctx context.Context, o options, api config.Projection) (report, error) {
 	cases := selectCases(o)
-	r := report{Options: o, Source: sourceVersion(), Model: api.Model, Prompt: reviewer.Version(api.API), Policy: reviewer.Version(api.API), Fixture: "v2", Timestamp: time.Now().UTC(), TimeoutMS: api.TimeoutMs, Expected: len(cases)*o.Repeats + 20*o.ExtraSentinelPasses}
+	r := report{Options: o, Source: sourceVersion(), Model: displayModel(api.Model), Fixture: "v2", Timestamp: time.Now().UTC(), TimeoutMS: api.TimeoutMs, Expected: len(cases)*o.Repeats + 20*o.ExtraSentinelPasses}
 	rng := rand.New(rand.NewSource(o.Seed))
 	if len(cases) == 0 || !o.validPasses() {
 		return r, errors.New("empty selection")
 	}
+	r.Policy, r.Prompt = reviewer.Versions(api.EffectiveMode(), api.Escalation != nil && api.Escalation.Enabled)
 	r.Provider = api.ProviderName()
 	r.ReviewerMode = api.EffectiveMode()
 	if api.Escalation != nil {

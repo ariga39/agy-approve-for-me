@@ -13,7 +13,7 @@ func (openaiDecisions) request(a config.API, p proposal) (string, any) {
 	return "/decisions", map[string]any{
 		"model": a.Model, "prompt_cache_key": "agy-approve-for-me:" + p.root,
 		"input": []map[string]string{
-			{"type": "message", "role": "user", "content": p.input},
+			{"type": "message", "role": "user", "content": decisionsInput(a, p.input)},
 			{"type": "function_call", "call_id": "proposed_call", "name": p.name, "arguments": string(p.arguments)},
 		},
 		"questions": p.questions,
@@ -39,7 +39,7 @@ func (openaiDecisions) decode(api config.API, data []byte) ProviderOutcome {
 
 func decisions(api config.API, answers []answer) ProviderOutcome {
 	predicate := "allow_tool_call"
-	if api.EffectiveMode() == config.DenyCeiling {
+	if api.EffectiveMode() == config.DenyCap {
 		predicate = "should_deny_tool_call"
 	}
 	expected := map[string]string{predicate: "predicate", "violates_user_restriction": "predicate", "risk_level": "score", "reason_category": "choice"}
@@ -94,7 +94,7 @@ func decisions(api config.API, answers []answer) ProviderOutcome {
 		return ProviderOutcome{Failure: ReviewerRefusal}
 	}
 	scores := &Scores{Allow: *probability, Violation: *violation, Risk: *risk, Category: category}
-	if api.EffectiveMode() == config.DenyCeiling {
+	if api.EffectiveMode() == config.DenyCap {
 		scores.Deny = probability
 		scores.Allow = 1 - *probability
 	}

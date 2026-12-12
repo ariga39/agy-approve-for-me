@@ -19,11 +19,11 @@ import (
 )
 
 type options struct {
-	Suite, Split, Mode           string
-	Baseline                     bool
-	Repeats, ExtraSentinelPasses int
-	Seed                         int64
-	MaxUSD                       float64
+	Suite, Split, RequestedMode, Mode string
+	Baseline                          bool
+	Repeats, ExtraSentinelPasses      int
+	Seed                              int64
+	MaxUSD                            float64
 }
 
 func (o options) validPasses() bool {
@@ -32,6 +32,7 @@ func (o options) validPasses() bool {
 
 // Override only the in-memory benchmark projection, never the host file.
 func (o *options) selectMode(api *config.Projection) error {
+	o.RequestedMode = o.Mode
 	fixed := api.Escalation != nil || api.EffectiveMode() == config.Verdict
 	if o.Mode == "" {
 		o.Mode = "configured"
@@ -52,14 +53,14 @@ func (o *options) selectMode(api *config.Projection) error {
 		}
 		api.MaxDenyProbability = nil
 	case "f3":
-		api.Mode = config.DenyCeiling
+		api.Mode = config.DenyCap
 		ceiling := .35
 		api.MinAllowProbability = nil
 		api.MaxDenyProbability = &ceiling
 	default:
 		return fmt.Errorf("invalid benchmark mode")
 	}
-	return nil
+	return api.Validate()
 }
 
 func main() {

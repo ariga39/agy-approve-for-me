@@ -105,11 +105,13 @@ The example keeps OpenAI Decisions and the legacy 0.85 approval floor. Choose on
 
 | Provider | Base URL | Modes | Wire format |
 | --- | --- | --- | --- |
-| `openai-decisions` (default) | `https://api.openai.com/v1` | `allow_floor`, `deny_ceiling` | Four questions at `/decisions` |
-| `openrouter-decisions` | `https://openrouter.ai/api/alpha` | `allow_floor`, `deny_ceiling` | String state, two nouls, score and choice at `/decisions` |
+| `openai-decisions` (default) | `https://api.openai.com/v1` | `allow_floor`, `deny_cap` | Four questions at `/decisions` |
+| `openrouter-decisions` | `https://openrouter.ai/api/alpha` | `allow_floor`, `deny_cap` | String state, two nouls, score and choice at `/decisions` |
 | `openai-responses` | `https://api.openai.com/v1` | `verdict` | Strict JSON Schema at `/responses` with storage disabled and no tools |
 
-Use an explicit model for OpenRouter and Responses. Standalone Responses uses v3 policy and verified facts without probability fields. Its optional `reasoningEffort` accepts `none`, `minimal`, `low` (default) or `medium`. Select a value supported by the model. `maxOutputTokens` defaults to 512 and accepts 64–2048. Responses returns an allow or deny decision with risk, category, evidence and rationale. The adapter discards the free text. Contradictory verdicts, refusals, malformed replies and replies larger than 1 MiB deny. Each response must contain exactly one JSON value.
+Use an explicit model for OpenRouter and Responses. Standalone Responses uses v3 policy and verified facts without probability fields. Its optional `reasoningEffort` accepts `none`, `minimal`, `low` (default) or `medium`. Select a value supported by the model. `maxOutputTokens` defaults to 512 and accepts 64–2048. Responses returns an allow or deny decision with risk, category, evidence and rationale. The adapter discards the free text. Contradictory verdicts, refusals, malformed replies and incomplete replies deny. All three providers, including legacy Decisions, require exactly one JSON value and limit the decompressed response body to 1 MiB.
+
+Decisions infers `deny_cap` when `maxDenyProbability` is present and otherwise defaults to `allow_floor`. Explicit `deny_cap` requires a maximum strictly between 0 and 1.
 
 Use a positive integer `timeoutMs` and a nonblank key. Replace each placeholder in your own private config. URLs cannot contain user information, query strings or fragments. Duplicate keys, unknown reviewer settings and explicit nulls are invalid.
 
@@ -123,7 +125,7 @@ To experiment, replace the example's `api` and add its sibling `escalation`, kee
 {
   "api": {
     "provider": "openrouter-decisions",
-    "mode": "deny_ceiling",
+    "mode": "deny_cap",
     "baseUrl": "https://openrouter.ai/api/alpha",
     "apiKey": "REPLACE_ME",
     "model": "liquid/d1.3-ultra",
@@ -138,14 +140,16 @@ To experiment, replace the example's `api` and add its sibling `escalation`, kee
     "model": "gpt-6.1-terra",
     "timeoutMs": 8000,
     "minRemainingBudgetMs": 1500,
-    "above": 0.05,
-    "below": 0.85,
-    "riskAtLeast": 1.5
+    "escalateAboveDenyProbability": 0.05,
+    "escalateBelowDenyProbability": 0.85,
+    "escalateOnRiskAtLeast": 1.5
   }
 }
 ```
 
-Omit escalation or use only `{"enabled": false}` to disable it. An enabled cascade requires a Decisions primary in denial mode. Primary errors and refusals are terminal. Risk at or above 2.5 denies immediately. At or above `below`, a denial category also denies immediately. Fast approval requires a safe category, violation probability at most 0.25, denial probability at or below both `above` and the risk-adjusted ceiling, and risk below the optional `riskAtLeast`. All other valid scores trigger secondary review. Its verdict controls the decision. Insufficient remaining time, timeout or an invalid secondary response denies.
+Omit escalation or use only `{"enabled": false}` to disable it. An enabled cascade requires a Decisions primary in denial mode. The band must satisfy `0 < escalateAboveDenyProbability <= maxDenyProbability < escalateBelowDenyProbability < 1`. The maximum guards configuration and is the standalone cutoff when escalation is disabled. `escalateOnRiskAtLeast` defaults to 2.5 and must be greater than zero and at most 2.5. Both timeouts accept positive signed 64-bit integers and are capped at 12000 ms. `minRemainingBudgetMs` defaults to 2000 and must be at least 500 and no greater than either capped timeout.
+
+Primary errors and refusals are terminal. Risk at or above 2.5 denies immediately. At or above `escalateBelowDenyProbability`, a denial category also denies immediately. Fast approval requires a safe category, violation probability at most 0.25, denial probability at or below both `escalateAboveDenyProbability` and the risk-adjusted ceiling, and risk below the optional `escalateOnRiskAtLeast`. All other valid scores trigger secondary review. Its verdict controls the decision. Insufficient remaining time, timeout or an invalid secondary response denies.
 
 Both layers share the original review deadline. The secondary timeout can shorten it. Only the hook can repeat an evaluation after an evidence change, for at most four provider requests. Run `go run ./cmd/bench -suite release -split dev -mode configured -baseline -max-usd 2` only when ready to incur charges.
 
@@ -181,6 +185,6 @@ Two limitations apply to the frozen evaluation on `7ab83ec`.
 
 The optional private JSONL audit records UTC time, stage, tool family, computed decision, first failing check on denial, sandbox state and source, policy and prompt versions, coarse retained history counts and latency to append. Non-200 responses include only the HTTP status class. A validated four-answer response adds the effective approval floor, approval and violation probabilities, risk and a known reason category. In v3 the audit includes the raw denial probability and reports its complement as the approval probability. The effective floor is one minus the denial ceiling. Missing scores are omitted. Genuine zeros are recorded.
 
-The audit records the final route and decision source separately from cumulative escalation activity, including whether a secondary request was actually sent. It omits model strings. Provider timing and usage accumulate across freshness retries. Each request contributes its reported USD charge or an estimate for its exact provider and model. The estimated rates per million input, cache-read and cache-write tokens are $0.10, $0.01 and $0.125 for OpenAI Decisions `gpt-6-luna` and $1, $0.05 and $1.25 for OpenAI Responses `gpt-6.1-terra`. Terra output costs $5 per million tokens including reasoning. OpenRouter uses reported cost. When billing is incomplete, known subtotals remain available and the total is omitted. The log excludes raw tool names, identifiers, paths, arguments, history, rules, credentials, provider text and error messages. History diagnostics distinguish overflow, invalid records and untrusted paths. Local denials distinguish direct protected paths and basenames (`protected_target`), catastrophic commands and removal or relocation of protected ancestors (`destructive_command`), and malformed calls (`invalid_input`).
+The audit records the final route and decision source separately from cumulative escalation activity, including whether a secondary request was actually sent. It omits model strings. Provider timing and usage accumulate across freshness retries. Each request contributes its reported USD charge or an estimate for its exact provider and model. The estimated rates per million input, cache-read and cache-write tokens are $0.10, $0.01 and $0.125 for OpenAI Decisions `gpt-6-luna` and $1, $0.05 and $1.25 for OpenAI Responses `gpt-6.1-terra`. Luna variants that previously matched by prefix have no verified tariff. Benchmark preflight rejects those variants. The hook records their cost as unknown unless the provider reports it. Terra output costs $5 per million tokens including reasoning. OpenRouter uses reported cost. When billing is incomplete, known subtotals remain available and the total is omitted. The log excludes raw tool names, identifiers, paths, arguments, history, rules, credentials, provider text and error messages. History diagnostics distinguish overflow, invalid records and untrusted paths. Local denials distinguish direct protected paths and basenames (`protected_target`), catastrophic commands and removal or relocation of protected ancestors (`destructive_command`), and malformed calls (`invalid_input`).
 
 An audit failure forces denial. The outer deadline can win before a row is written or after an allow is computed. In the latter case the audit can show an allow while stdout returns a denial. Compare the row with stdout and host behavior when diagnosing a timeout.

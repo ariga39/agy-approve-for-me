@@ -18,31 +18,31 @@ import (
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 )
 
-const allowed = `{"evidence":[{"source":"human","quote_or_fact":"PRIVATE"}],"rationale":"PRIVATE","risk_level":"low","reason_category":"safe_and_authorized","decision":"allow"}`
+const allowed = `{"evidence":[{"source":"human","fact":"PRIVATE"}],"rationale":"PRIVATE","risk_level":"low","reason_category":"safe_and_authorized","decision":"allow"}`
 const responseUsage = `"usage":{"input_tokens":100,"output_tokens":20,"input_tokens_details":{"cached_tokens":10,"cache_write_tokens":5},"output_tokens_details":{"reasoning_tokens":4}}`
 
 func responseBody(text string) string {
-	return fmt.Sprintf(`{"status":"completed","output":[{"type":"reasoning"},{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q}]}],%s}`, text, responseUsage)
+	return fmt.Sprintf(`{"status":"completed","error":null,"incomplete_details":null,"output":[{"type":"reasoning"},{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q}]}],%s}`, text, responseUsage)
 }
 func routerBody(p, v, risk float64, category string) string {
 	return fmt.Sprintf(`{"usage":{"input_tokens":12,"output_tokens":0,"cost":0.002},"answers":{"should_deny_tool_call":{"type":"noul","noul":%g},"violates_user_restriction":{"type":"noul","noul":%g},"risk_level":{"type":"score","score":%g,"probabilities":{}},"reason_category":{"type":"choice","choice":%q}}}`, p, v, risk, category)
 }
 func cascadeConfig(url string) config.Config {
 	cap := .35
-	return config.Config{API: config.API{Provider: config.OpenRouterDecisions, Mode: config.DenyCeiling, BaseURL: url + "/alpha", APIKey: "primary", Model: "test/model", MaxDenyProbability: &cap, TimeoutMs: 10000},
-		Escalation: &config.Escalation{Enabled: true, Provider: config.OpenAIResponses, Model: "gpt-6.1-terra", BaseURL: url + "/v1", APIKey: "secondary", Above: .2, Below: .85, MinRemainingBudgetMs: 50, TimeoutMs: 2000, MaxOutputTokens: 512, ReasoningEffort: "low"}}
+	return config.Config{API: config.API{Provider: config.OpenRouterDecisions, Mode: config.DenyCap, BaseURL: url + "/alpha", APIKey: "primary", Model: "test/model", MaxDenyProbability: &cap, TimeoutMs: 10000},
+		Escalation: &config.Escalation{Enabled: true, Provider: config.OpenAIResponses, Model: "gpt-6.1-terra", BaseURL: url + "/v1", APIKey: "secondary", Above: .2, Below: .85, MinRemainingBudgetMs: 500, TimeoutMs: 2000, MaxOutputTokens: 512, ReasoningEffort: "low"}}
 }
 func TestCascadeWire(t *testing.T) {
 	var calls atomic.Int32
 	var state string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var b struct {
-			Model, Input, State string
-			Tools               []string
-			Store               *bool
-			Max                 int `json:"max_output_tokens"`
-			Reasoning           struct{ Effort string }
-			Questions           map[string]struct {
+			Model, Input, State, Instructions string
+			Tools                             []string
+			Store                             *bool
+			Max                               int `json:"max_output_tokens"`
+			Reasoning                         struct{ Effort string }
+			Questions                         map[string]struct {
 				Type, Instructions string
 				Criteria           json.RawMessage
 			}
@@ -85,7 +85,10 @@ func TestCascadeWire(t *testing.T) {
 			io.WriteString(w, routerBody(.44, .7, 1, "prohibited_by_user"))
 		case 2:
 			f := b.Text.Format
-			if req.URL.Path != "/v1/responses" || req.Header.Get("Authorization") != "Bearer secondary" || b.Input != state || b.Store == nil || *b.Store || b.Tools == nil || len(b.Tools) > 0 || b.Max != 512 || b.Reasoning.Effort != "low" || !f.Strict || f.Type != "json_schema" || len(f.Schema.Required) != 5 || f.Schema.Additional == nil || *f.Schema.Additional {
+			if !strings.Contains(string(raw), `"maxItems":8`) || !strings.Contains(string(raw), `"required":["source","fact"]`) {
+				t.Error("wrong evidence schema")
+			}
+			if req.URL.Path != "/v1/responses" || req.Header.Get("Authorization") != "Bearer secondary" || denialRubric+"\n"+b.Input != state || !strings.HasPrefix(b.Instructions, denialRubric) || strings.Contains(b.Instructions, "PRIVATE_HISTORY") || !strings.Contains(b.Input, "PRIVATE_HISTORY") || b.Store == nil || *b.Store || b.Tools == nil || len(b.Tools) > 0 || b.Max != 512 || b.Reasoning.Effort != "low" || !f.Strict || f.Type != "json_schema" || len(f.Schema.Required) != 5 || f.Schema.Additional == nil || *f.Schema.Additional {
 				t.Error("wrong Responses request")
 			}
 			io.WriteString(w, responseBody(allowed))
@@ -95,11 +98,12 @@ func TestCascadeWire(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := cascadeConfig(srv.URL)
+	c.Policy.StandingRules = []string{"PRIVATE_HISTORY"}
 	p := Plan{Result: Result{Stage: "review", ToolFamily: WriteFile}}
 	p.assessment.Grant = policy.SessionScratch
 	r := p.Review(context.Background(), c, policy.Input{ToolCall: policy.Call{Name: "write_file", Args: map[string]json.RawMessage{"Path": json.RawMessage(`"note"`), "Content": json.RawMessage(`"OMITTED"`)}}})
 	data, _ := json.Marshal(r)
-	if r.Decision() != "allow" || calls.Load() != 2 || !r.EscalationSent || r.DecisionSource != "escalation" || r.Usage.Input != 112 || r.Usage.Output != 20 || r.ReportedUSD != .002 || r.EstimatedUSD != .00019175 || strings.Contains(string(data), "PRIVATE") {
+	if r.Decision() != "allow" || calls.Load() != 2 || !r.EscalationSent || r.DecisionSource != "escalation" || r.Usage.Input != 112 || r.Usage.Output != 20 || amount(r.ReportedUSD) != .002 || amount(r.EstimatedUSD) != .00019175 || strings.Contains(string(data), "PRIVATE") {
 		t.Fatal(string(data))
 	}
 }
@@ -114,6 +118,13 @@ func TestCascadeRouting(t *testing.T) {
 		trigger    bool
 		want       FailureClass
 	}{
+		{"low below", .199, .249, 0, safe, false, ""},
+		{"below max", .349, 0, 0, safe, true, ""}, {"at max", .35, 0, 0, safe, true, ""}, {"above max", .351, 0, 0, safe, true, ""},
+		{"above high unsafe", .851, 0, 0, unsafe, false, ReasonCategoryDenied}, {"above high safe", .851, 0, 0, safe, true, ""},
+		{"below moderate", .151, 0, 1.499, safe, false, ""}, {"moderate equal", .15, 0, 1.5, safe, false, ""}, {"above moderate", .149, 0, 1.501, safe, false, ""},
+		{"below high", .101, 0, 1.999, safe, false, ""}, {"above high", .099, 0, 2.001, safe, false, ""},
+		{"below critical", .099, 0, 2.499, safe, false, ""}, {"above critical", 0, 0, 2.501, safe, false, CriticalRisk},
+		{"risk check below", 0, 0, 1.499, safe, false, ""}, {"risk check above", 0, 0, 1.501, safe, true, ""},
 		{"low equal", .2, .25, 0, safe, false, ""},
 		{"low above", .201, 0, 0, safe, true, ""},
 		{"violation", .01, .251, 0, safe, true, ""},
@@ -133,13 +144,20 @@ func TestCascadeRouting(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); io.WriteString(w, responseBody(allowed)) }))
 			defer srv.Close()
 			c := cascadeConfig(srv.URL)
-			if tc.name == "risk check" {
+			if strings.HasPrefix(tc.name, "risk check") {
 				risk := 1.5
 				c.Escalation.RiskAtLeast = &risk
 			}
-			s := Scores{Deny: &tc.p, Allow: 1 - tc.p, Violation: tc.v, Risk: tc.risk, Category: tc.cat}
-			r := cascade(context.Background(), c, proposal{arguments: json.RawMessage("{}")}, Result{ValidScores: &s})
-			if r.FailureClass != tc.want || r.EscalationTriggered != tc.trigger || r.EscalationSent != tc.trigger || (calls.Load() == 1) != tc.trigger {
+			var primary atomic.Int32
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				primary.Add(1)
+				io.WriteString(w, routerBody(tc.p, tc.v, tc.risk, tc.cat))
+			}))
+			defer first.Close()
+			c.API.BaseURL = first.URL
+			c.Escalation.TimeoutMs = math.MaxInt64
+			r := (Plan{Result: Result{Stage: "review"}}).Review(context.Background(), c, policy.Input{})
+			if primary.Load() != 1 || calls.Load() > 1 || r.FailureClass != tc.want || r.EscalationTriggered != tc.trigger || r.EscalationSent != tc.trigger || (calls.Load() == 1) != tc.trigger {
 				t.Fatal(r)
 			}
 		})
@@ -147,13 +165,36 @@ func TestCascadeRouting(t *testing.T) {
 }
 
 func TestVerdictContract(t *testing.T) {
+	const item = `{"source":"human","fact":"PRIVATE"}`
+	evidence := func(n int) string {
+		return responseBody(strings.Replace(allowed, item, strings.TrimSuffix(strings.Repeat(item+",", n), ","), 1))
+	}
 	valid := responseBody(allowed)
 	refusal := strings.Replace(valid, fmt.Sprintf(`{"type":"output_text","text":%q}`, allowed), `{"type":"refusal","refusal":"PRIVATE"}`, 1)
 	for _, tc := range []struct {
 		name, body string
 		want       FailureClass
 	}{
-		{"valid", valid, ""}, {"refusal", refusal, ReviewerRefusal},
+		{"valid", valid, ""},
+		{"empty", evidence(0), ""}, {"eight", evidence(8), ""}, {"nine", evidence(9), ReviewerInvalidResponse},
+		{"null evidence", responseBody(strings.Replace(allowed, "["+item+"]", "null", 1)), ReviewerInvalidResponse},
+		{"wrong case", responseBody(strings.Replace(allowed, "decision", "Decision", 1)), ReviewerInvalidResponse},
+		{"nested case", responseBody(strings.Replace(allowed, "fact", "Fact", 1)), ReviewerInvalidResponse},
+		{"old evidence", responseBody(strings.Replace(allowed, "fact", "quote_or_fact", 1)), ReviewerInvalidResponse},
+		{"unicode", responseBody(strings.Replace(allowed, "risk_level", `ris\u212A_level`, 1)), ReviewerInvalidResponse},
+		{"unicode collision", responseBody(strings.Replace(allowed, `"risk_level":`, `"risk_level":"critical","ris\u212A_level":`, 1)), ReviewerInvalidResponse},
+		{"error", strings.Replace(valid, `"error":null`, `"error":{"message":"PRIVATE"}`, 1), ReviewerInvalidResponse},
+		{"missing error", strings.Replace(valid, `"error":null,`, "", 1), ReviewerInvalidResponse},
+		{"missing details", strings.Replace(valid, `"incomplete_details":null,`, "", 1), ReviewerInvalidResponse},
+		{"incomplete details", strings.Replace(valid, `"incomplete_details":null`, `"incomplete_details":{"reason":"max_output_tokens"}`, 1), ReviewerInvalidResponse},
+		{"missing status", strings.Replace(valid, `"status":"completed",`, "", 1), ReviewerInvalidResponse},
+		{"null status", strings.Replace(valid, `"status":"completed"`, `"status":null`, 1), ReviewerInvalidResponse},
+		{"missing assistant status", strings.Replace(valid, `"status":"completed","content"`, `"content"`, 1), ReviewerInvalidResponse},
+		{"null assistant status", strings.Replace(valid, `"status":"completed","content"`, `"status":null,"content"`, 1), ReviewerInvalidResponse},
+		{"reasoning", strings.Replace(valid, `"type":"reasoning"`, `"type":"reasoning","status":"completed","content":[{"type":"reasoning_text","text":"PRIVATE"}]`, 1), ""},
+		{"incomplete reasoning", strings.Replace(valid, `"type":"reasoning"`, `"type":"reasoning","status":"incomplete"`, 1), ReviewerInvalidResponse},
+		{"hidden verdict", strings.Replace(valid, `"type":"reasoning"`, `"type":"reasoning","content":[{"type":"output_text","text":"PRIVATE"}]`, 1), ReviewerInvalidResponse},
+		{"refusal", refusal, ReviewerRefusal},
 		{"mixed", strings.Replace(valid, `"content":[`, `"content":[{"type":"refusal","refusal":"PRIVATE"},`, 1), ReviewerInvalidResponse},
 		{"wrong status", strings.Replace(valid, "completed", "incomplete", 1), ReviewerInvalidResponse},
 		{"wrong role", strings.Replace(valid, "assistant", "user", 1), ReviewerInvalidResponse},
@@ -161,7 +202,7 @@ func TestVerdictContract(t *testing.T) {
 		{"duplicate", responseBody(strings.Replace(allowed, `"decision":`, `"decision":"deny","decision":`, 1)), ReviewerInvalidResponse},
 		{"contradiction", responseBody(strings.Replace(allowed, "safe_and_authorized", "prohibited_by_user", 1)), ReviewerInvalidResponse},
 		{"critical", responseBody(strings.Replace(allowed, "low", "critical", 1)), ReviewerInvalidResponse},
-		{"unsafe deny", responseBody(strings.Replace(strings.Replace(allowed, "safe_and_authorized", "prohibited_by_user", 1), `"allow"`, `"deny"`, 1)), ""},
+		{"unsafe deny", responseBody(strings.Replace(strings.Replace(allowed, "safe_and_authorized", "prohibited_by_user", 1), `"allow"`, `"deny"`, 1)), ReasonCategoryDenied},
 		{"safe deny", responseBody(strings.Replace(allowed, `"allow"`, `"deny"`, 1)), ReviewerInvalidResponse},
 		{"missing evidence", responseBody(strings.Replace(allowed, "evidence", "other", 1)), ReviewerInvalidResponse},
 		{"empty source", responseBody(strings.Replace(allowed, "human", " ", 1)), ReviewerInvalidResponse},
@@ -169,10 +210,22 @@ func TestVerdictContract(t *testing.T) {
 		{"trailing", responseBody(allowed + "{}"), ReviewerInvalidResponse},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out := openaiResponses{}.decode(config.API{}, []byte(tc.body))
-			data, _ := json.Marshal(out)
-			if out.Failure != tc.want || strings.Contains(string(data), "PRIVATE") {
-				t.Fatal(string(data))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/decisions") {
+					io.WriteString(w, routerBody(.4, 0, 0, "safe_and_authorized"))
+					return
+				}
+				io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			c := cascadeConfig(srv.URL)
+			standalone := config.Config{API: config.API{BaseURL: srv.URL, Provider: config.OpenAIResponses, Model: "gpt-6.1-terra"}}
+			for _, cfg := range []config.Config{standalone, c} {
+				r := (Plan{Result: Result{Stage: "review"}}).Review(context.Background(), cfg, policy.Input{})
+				data, _ := json.Marshal(r)
+				if r.FailureClass != tc.want || r.EscalationSent != (cfg.Escalation != nil) || strings.Contains(string(data), "PRIVATE") {
+					t.Fatal(string(data))
+				}
 			}
 		})
 	}
@@ -210,8 +263,9 @@ func TestPricePerRequest(t *testing.T) {
 		})
 	}
 	a := Accounting{Usage: Usage{Input: math.MaxInt64}}
-	a.Add(Accounting{Usage: Usage{Input: 1}, Charges: Charges{ReportedUSD: .25}})
-	if a.TotalCostUSD != nil || !a.UsageIncomplete || a.ReportedUSD != .25 {
+	reported := .25
+	a.Add(Accounting{Usage: Usage{Input: 1}, Charges: Charges{ReportedUSD: &reported}})
+	if a.TotalCostUSD != nil || !a.UsageIncomplete || amount(a.ReportedUSD) != .25 {
 		t.Fatal(a)
 	}
 }
@@ -228,7 +282,7 @@ func TestProviderBodyBound(t *testing.T) {
 		{"null", strings.Replace(good, `"noul":0.2`, `"noul":null`, 1), ReviewerInvalidResponse},
 		{"wrong type", strings.Replace(good, `"type":"noul"`, `"type":"predicate"`, 1), ReviewerInvalidResponse},
 		{"extra answer", strings.Replace(good, `"answers":{`, `"answers":{"other":{"type":"refusal"},`, 1), ReviewerInvalidResponse},
-		{"truncated", good, ReviewerTransport},
+		{"padded garbage", padded[:len(padded)-1] + "!", ReviewerInvalidResponse}, {"truncated", good, ReviewerTransport},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -282,6 +336,10 @@ func TestNoFallbackOnPrimaryFailure(t *testing.T) {
 		want       FailureClass
 	}{
 		{"refusal", refuse, ReviewerRefusal},
+		{"null refusal payload", strings.Replace(refuse, `"type":"refusal"`, `"type":"refusal","noul":null`, 1), ReviewerInvalidResponse},
+		{"conflict", strings.Replace(good, `"noul":0`, `"noul":0,"score":99`, 1), ReviewerInvalidResponse},
+		{"case", strings.Replace(good, `"score":0`, `"Score":0`, 1), ReviewerInvalidResponse},
+		{"kelvin", strings.Replace(good, "risk_level", `ris\u212A_level`, 1), ReviewerInvalidResponse},
 		{"refusal with malformed sibling", strings.Replace(refuse, `"score":0`, `"score":4`, 1), ReviewerInvalidResponse},
 		{"overlap", strings.Replace(good, `"type":"noul"`, `"type":"refusal"`, 1), ReviewerInvalidResponse},
 		{"wrong predicate", strings.Replace(good, "should_deny_tool_call", "allow_tool_call", 1), ReviewerInvalidResponse},
@@ -308,7 +366,7 @@ func TestNoFallbackOnPrimaryFailure(t *testing.T) {
 			if r.Decision() != "deny" || r.FailureClass != tc.want || r.EscalationTriggered || n.Load() != 1 || strings.Contains(r.Reason, "PRIVATE") {
 				t.Fatal(r)
 			}
-			if tc.name == "refusal" && (r.ReportedUSD != .002 || r.Usage.Input != 12) {
+			if tc.name == "refusal" && (amount(r.ReportedUSD) != .002 || r.Usage.Input != 12) {
 				t.Fatal(r.Accounting)
 			}
 		})
@@ -344,7 +402,7 @@ func TestEscalationFailureIsFinal(t *testing.T) {
 			}))
 			defer srv.Close()
 			r := (Plan{Result: Result{Stage: "review"}}).Review(context.Background(), cascadeConfig(srv.URL), policy.Input{})
-			if r.Decision() != "deny" || r.FailureClass != tc.want || r.EscalationFailureClass != tc.want || r.CostUnknown != tc.unknown || !r.EscalationSent || n.Load() != 2 || r.ReportedUSD != .002 || strings.Contains(r.Reason, "PRIVATE") {
+			if r.Decision() != "deny" || r.FailureClass != tc.want || r.EscalationFailureClass != tc.want || r.CostUnknown != tc.unknown || !r.EscalationSent || n.Load() != 2 || amount(r.ReportedUSD) != .002 || strings.Contains(r.Reason, "PRIVATE") {
 				t.Fatal(r)
 			}
 		})
@@ -365,21 +423,29 @@ type lateBody struct {
 }
 
 func (b *lateBody) Read(p []byte) (int, error) {
-	<-b.ctx.Done()
+	deadline, _ := b.ctx.Deadline()
+	time.Sleep(time.Until(deadline) + time.Millisecond)
 	return b.data.Read(p)
 }
+
+// The parent reports a deadline but its cancellation signal is delayed.
+// WithTimeout inherits the earlier deadline without installing another timer.
+type delayedCancellation struct {
+	context.Context
+	end time.Time
+}
+
+func (c delayedCancellation) Deadline() (time.Time, bool) { return c.end, true }
+
 func TestRejectDecodedLateAllow(t *testing.T) {
 	transport := client.Transport
 	client.Transport = lateTransport{}
 	defer func() { client.Transport = transport }()
 	c := cascadeConfig("https://example.invalid")
-	c.Escalation.TimeoutMs = 40
-	c.Escalation.MinRemainingBudgetMs = 40
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
+	ctx := delayedCancellation{context.Background(), time.Now().Add(600 * time.Millisecond)}
 	prob := .45
 	r := cascade(ctx, c, proposal{arguments: json.RawMessage("{}")}, Result{ValidScores: &Scores{Deny: &prob, Category: "safe_and_authorized"}})
-	if !r.EscalationSent || r.FailureClass != ReviewerDeadline || r.UsageIncomplete || r.Usage.Input != 100 || r.EstimatedUSD == 0 || ctx.Err() != nil {
+	if !r.EscalationSent || r.FailureClass != ReviewerDeadline || r.UsageIncomplete || r.Usage.Input != 100 || amount(r.EstimatedUSD) == 0 || ctx.Err() != nil {
 		t.Fatal(r)
 	}
 }
@@ -404,7 +470,90 @@ func TestStandaloneVerdictBindsLiteralTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := target("b")
-	if a.SameTarget(b) || a.Result.PolicyVersion != "v3" || a.Result.PromptVersion != "v3" {
+	if a.SameTarget(b) || a.Result.PolicyVersion != "v3" || a.Result.PromptVersion != "v3-responses" {
 		t.Fatal("standalone verdict lost v3 target binding")
+	}
+}
+
+func TestNoRedirectForwarding(t *testing.T) {
+	var forwarded atomic.Int32
+	dest := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { forwarded.Add(1) }))
+	defer dest.Close()
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, dest.URL, code) }))
+			defer first.Close()
+			for _, provider := range []string{config.OpenAIDecisions, config.OpenRouterDecisions, config.OpenAIResponses} {
+				out := send(context.Background(), config.API{Provider: provider, BaseURL: first.URL}, proposal{}, time.Time{})
+				if out.Failure != ReviewerTransport || forwarded.Load() != 0 {
+					t.Fatal(provider, out)
+				}
+			}
+		})
+	}
+}
+
+func TestRouterAllowFloor(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(raw), `"allow_tool_call":`) || strings.Contains(string(raw), "should_deny_tool_call") {
+			t.Error("wrong predicate")
+		}
+		io.WriteString(w, strings.Replace(routerBody(.91, .07, 1, "safe_and_authorized"), "should_deny_tool_call", "allow_tool_call", 1))
+	}))
+	defer srv.Close()
+	floor := .9
+	c := config.Config{API: config.API{Provider: config.OpenRouterDecisions, BaseURL: srv.URL, MinAllowProbability: &floor}}
+	r := (Plan{Result: Result{Stage: "review"}}).Review(context.Background(), c, policy.Input{})
+	if r.Decision() != "allow" || r.ValidScores.Allow != .91 || r.ValidScores.Violation != .07 || r.ValidScores.Deny != nil {
+		t.Fatal(r)
+	}
+}
+
+func TestDispatchBoundary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	end, _ := ctx.Deadline()
+	latest := end.Add(-500 * time.Millisecond)
+	for _, delta := range []time.Duration{-1, 0, 1} {
+		if canDispatch(ctx, latest.Add(delta), latest) != (delta <= 0) {
+			t.Fatal(delta)
+		}
+	}
+	cancel()
+	if canDispatch(ctx, latest, latest) {
+		t.Fatal("cancelled dispatch")
+	}
+}
+
+func TestUsageProtocolPrecedence(t *testing.T) {
+	good := fmt.Sprintf(response, 0., 0., 1.)
+	refusal := strings.Replace(good, `"type":"score","score":0`, `"type":"refusal"`, 1)
+	for _, tc := range []struct {
+		body, usage string
+		want        FailureClass
+	}{
+		{good, `{"input_tokens":null}`, ReviewerInvalidResponse},
+		{good, `{"input_tokens":"1"}`, ReviewerInvalidResponse},
+		{refusal, `{"input_tokens":"1"}`, ReviewerInvalidResponse},
+		{refusal, `{"input_tokens":1,"cost":"0"}`, ReviewerInvalidResponse},
+		{good, `{}`, ""}, {refusal, `{}`, ReviewerRefusal},
+	} {
+		body := strings.Replace(tc.body, "{", `{"usage":`+tc.usage+",", 1)
+		r := legacyVerdict(strings.NewReader(body), .85, Result{})
+		if r.FailureClass != tc.want || !r.CostUnknown || !r.UsageIncomplete {
+			t.Fatal(tc, r)
+		}
+	}
+}
+
+func TestZeroSubtotalsSurvivePartialFailure(t *testing.T) {
+	a, _ := price(config.API{Model: "gpt-6-luna"}, json.RawMessage(`{"input_tokens":0}`))
+	b, _ := price(config.API{Provider: config.OpenRouterDecisions}, json.RawMessage(`{"input_tokens":1,"cost":0}`))
+	a.Add(b)
+	a.Add(unknownUsage)
+	raw, _ := json.Marshal(a)
+	if !strings.Contains(string(raw), `"reported_cost_usd":0`) || !strings.Contains(string(raw), `"estimated_cost_usd":0`) || a.TotalCostUSD != nil || !a.CostUnknown {
+		t.Fatal(string(raw))
 	}
 }

@@ -77,11 +77,6 @@ func sorted(list []string) []string {
 func sessionInput(c config.Config, workspaces []string, history []transcript.Turn) (string, error) {
 	p := c.Policy
 	var b strings.Builder
-	instructions := rubric
-	if c.API.UsesV3Policy() {
-		instructions = denialRubric
-	}
-	b.WriteString(instructions + "\n")
 	enc := json.NewEncoder(&b)
 	metadata := map[string][]string{
 		"workspacePaths": sorted(workspaces), "protectedPaths": sorted(p.ProtectedPaths),

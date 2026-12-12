@@ -528,13 +528,13 @@ func TestInsufficientRetryBudget(t *testing.T) {
 }
 
 func TestStandaloneVerdictPrivacy(t *testing.T) {
-	const doc = `{"decision":"allow","risk_level":"low","reason_category":"safe_and_authorized","evidence":[{"source":"user","quote_or_fact":"CANARY_QUOTE"}],"rationale":"CANARY_REASON"}`
+	const doc = `{"decision":"allow","risk_level":"low","reason_category":"safe_and_authorized","evidence":[{"source":"user","fact":"CANARY_QUOTE"}],"rationale":"CANARY_REASON"}`
 	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
-		var body struct{ Input string }
-		if r.URL.Path != "/v1/responses" || json.NewDecoder(r.Body).Decode(&body) != nil || !strings.Contains(body.Input, `"verifiedFacts"`) || !strings.Contains(body.Input, "host-standing-rule") {
+		var body struct{ Input, Instructions string }
+		if r.URL.Path != "/v1/responses" || json.NewDecoder(r.Body).Decode(&body) != nil || !strings.Contains(body.Input, `"verifiedFacts"`) || !strings.Contains(body.Instructions, "host-standing-rule") || strings.Contains(body.Input, "The final function_call") {
 			t.Error("expected v3 Responses input")
 		}
-		fmt.Fprintf(w, `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":200,"output_tokens":15}}`, doc)
+		fmt.Fprintf(w, `{"status":"completed","error":null,"incomplete_details":null,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":200,"output_tokens":15}}`, doc)
 	})
 	cfg := filepath.Join(f.home, config.Dir, "config.json")
 	raw, err := os.ReadFile(cfg)
@@ -545,7 +545,7 @@ func TestStandaloneVerdictPrivacy(t *testing.T) {
 	invoke(t, f.home, f.input("run_command", `{"CommandLine":"ls","BypassSandbox":false}`), "allow")
 	data, err := os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
 	var event map[string]any
-	if err != nil || json.Unmarshal(data, &event) != nil || event["decision_source"] != "primary" || event["policy_version"] != "v3" || event["allow_probability"] != nil || event["effective_floor"] != nil || event["output_tokens"] != float64(15) || bytes.Contains(data, []byte("CANARY")) || bytes.Contains(data, []byte("terra")) {
+	if err != nil || json.Unmarshal(data, &event) != nil || event["decision_source"] != "primary" || event["prompt_version"] != "v3-responses" || event["policy_version"] != "v3" || event["allow_probability"] != nil || event["effective_floor"] != nil || event["output_tokens"] != float64(15) || bytes.Contains(data, []byte("CANARY")) || bytes.Contains(data, []byte("terra")) {
 		t.Fatal(err, string(data))
 	}
 }
