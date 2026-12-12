@@ -506,8 +506,8 @@ func TestNoRedirectForwarding(t *testing.T) {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, dest.URL, code) }))
 			defer first.Close()
-			for _, provider := range []string{config.OpenAIDecisions, config.OpenRouterDecisions, config.OpenAIResponses} {
-				out := send(context.Background(), config.API{Provider: provider, BaseURL: first.URL}, proposal{}, time.Time{})
+			for _, provider := range []string{config.OpenAIDecisions, config.OpenRouterDecisions, config.GoogleDecisions, config.OpenAIResponses} {
+				out := send(context.Background(), config.API{Provider: provider, BaseURL: first.URL, APIKey: "private-key"}, proposal{}, time.Time{})
 				if out.Failure != ReviewerTransport || forwarded.Load() != 0 {
 					t.Fatal(provider, out)
 				}

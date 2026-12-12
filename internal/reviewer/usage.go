@@ -9,11 +9,12 @@ import (
 )
 
 type Usage struct {
-	Input     int64 `json:"input_tokens"`
-	Cached    int64 `json:"cached_tokens"`
-	Written   int64 `json:"cache_write_tokens"`
-	Output    int64 `json:"output_tokens,omitempty"`
-	Reasoning int64 `json:"reasoning_tokens,omitempty"`
+	CacheUnknown bool  `json:"cache_unknown,omitempty"`
+	Input        int64 `json:"input_tokens"`
+	Cached       int64 `json:"cached_tokens"`
+	Written      int64 `json:"cache_write_tokens"`
+	Output       int64 `json:"output_tokens,omitempty"`
+	Reasoning    int64 `json:"reasoning_tokens,omitempty"`
 }
 
 func (u Usage) Valid() bool {
@@ -66,7 +67,7 @@ func (a *Accounting) Add(b Accounting) {
 	a.UsageIncomplete = a.UsageIncomplete || b.UsageIncomplete
 	a.CostUnknown = a.CostUnknown || b.CostUnknown
 	u, v := a.Usage, b.Usage
-	next := Usage{Input: u.Input + v.Input, Cached: u.Cached + v.Cached, Written: u.Written + v.Written, Output: u.Output + v.Output, Reasoning: u.Reasoning + v.Reasoning}
+	next := Usage{CacheUnknown: u.CacheUnknown || v.CacheUnknown, Input: u.Input + v.Input, Cached: u.Cached + v.Cached, Written: u.Written + v.Written, Output: u.Output + v.Output, Reasoning: u.Reasoning + v.Reasoning}
 	if next.Valid() {
 		a.Usage = next
 	} else {
@@ -85,6 +86,8 @@ func (a *Accounting) Add(b Accounting) {
 func estimate(provider, model string, u Usage) (float64, bool) {
 	in := float64(u.Input - u.Cached - u.Written)
 	switch {
+	case provider == config.GoogleDecisions && model == "gemini-decision-1":
+		return float64(u.Input) * .10 / 1e6, true
 	case provider == config.OpenAIDecisions && model == "gpt-6-luna":
 		return (in*.10 + float64(u.Cached)*.01 + float64(u.Written)*.125) / 1e6, true
 	case provider == config.OpenAIResponses && model == "gpt-6.1-terra":
@@ -114,6 +117,9 @@ func (n *counter) UnmarshalJSON(data []byte) error {
 
 // Billing errors never change a security verdict. Keep any independent reported subtotal.
 func price(api config.API, raw json.RawMessage) Accounting {
+	if api.ProviderName() == config.GoogleDecisions {
+		return googlePrice(api, raw)
+	}
 	if raw == nil {
 		return unknownUsage
 	}

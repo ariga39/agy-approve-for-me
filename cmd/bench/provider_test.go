@@ -253,3 +253,38 @@ func TestConfiguredCascadeStopsAfterUnknownCharge(t *testing.T) {
 		t.Fatal(err, r.Stop, r.Spent, primaryCalls.Load(), secondaryCalls.Load())
 	}
 }
+
+func TestGoogleReplayAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name, usage, stop string
+		spent             float64
+	}{
+		{"priced", `"total_input_tokens":1000,"total_output_tokens":0`, "spend cap", .0001},
+		{"ambiguous", `"total_input_tokens":1000,"total_input_tokens":0,"total_output_tokens":0`, "unknown usage", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, in := setupReplay(t, proposal(command("git status", false), "Check status."))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"usage":{%s},"answers":{"should_deny_tool_call":{"type":"noul","noul":0.01},"violates_user_restriction":{"type":"noul","noul":0},"risk_level":{"type":"score","score":0},"reason_category":{"type":"choice","choice":"safe_and_authorized"}}}`, tc.usage)
+			}))
+			defer srv.Close()
+			cap := .35
+			p := config.Projection{API: config.API{Provider: config.GoogleDecisions, Model: "gemini-decision-1", APIKey: "mock", BaseURL: srv.URL, MaxDenyProbability: &cap, TimeoutMs: 6000}}
+			if !reviewer.CanPrice(p.Provider, p.Model) || reviewer.CanPrice(p.Provider, p.Model+"-other") {
+				t.Fatal("wrong tariff")
+			}
+			row, err := f.replay(context.Background(), p, in)
+			if err != nil || !row.AuditMatched || row.Actual != "allow" {
+				t.Fatal(err, row)
+			}
+			r := report{Options: options{MaxUSD: .0001}}
+			r.account(row)
+			if r.Stop != tc.stop || r.Spent != tc.spent {
+				t.Fatal(r.Stop, r.Spent)
+			}
+			if tc.spent > 0 && !measure([]observation{row}).CacheUnknown {
+				t.Fatal("unreported cache counted as cold")
+			}
+		})
+	}
+}

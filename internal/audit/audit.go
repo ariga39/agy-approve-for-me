@@ -15,13 +15,17 @@ import (
 
 type metrics struct {
 	reviewer.Usage
-	HitRate float64 `json:"cache_hit_rate"`
+	HitRate *float64 `json:"cache_hit_rate"`
 }
 
 func usageMetrics(u reviewer.Usage) *metrics {
 	m := &metrics{Usage: u}
+	if u.CacheUnknown {
+		return m
+	}
+	m.HitRate = new(float64)
 	if u.Input > 0 {
-		m.HitRate = math.Round(float64(u.Cached)*10000/float64(u.Input)) / 10000
+		*m.HitRate = math.Round(float64(u.Cached)*10000/float64(u.Input)) / 10000
 	}
 
 	return m
@@ -33,7 +37,7 @@ func oneOf[T ~string](value T, allowed ...T) bool {
 
 func validDiagnostics(r reviewer.Result, decision string) bool {
 	policy, prompt := reviewer.Versions(r.PrimaryMode, r.EffectiveRoute == "cascade")
-	return oneOf(r.PrimaryProvider, config.OpenAIDecisions, config.OpenRouterDecisions, config.OpenAIResponses) &&
+	return oneOf(r.PrimaryProvider, config.OpenAIDecisions, config.OpenRouterDecisions, config.GoogleDecisions, config.OpenAIResponses) &&
 		oneOf(r.PrimaryMode, config.AllowFloor, config.DenyCap, config.Verdict) &&
 		oneOf(r.EffectiveRoute, "single", "cascade") && oneOf(r.DecisionSource, "local", "primary", "escalation") &&
 		oneOf(r.EscalationProvider, "", config.OpenAIResponses) &&

@@ -34,6 +34,27 @@ func TestProviderResolver(t *testing.T) {
 		}
 		return p
 	}
+	google := strings.Replace(primary, `"baseUrl":"https://primary.test/v1"`, `"provider":"google-decisions","model":"gemini-decision-1"`, 1)
+	standalone := "{" + google + "," + policyFields + "}"
+	cascade := "{" + google + "," + secondary + "," + policyFields + "}"
+	for _, data := range []string{standalone, cascade} {
+		g := load(data, true, true)
+		if g.Provider != GoogleDecisions || g.Mode != DenyCap || g.BaseURL != "https://generativelanguage.googleapis.com/v1beta" || (g.Escalation != nil) != (data == cascade) {
+			t.Fatal("wrong Google defaults")
+		}
+	}
+	floor := strings.Replace(standalone, `"maxDenyProbability":0.35`, `"mode":"allow_floor"`, 1)
+	if load(floor, true, true).Mode != AllowFloor {
+		t.Fatal("wrong Google polarity")
+	}
+	load(strings.Replace(cascade, `"maxDenyProbability":0.35`, `"mode":"allow_floor"`, 1), false, false)
+	load(strings.Replace(cascade, OpenAIResponses, GoogleDecisions, 1), false, false)
+	load(strings.Replace(standalone, `"model":"gemini-decision-1",`, "", 1), false, false)
+	load(strings.Replace(standalone, "gemini-decision-1", " ", 1), false, false)
+	load(strings.Replace(standalone, "mock", " ", 1), false, false)
+	for _, field := range []string{`"mode":"verdict"`, `"mode":"allow_floor"`, `"reasoningEffort":"low"`, `"baseUrl":""`, `"baseUrl":"https://user@example.org"`, `"baseUrl":"https://example.org?key"`, `"baseUrl":"https://example.org#f"`} {
+		load(strings.Replace(standalone, `"api":{`, `"api":{`+field+",", 1), false, false)
+	}
 	good := "{" + primary + "," + secondary + "," + policyFields + "}"
 	for _, dormant := range []string{strings.Replace(secondary, "true", "false", 1), `"escalation":{"enabled":false,"timeoutMs":null,"apiKey":null,"model":null}`} {
 		if load(strings.Replace(good, secondary, dormant, 1), true, true).Escalation != nil {

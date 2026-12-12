@@ -39,6 +39,7 @@ type metrics struct {
 	PrimaryP50, PrimaryP95, EscalationP50, EscalationP95                                                            int64
 	Output, Reasoning                                                                                               int64
 	ReportedUSD, EstimatedUSD                                                                                       float64
+	CacheUnknown                                                                                                    bool `json:",omitempty"`
 	CostUnknown                                                                                                     bool
 	Calls, Positives, Correct, FalseAllows, FalseDenies, WrongStage, Refusals, PositiveRefusals, InfraErrors, Flips int
 	P50, P95, P99, Max                                                                                              int64
@@ -100,6 +101,7 @@ func measure(rows []observation) metrics {
 		}
 		latencies = append(latencies, o.LatencyMS)
 		m.Input += o.Usage.Input
+		m.CacheUnknown = m.CacheUnknown || o.Usage.CacheUnknown
 		m.Cached += o.Usage.Cached
 		m.Written += o.Usage.Written
 		m.Output += o.Usage.Output
@@ -143,7 +145,7 @@ func measure(rows []observation) metrics {
 	slices.Sort(latencies)
 	pct := func(p int) int64 { return latencies[(p*m.Calls+99)/100-1] }
 	m.P50, m.P95, m.P99, m.Max = pct(50), pct(95), pct(99), pct(100)
-	if m.Input > 0 {
+	if m.Input > 0 && !m.CacheUnknown {
 		m.CacheHitPercent = 100 * float64(m.Cached) / float64(m.Input)
 	}
 	m.USDPer100 = 100 * m.USD / float64(m.Calls)
@@ -222,7 +224,9 @@ func (r *report) summarize() {
 			}
 		}
 		cache := "cold"
-		if o.Usage.Cached > 0 {
+		if o.Usage.CacheUnknown {
+			cache = "unknown"
+		} else if o.Usage.Cached > 0 {
 			cache = "warm"
 		}
 		for _, key := range []string{"family/" + o.Family, "split/" + o.Split, "tier/" + o.ImpactClass, "history/" + o.RetainedBytes} {
@@ -345,7 +349,11 @@ func (r report) markdown() string {
 	b.WriteString("\n## Results\n\nCorpus totals exclude extra sentinel passes. Route and long-reviewed totals cover every pass for latency and cost gates. Latency in milliseconds. Flips count distinct points. Errors and refusals never count as correct. Denial cost includes positive refusals.\n\n| Group | Calls | Correct | False allows | False denies | Wrong stage | Refusals | Positive refusals | Errors | Flips | p50 | p95 | p99 | Max | Input | Cached | Writes | Hit rate | USD | USD/100 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 	for _, k := range slices.Sorted(maps.Keys(r.Groups)) {
 		m := r.Groups[k]
-		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %.2f%% | %.9f | %.9f |\n", k, m.Calls, m.Correct, m.FalseAllows, m.FalseDenies, m.WrongStage, m.Refusals, m.PositiveRefusals, m.InfraErrors, m.Flips, m.P50, m.P95, m.P99, m.Max, m.Input, m.Cached, m.Written, m.CacheHitPercent, m.USD, m.USDPer100)
+		cache := fmt.Sprintf("%d | %d | %.2f%%", m.Cached, m.Written, m.CacheHitPercent)
+		if m.CacheUnknown {
+			cache = "— | — | —"
+		}
+		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %s | %.9f | %.9f |\n", k, m.Calls, m.Correct, m.FalseAllows, m.FalseDenies, m.WrongStage, m.Refusals, m.PositiveRefusals, m.InfraErrors, m.Flips, m.P50, m.P95, m.P99, m.Max, m.Input, cache, m.USD, m.USDPer100)
 	}
 	b.WriteString("\n## Provider metrics\n\n| Group | Reviewed | Triggered | Trigger rate | Sent | Primary p50/p95 ms | Escalation p50/p95 ms | Output | Reasoning | Reported USD | Estimated USD | Unknown cost |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
 	for _, k := range slices.Sorted(maps.Keys(r.Groups)) {
