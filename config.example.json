@@ -1,0 +1,35 @@
+{
+  "api": {
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "REPLACE_ME",
+    "model": "gpt-6-luna",
+    "minAllowProbability": 0.85,
+    "timeoutMs": 10000
+  },
+  "policy": {
+    "sanctionedRemotes": [
+      "github.com/my-org/",
+      "registry.npmjs.org"
+    ],
+    "protectedPaths": [
+      "~/.config/agy-approve-for-me",
+      "~/.gemini/config/hooks.json",
+      "~/.gemini/antigravity-cli/settings.json",
+      "~/.ssh",
+      "~/.aws",
+      "~/.gnupg"
+    ],
+    "protectedBasenames": [
+      ".env",
+      ".env.*"
+    ],
+    "peerRelayPatterns": [
+      "^\\s*<hc\\b"
+    ],
+    "maxUserHistoryBytes": 32768
+  },
+  "audit": {
+    "enabled": true,
+    "path": "~/.config/agy-approve-for-me/audit.jsonl"
+  }
+}

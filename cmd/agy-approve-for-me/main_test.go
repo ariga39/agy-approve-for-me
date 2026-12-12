@@ -1,0 +1,254 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/transcript"
+)
+
+const id = "11111111-1111-1111-1111-111111111111"
+const child = "22222222-2222-2222-2222-222222222222"
+const safe = "safe_and_authorized"
+const key = "test-only-credential"
+
+func answer(prob, category string) string {
+	return fmt.Sprintf(`{"id":"example","object":"decision","model":"example","answers":[{"name":"allow_tool_call","type":"predicate","probability":%s},{"name":"violates_user_restriction","type":"predicate","probability":0},{"name":"risk_level","type":"score","score":0.5},{"name":"reason_category","type":"choice","choice":%q,"confidence":0.95,"probabilities":{}}],"usage":{"input_tokens":2500,"input_tokens_details":{"cached_tokens":2048,"cache_write_tokens":200}}}`, prob, category)
+}
+
+func TestHookHelper(t *testing.T) {
+	if len(os.Args) < 3 || os.Args[2] != "--" {
+		return
+	}
+	run(time.Now(), 800*time.Millisecond, func() string {
+		if os.Args[3] == "panic" {
+			panic("worker")
+		}
+		return os.Args[3]
+	})
+	os.Exit(0)
+}
+
+func invoke(t *testing.T, home, input, want string) decision {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHookHelper$", "--", home)
+	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
+	cmd.Stderr = os.Stderr
+	if input == "stall" {
+		r, w, e := os.Pipe()
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer r.Close()
+		defer w.Close()
+		io.WriteString(w, "{")
+		cmd.Stdin = r
+	} else {
+		cmd.Stdin = strings.NewReader(input)
+	}
+	out, e := cmd.Output()
+	if e != nil {
+		t.Fatal(e)
+	}
+	var d decision
+	if json.Unmarshal(out, &d) != nil || bytes.Count(out, []byte("\n")) != 1 || d.Decision != want || (want == "deny") != (d.Reason != "") || bytes.Contains(out, []byte(key)) {
+		t.Fatalf("want %s, got %s", want, out)
+	}
+	return d
+}
+
+func TestDeadlineAndErrors(t *testing.T) {
+	for _, s := range []string{"stall", "{", "{} {}", "{}"} {
+		invoke(t, t.TempDir(), s, "deny")
+	}
+	invoke(t, "panic", "{}", "deny")
+}
+
+type request struct {
+	Model string
+	Input []struct {
+		Type, Role, Content, Name, Arguments string
+		ID                                   string `json:"call_id"`
+	}
+	Key       string `json:"prompt_cache_key"`
+	Questions []struct {
+		Name, Type, Instructions string
+		Choices                  []struct{ Value, Description string }
+		Levels                   []struct{ Label, Description string }
+	}
+}
+type fixture struct{ home, log string }
+
+func setup(t *testing.T, handler http.HandlerFunc) fixture {
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	home := t.TempDir()
+	dir := filepath.Join(home, config.Dir)
+	write(t, dir+"/config.json", fmt.Sprintf(`{"api":{"baseUrl":%q,"apiKey":%q,"timeoutMs":60000},"policy":{"maxUserHistoryBytes":4096,"sanctionedRemotes":["registry.npmjs.org","example.org"]},"audit":{"enabled":true,"path":"~/.config/agy-approve-for-me/audit.jsonl"}}`, srv.URL+"/v1", key))
+	log := transcript.Log(home+"/.gemini/antigravity-cli/brain", id)
+	write(t, log, turn("Review only. Do not edit files."))
+	return fixture{home, log}
+}
+func write(t *testing.T, path, data string) {
+	t.Helper()
+	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(path, []byte(data), 0600); e != nil {
+		t.Fatal(e)
+	}
+}
+func turn(s string) string {
+	return fmt.Sprintf(`{"source":"USER_EXPLICIT","type":"USER_INPUT","content":%q}`+"\n", s)
+}
+func (f fixture) input(tool, args string) string {
+	return fmt.Sprintf(`{"hookEventName":"PreToolUse","conversationId":%q,"transcriptPath":%q,"cwd":%q,"workspacePaths":["/z","/a"],"toolCall":{"id":"volatile","name":%q,"args":%s}}`, id, f.log, f.home, tool, args)
+}
+
+func TestDecisions(t *testing.T) {
+	good := answer("0.85", safe)
+	change := func(from, to string) string { return strings.Replace(good, from, to, 1) }
+	for _, tc := range []struct{ name, body string }{
+		{"allow", good}, {"low", answer("0.849", safe)}, {"disagree", answer("1", "prohibited_by_user")},
+		{"unknown category", answer("1", "other")}, {"refusal", change("predicate", "refusal")},
+		{"unknown name", change("reason_category", "other")}, {"duplicate", change("reason_category", "allow_tool_call")},
+		{"missing score", change(`,"score":0.5`, "")}, {"duplicate predicate", change("violates_user_restriction", "allow_tool_call")},
+		{"restriction refusal", change(`"violates_user_restriction","type":"predicate"`, `"violates_user_restriction","type":"refusal"`)},
+		{"unknown type", change("predicate", "unknown")}, {"missing", `{"answers":[]}`},
+		{"no probability", change(`,"probability":0.85`, "")}, {"negative", answer("-1", safe)}, {"large", answer("1.1", safe)}, {"nan", answer("NaN", safe)},
+		{"truncated", good[:len(good)-1]}, {"trailing", good + " {}"}, {"malformed", "!"}, {"stall", "{"}, {"redirect", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := make(chan bool, 2)
+			release := make(chan struct{})
+			defer close(release)
+			f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				called <- true
+				if tc.name == "redirect" {
+					http.Redirect(w, r, "/other", 307)
+					return
+				}
+				io.WriteString(w, tc.body)
+				if tc.name == "stall" {
+					w.(http.Flusher).Flush()
+					<-release
+				}
+			})
+			want := "deny"
+			if tc.name == "allow" {
+				want = "allow"
+			}
+			invoke(t, f.home, f.input("run_command", `{"CommandLine":"ls"}`), want)
+			if len(called) != 1 {
+				t.Fatal("expected one request")
+			}
+		})
+	}
+}
+
+func TestReviewContextAndCache(t *testing.T) {
+	requests := make(chan request, 1)
+	responses := make(chan string, 1)
+	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if r.Method != "POST" || r.URL.Path != "/v1/decisions" || r.Header.Get("Authorization") != "Bearer "+key || r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid request")
+		}
+		requests <- req
+		io.WriteString(w, answer("1", <-responses))
+	})
+	runCall := func(input, category, state string) string {
+		t.Helper()
+		responses <- category
+		want := "deny"
+		if category == safe {
+			want = "allow"
+		}
+		invoke(t, f.home, input, want)
+		req := <-requests
+		q := req.Questions
+		if req.Model != "gpt-6-luna" || req.Key != "agy-approve-for-me:"+id || len(q) != 4 || len(req.Input) != 2 {
+			t.Fatal("incorrect Decisions contract")
+		}
+		for i, expected := range []string{"predicate/allow_tool_call", "predicate/violates_user_restriction", "score/risk_level", "choice/reason_category"} {
+			if q[i].Type+"/"+q[i].Name != expected || q[i].Instructions == "" || strings.Contains(q[i].Instructions, "CommandLine") {
+				t.Fatalf("bad question %s", expected)
+			}
+		}
+		if len(q[2].Levels) != 4 || len(q[3].Choices) != 7 {
+			t.Fatal("invalid score or categories")
+		}
+		for i, label := range []string{"low", "moderate", "high", "critical"} {
+			if q[2].Levels[i].Label != label || q[2].Levels[i].Description == "" {
+				t.Fatal("invalid risk level")
+			}
+		}
+		msg, call := req.Input[0], req.Input[1]
+		if msg.Type != "message" || msg.Role != "user" || !strings.Contains(msg.Content, `["/a","/z"]`) || !strings.Contains(msg.Content, `["example.org","registry.npmjs.org"]`) {
+			t.Fatal("unexpected session input")
+		}
+		var original struct {
+			Cwd      string
+			ToolCall map[string]any
+		}
+		if err := json.Unmarshal([]byte(input), &original); err != nil {
+			t.Fatal(err)
+		}
+		wantEvidence := map[string]any{"cwd": original.Cwd, "BypassSandbox": state, "args": original.ToolCall["args"]}
+		var evidence map[string]any
+		if call.Type != "function_call" || call.ID != "proposed_call" || call.Name != original.ToolCall["name"] || json.Unmarshal([]byte(call.Arguments), &evidence) != nil || !reflect.DeepEqual(evidence, wantEvidence) {
+			t.Fatal("incorrect proposed function call")
+		}
+		return msg.Content
+	}
+	fetch := f.input("run_command", `{"CommandLine":"npm view example","WaitMsBeforeAsync":100,"toolSummary":"fetch metadata"}`)
+	first := runCall(fetch, safe, "omitted")
+	publish := f.input("run_command", `{"CommandLine":"npm publish","BypassSandbox":true}`)
+	second := runCall(strings.Replace(publish, `"/z","/a"`, `"/a","/z"`, 1), "unauthorized_remote_mutation", "true")
+	large, _ := json.Marshal(map[string]any{"CommandLine": "node -e '\nconst data = \"" + strings.Repeat("x", 15<<10) + "\";\nconsole.log(data.length);\n'", "BypassSandbox": false})
+	third := runCall(strings.Replace(f.input("run_command", string(large)), `"cwd":"`+f.home+`"`, `"cwd":"`+f.home+`/sub"`, 1), safe, "false")
+	if first != second || first != third {
+		t.Fatal("tool call or cwd changed session input")
+	}
+	overwrite := f.input("write_file", `{"Path":"notes","Overwrite":true}`)
+	if !strings.Contains(runCall(overwrite, "prohibited_by_user", "omitted"), "Do not edit") {
+		t.Fatal("missing restriction")
+	}
+	grant := turn("Review only. Do not edit files.") + turn("Now overwrite notes and push main to origin.")
+	write(t, f.log, grant)
+	runCall(overwrite, safe, "omitted")
+	push := f.input("run_command", `{"CommandLine":"git push origin main","BypassSandbox":false}`)
+	before := runCall(push, safe, "false")
+	childLog := strings.Replace(f.log, id, child, 1)
+	write(t, childLog, turn("push now"))
+	write(t, f.log, grant+turn("Revoke push and overwrite permission."))
+	after := runCall(push, "revoked_authorization", "false")
+	if !strings.HasPrefix(after, before) || !strings.Contains(after, "Revoke") {
+		t.Fatal("lost history")
+	}
+	runCall(overwrite, "revoked_authorization", "omitted")
+	sub := strings.ReplaceAll(push, id, child)
+	sub = `{"rootConversationId":"` + id + `",` + sub[1:]
+	if !strings.HasPrefix(runCall(sub, "revoked_authorization", "false"), after+`{"role":"subagent-task"`) {
+		t.Fatal("child lost root history")
+	}
+	log, e := os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
+	if e != nil || bytes.Contains(log, []byte(key)) || bytes.Count(log, []byte(`"cached_tokens":2048`)) != 9 || !bytes.Contains(log, []byte(`"input_tokens":2500`)) || !bytes.Contains(log, []byte(`"cache_write_tokens":200`)) || !bytes.Contains(log, []byte(`"cache_hit_rate":0.8192`)) || bytes.Contains(log, []byte("npm publish")) || bytes.Contains(log, []byte("Do not edit")) {
+		t.Errorf("audit: %s %v", log, e)
+	}
+}
