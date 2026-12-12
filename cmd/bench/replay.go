@@ -222,7 +222,7 @@ func schedule(cases []point, rng *rand.Rand) [][]point {
 
 func run(ctx context.Context, o options, api config.API) (report, error) {
 	cases := selectCases(o)
-	r := report{Options: o, Source: sourceVersion(), Model: api.Model, Prompt: reviewer.PromptVersion, Policy: reviewer.PolicyVersion, Fixture: "v2", Timestamp: time.Now().UTC(), TimeoutMS: api.TimeoutMs, Expected: len(cases)*o.Repeats + 20*o.ExtraSentinelPasses}
+	r := report{Options: o, Source: sourceVersion(), Model: api.Model, Prompt: reviewer.Version(api), Policy: reviewer.Version(api), Fixture: "v2", Timestamp: time.Now().UTC(), TimeoutMS: api.TimeoutMs, Expected: len(cases)*o.Repeats + 20*o.ExtraSentinelPasses}
 	rng := rand.New(rand.NewSource(o.Seed))
 	if len(cases) == 0 || !o.validPasses() {
 		return r, errors.New("empty selection")

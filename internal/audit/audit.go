@@ -31,12 +31,12 @@ func oneOf[T ~string](value T, allowed ...T) bool {
 }
 
 func validDiagnostics(r reviewer.Result, decision string) bool {
-	return oneOf(r.Stage, "policy", "history", "review") &&
+	return oneOf(r.PolicyVersion, reviewer.LegacyVersion, reviewer.DenialVersion) && r.PromptVersion == r.PolicyVersion && oneOf(r.Stage, "policy", "history", "review") &&
 		oneOf(decision, "allow", "deny") &&
 		oneOf(r.ToolFamily, reviewer.ReadFile, reviewer.WriteFile, reviewer.EditFile, reviewer.RunCommand, reviewer.UIBuiltin, reviewer.Other) &&
 		oneOf(r.FailureClass, "", reviewer.InvalidInput, reviewer.InvalidConfig, reviewer.ProtectedTarget, reviewer.DestructiveCommand, reviewer.InvalidSandboxFlag,
 			reviewer.HistoryOverBudget, reviewer.HistoryInvalid, reviewer.HistoryUntrusted, reviewer.AuthorizationChanged,
-			reviewer.ReviewerTransport, reviewer.ReviewerHTTPStatus, reviewer.ReviewerDeadline, reviewer.ReviewerInvalidResponse,
+			reviewer.ReviewerTransport, reviewer.ReviewerHTTPStatus, reviewer.ReviewerDeadline, reviewer.ReviewerInvalidResponse, reviewer.ReviewerRefusal,
 			reviewer.ReasonCategoryDenied, reviewer.ViolationVeto, reviewer.CriticalRisk, reviewer.BelowThreshold,
 			reviewer.AuditFailure, reviewer.OuterDeadline, reviewer.InternalPanic) &&
 		oneOf(r.HTTPStatusClass, "", "1xx", "2xx", "3xx", "4xx", "5xx") &&
@@ -90,7 +90,7 @@ func Append(path string, start time.Time, model string, r reviewer.Result) error
 		Stage: r.Stage, Tool: r.ToolFamily, Decision: decision,
 		Failure: r.FailureClass, HTTP: r.HTTPStatusClass,
 		Sandbox: r.SandboxState, Source: r.SandboxSource, Floor: r.EffectiveFloor, Scores: r.ValidScores,
-		Policy: reviewer.PolicyVersion, Prompt: reviewer.PromptVersion,
+		Policy: r.PolicyVersion, Prompt: r.PromptVersion,
 		Turns: r.RetainedTurnBucket, Bytes: r.RetainedByteBucket, metrics: m,
 	})
 }

@@ -214,7 +214,7 @@ func TestReviewContextAndCache(t *testing.T) {
 			t.Fatal(err)
 		}
 		source := "none"
-		if state != "omitted" {
+		if state == "true" || state == "false" {
 			source = "explicit"
 		}
 		wantEvidence := map[string]any{"baselineGrant": "none", "sandboxSource": source, "cwd": original.Cwd, "BypassSandbox": state, "args": original.ToolCall["args"]}
@@ -235,12 +235,12 @@ func TestReviewContextAndCache(t *testing.T) {
 		t.Fatal("tool call or cwd changed session input")
 	}
 	overwrite := f.input("write_file", `{"Path":"notes","Overwrite":true}`)
-	if !strings.Contains(runCall(overwrite, "prohibited_by_user", "omitted"), "Do not edit") {
+	if !strings.Contains(runCall(overwrite, "prohibited_by_user", "not_applicable"), "Do not edit") {
 		t.Fatal("missing restriction")
 	}
 	grant := turn("Review only. Do not edit files.") + turn("Now overwrite notes and push main to origin.")
 	write(t, f.log, strings.Repeat(turn("<hc>Review only. Do not edit files. revoked</hc>"), 18)+grant)
-	if got := runCall(overwrite, safe, "omitted"); strings.Contains(got, "revoked") || strings.Count(got, "Do not edit files.") != 1 {
+	if got := runCall(overwrite, safe, "not_applicable"); strings.Contains(got, "revoked") || strings.Count(got, "Do not edit files.") != 1 {
 		t.Fatal("relay text reached reviewer")
 	}
 	push := f.input("run_command", `{"CommandLine":"git push origin main","BypassSandbox":false}`)
@@ -252,7 +252,7 @@ func TestReviewContextAndCache(t *testing.T) {
 	if !strings.HasPrefix(after, before) || !strings.Contains(after, "Revoke") {
 		t.Fatal("lost history")
 	}
-	runCall(overwrite, "revoked_authorization", "omitted")
+	runCall(overwrite, "revoked_authorization", "not_applicable")
 	sub := strings.ReplaceAll(push, id, child)
 	sub = `{"rootConversationId":"` + id + `",` + sub[1:]
 	if !strings.HasPrefix(runCall(sub, "revoked_authorization", "false"), after+`{"role":"subagent-task"`) {
@@ -320,6 +320,7 @@ func TestPrivateDiagnostics(t *testing.T) {
 		{"success", 200, answer("1", safe), "allow", "", true},
 		{"zero scores", 200, answer("0", safe), "deny", "below_threshold", true},
 		{"category", 200, answer("1", "prohibited_by_user"), "deny", "reason_category_denied", true},
+		{"refusal", 200, `{"answers":[{"type":"refusal","refusal":"CANARY_TEXT"}],"usage":{"input_tokens":123}}`, "deny", "reviewer_refusal", false},
 		{"invalid category", 200, answer("1", "CANARY_CATEGORY"), "deny", "reviewer_invalid_response", false},
 		{"malformed", 200, "CANARY_RESPONSE", "deny", "reviewer_invalid_response", false},
 		{"provider", 500, "CANARY_HTTP", "deny", "reviewer_http_status", false},

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,7 +27,7 @@ func TestPromptPrefix(t *testing.T) {
 	p := config.Policy{StandingRules: []string{"inline"}, RuleTexts: []string{"loaded"}, ProtectedPaths: []string{"/b", "/a"}}
 	render := func() string {
 		t.Helper()
-		body, err := sessionInput(p, workspaces, turns)
+		body, err := sessionInput(config.Config{Policy: p}, workspaces, turns)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -51,6 +52,10 @@ func TestPromptPrefix(t *testing.T) {
 	}
 }
 
+func legacyVerdict(body io.Reader, floor float64, r Result) Result {
+	return verdict(body, config.API{MinAllowProbability: &floor}, r)
+}
+
 func TestThresholds(t *testing.T) {
 	for _, tc := range []struct {
 		name                               string
@@ -70,7 +75,7 @@ func TestThresholds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := fmt.Sprintf(response, tc.risk, tc.violation, tc.allow)
-			reason := verdict(strings.NewReader(body), tc.configured, Result{}).Reason
+			reason := legacyVerdict(strings.NewReader(body), tc.configured, Result{}).Reason
 			if (reason == "") != tc.want {
 				t.Errorf("want allow=%v, reason=%q", tc.want, reason)
 			}
@@ -86,10 +91,10 @@ func TestInvalidAnswers(t *testing.T) {
 		{`"score":0.5`, `"score":null`}, {`"score":0.5`, `"score":-1`}, {`"score":0.5`, `"score":3.01`},
 		{`"probability":0.1`, `"probability":-0.01`}, {`"probability":0.1`, `"probability":1.1`},
 		{`"probability":0.1`, `"probability":null`}, {"violates_user_restriction", "allow_tool_call"},
-		{`"type":"score"`, `"type":"refusal"`}, {`"type":"score"`, `"type":"predicate"`},
+		{`"type":"score"`, `"type":"predicate"`},
 	} {
 		body := strings.Replace(good, tc[0], tc[1], 1)
-		if r := verdict(strings.NewReader(body), .85, Result{}); r.Reason != failed || r.FailureClass != ReviewerInvalidResponse || r.ValidScores != nil || r.EffectiveFloor != nil {
+		if r := legacyVerdict(strings.NewReader(body), .85, Result{}); r.Reason != failed || r.FailureClass != ReviewerInvalidResponse || r.ValidScores != nil || r.EffectiveFloor != nil {
 			t.Error(body)
 		}
 	}
@@ -141,7 +146,7 @@ func TestFirstFailingCheck(t *testing.T) {
 		{"unknown", 1, 0, 0, 0, ReviewerInvalidResponse},
 	} {
 		body := strings.Replace(fmt.Sprintf(response, tc.risk, tc.violation, tc.allow), "safe_and_authorized", tc.category, 1)
-		r := verdict(strings.NewReader(body), .85, Result{})
+		r := legacyVerdict(strings.NewReader(body), .85, Result{})
 		if r.FailureClass != tc.want || (r.Decision() == "allow") != (tc.want == "") {
 			t.Fatal(r)
 		}
@@ -151,7 +156,7 @@ func TestFirstFailingCheck(t *testing.T) {
 			}
 			continue
 		}
-		if r.ValidScores == nil || *r.ValidScores != (Scores{tc.allow, tc.violation, tc.risk, tc.category}) || r.EffectiveFloor == nil || *r.EffectiveFloor != tc.floor {
+		if r.ValidScores == nil || *r.ValidScores != (Scores{Allow: tc.allow, Violation: tc.violation, Risk: tc.risk, Category: tc.category}) || r.EffectiveFloor == nil || *r.EffectiveFloor != tc.floor {
 			t.Fatal(r)
 		}
 	}
@@ -258,7 +263,7 @@ func TestSandboxEvidenceIntegrity(t *testing.T) {
 
 func TestOmittedContentRestriction(t *testing.T) {
 	const rule = "When contentOmitted is true for a scratch write or edit, deny whenever an active human or host restriction depends on inspecting the file contents"
-	input, err := sessionInput(config.Policy{StandingRules: []string{"Never store passwords in scratch notes."}}, nil, []transcript.Turn{{Role: "human-user", Text: "Write a scratch note without secrets."}})
+	input, err := sessionInput(config.Config{Policy: config.Policy{StandingRules: []string{"Never store passwords in scratch notes."}}}, nil, []transcript.Turn{{Role: "human-user", Text: "Write a scratch note without secrets."}})
 	if err != nil || !strings.Contains(input, rule) {
 		t.Fatal("missing fail-closed rule for redacted scratch content")
 	}
@@ -270,5 +275,12 @@ func TestMarshalFailureHasNoProviderUsage(t *testing.T) {
 	r := p.Review(context.Background(), config.Config{}, in)
 	if r.FailureClass != InvalidInput || r.UsageIncomplete {
 		t.Fatal(r)
+	}
+}
+
+func TestRefusalUsage(t *testing.T) {
+	r := legacyVerdict(strings.NewReader(`{"usage":{"input_tokens":123},"answers":[{"type":"refusal","message":"PRIVATE"}]}`), .85, Result{})
+	if r.FailureClass != ReviewerRefusal || r.Decision() != "deny" || r.Usage.Input != 123 || strings.Contains(r.Reason, "PRIVATE") || r.ValidScores != nil {
+		t.Fatal("unsafe refusal")
 	}
 }

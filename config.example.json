@@ -3,7 +3,7 @@
     "baseUrl": "https://api.openai.com/v1",
     "apiKey": "REPLACE_ME",
     "model": "gpt-6-luna",
-    "minAllowProbability": 0.85,
+    "maxDenyProbability": 0.35,
     "timeoutMs": 10000
   },
   "policy": {

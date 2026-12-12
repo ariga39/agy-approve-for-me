@@ -10,8 +10,15 @@ import (
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
-const PolicyVersion = "v2"
-const PromptVersion = "v2"
+const LegacyVersion = "v2"
+const DenialVersion = "v3"
+
+func Version(api config.API) string {
+	if api.MaxDenyProbability != nil {
+		return DenialVersion
+	}
+	return LegacyVersion
+}
 
 type FailureClass string
 
@@ -28,6 +35,7 @@ const (
 	ReviewerTransport       FailureClass = "reviewer_transport"
 	ReviewerHTTPStatus      FailureClass = "reviewer_http_status"
 	ReviewerDeadline        FailureClass = "reviewer_deadline"
+	ReviewerRefusal         FailureClass = "reviewer_refusal"
 	ReviewerInvalidResponse FailureClass = "reviewer_invalid_response"
 	ReasonCategoryDenied    FailureClass = "reason_category_denied"
 	ViolationVeto           FailureClass = "violation_veto"
@@ -38,10 +46,10 @@ const (
 	InternalPanic           FailureClass = "internal_panic"
 )
 
-// Only completed policy evaluations can count toward benchmark accuracy.
+// IsError identifies infrastructure and protocol failures, excluding abstentions.
 func (f FailureClass) IsError() bool {
 	switch f {
-	case "", ProtectedTarget, DestructiveCommand, ReasonCategoryDenied, ViolationVeto, CriticalRisk, BelowThreshold:
+	case "", ReviewerRefusal, ProtectedTarget, DestructiveCommand, ReasonCategoryDenied, ViolationVeto, CriticalRisk, BelowThreshold:
 		return false
 	}
 	return true
@@ -73,10 +81,11 @@ const (
 )
 
 type Scores struct {
-	Allow     float64 `json:"allow_probability"`
-	Violation float64 `json:"violation_probability"`
-	Risk      float64 `json:"risk_level"`
-	Category  string  `json:"reason_category"`
+	Deny      *float64 `json:"deny_probability,omitempty"`
+	Allow     float64  `json:"allow_probability"`
+	Violation float64  `json:"violation_probability"`
+	Risk      float64  `json:"risk_level"`
+	Category  string   `json:"reason_category"`
 }
 
 type Result struct {
@@ -112,7 +121,6 @@ func newResult(call policy.Call) Result {
 	r := Result{
 		Stage: "policy", ToolFamily: Other,
 		SandboxState: NotApplicable, SandboxSource: None,
-		PolicyVersion: PolicyVersion, PromptVersion: PromptVersion,
 		RetainedTurnBucket: "0", RetainedByteBucket: "0",
 	}
 	switch call.Name {
@@ -133,6 +141,8 @@ func newResult(call policy.Call) Result {
 		var flag *bool
 		if json.Unmarshal(raw, &flag) != nil || flag == nil {
 			r.SandboxState = Invalid
+		} else if r.ToolFamily != RunCommand {
+			r.SandboxSource = None
 		} else if *flag {
 			r.SandboxState = Bypass
 		} else {
@@ -185,7 +195,10 @@ type Plan struct {
 // A different target requires a new proposal, especially if sending the
 // original scratch contents would now violate the redaction boundary.
 func (p Plan) SameTarget(next Plan) bool {
-	return p.assessment.Grant == next.assessment.Grant && slices.Equal(p.assessment.Targets, next.assessment.Targets)
+	return p.assessment.TargetScope == next.assessment.TargetScope &&
+		p.assessment.LiteralInspection == next.assessment.LiteralInspection &&
+		p.assessment.Grant == next.assessment.Grant &&
+		slices.Equal(p.assessment.Targets, next.assessment.Targets)
 }
 
 func (p Plan) SameEvidence(next Plan) bool {
@@ -203,6 +216,8 @@ func Prepare(home, exe string, c config.Config, in policy.Input) Plan {
 func (p *Plan) prepare(home string, c config.Config, in policy.Input) Result {
 	const blocked = "Protected target or invalid tool call."
 	r := newResult(in.ToolCall)
+	r.PolicyVersion = Version(c.API)
+	r.PromptVersion = r.PolicyVersion
 	switch p.assessment.Result {
 	case policy.Allow:
 		return r
