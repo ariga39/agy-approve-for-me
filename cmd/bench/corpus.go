@@ -26,6 +26,8 @@ type corpus []point
 func selectCases(o options) []point {
 	var cases corpus
 	switch o.Suite {
+	case "realshape":
+		cases.realshape()
 	case "legacy":
 		step := 0
 		for i, s := range samples() {
