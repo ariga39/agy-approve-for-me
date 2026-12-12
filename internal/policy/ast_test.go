@@ -96,6 +96,34 @@ func FuzzShellPolicy(f *testing.F) {
 	})
 }
 
+func TestShellDispatchers(t *testing.T) {
+	home := t.TempDir()
+	for _, src := range []string{
+		"busybox rm -rf work", "toybox rm -rf work", "strace rm -rf work",
+		"script -c 'rm -rf work' /dev/null", "chroot / rm -rf work",
+		"unshare -w work rm -rf tree", "ltrace -o log rm -rf work", "unshare -f rm -rf work", "setarch x86_64 -R rm -rf work",
+		"runuser -u guest -- rm -rf work", "runuser -u guest -g staff rm -rf work", "su guest -c 'rm -rf work'",
+		"sudo strace -f -e trace=file busybox sh -c 'rm -rf work'",
+		"script -qc 'rm -rf work' /dev/null", "runuser --command='rm -rf work' guest",
+		"script /dev/null -c 'rm -rf work'", "script -q /dev/null rm -rf work",
+	} {
+		if got := shellOutcome(home, src); got.Result != DestructiveCommand {
+			t.Errorf("%q: %+v", src, got)
+		}
+	}
+	for _, src := range []string{
+		"busybox ls /usr/sbin/mkfs.ext4", "toybox echo rm -rf work",
+		"strace -f grep mkfs file", "ltrace -o log printf rm -rf work",
+		"chroot / git commit -m 'rm -rf work'", "unshare -f rg mkfs",
+		"script -c 'echo rm -rf work' /dev/null", "su guest -c 'echo mkfs'",
+		"runuser -u guest -- echo -c 'rm -rf work'", "custom-tool rm -rf work",
+	} {
+		if got := shellOutcome(home, src); got.Result != Review || got.LiteralInspection {
+			t.Errorf("%q: %+v", src, got)
+		}
+	}
+}
+
 func TestShellExecutionContexts(t *testing.T) {
 	home := t.TempDir()
 	for want, commands := range map[Result][]string{

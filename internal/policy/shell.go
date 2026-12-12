@@ -49,10 +49,17 @@ func changeDir(home, cwd string, args []string) string {
 var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*=`)
 
 var wrapperValues = map[string][]string{
-	"flock": {"-E", "-w", "--wait", "--timeout"},
-	"sudo":  {"-u", "-g", "-h", "-p", "-C", "-D", "--chdir", "--user", "--group"},
-	"env":   {"-u", "--unset", "-C", "--chdir"},
-	"doas":  {"-u"}, "xargs": {"-I", "-n", "-P"}, "nice": {"-n", "--adjustment"}, "exec": {"-a"},
+	"runuser": {"-u", "--user", "-g", "--group", "-G", "--supp-group", "-s", "--shell"},
+	"su":      {"-g", "--group", "-G", "--supp-group", "-s", "--shell"},
+	"script":  {"-I", "-O", "-B", "-T", "--log-in", "--log-out", "--log-io", "--log-timing"},
+	"strace":  {"-e", "-o", "-p", "-s", "-u", "-P", "--output", "--trace"},
+	"ltrace":  {"-e", "-o", "-p", "-s", "-u", "-x", "-l"},
+	"chroot":  {"--userspec", "--groups"},
+	"unshare": {"-R", "--root", "-w", "--wd", "-S", "--setuid", "-G", "--setgid"},
+	"flock":   {"-E", "-w", "--wait", "--timeout"},
+	"sudo":    {"-u", "-g", "-h", "-p", "-C", "-D", "--chdir", "--user", "--group"},
+	"env":     {"-u", "--unset", "-C", "--chdir"},
+	"doas":    {"-u"}, "xargs": {"-I", "-n", "-P"}, "nice": {"-n", "--adjustment"}, "exec": {"-a"},
 	"time":     {"-f", "--format", "-o", "--output"},
 	"timeout":  {"-k", "--kill-after", "-s", "--signal"},
 	"watch":    {"-n", "--interval"},
@@ -62,6 +69,13 @@ var wrapperValues = map[string][]string{
 // Only skip known switches. A value-taking or unknown flag owns the
 // remainder of its cluster, even when the value looks like another flag.
 var wrapperSwitches = map[string]string{
+	"strace":   "cfFqrtTvxy",
+	"ltrace":   "cfirtTS",
+	"setarch":  "BRL3XZ",
+	"unshare":  "fimnpruUC",
+	"script":   "aefq",
+	"su":       "lmpP",
+	"runuser":  "lmpP",
 	"flock":    "sxun",
 	"env":      "i0v",
 	"sudo":     "AbEHikKlnPSsVv",
@@ -109,7 +123,8 @@ func wrapperOptions(wrapper string, words []string, chdir func(string)) (int, bo
 			value = words[i]
 			i++
 		}
-		if opt == "--chdir" || wrapper == "env" && opt == "-C" || wrapper == "sudo" && opt == "-D" {
+		if opt == "--chdir" || wrapper == "env" && opt == "-C" || wrapper == "sudo" && opt == "-D" ||
+			wrapper == "unshare" && (opt == "-w" || opt == "--wd") {
 			chdir(value)
 		}
 	}
@@ -131,20 +146,29 @@ func commandPosition(words []string, chdir func(string)) (int, bool) {
 			wrapper = "timeout"
 		}
 		switch wrapper {
+		case "busybox", "toybox", "strace", "ltrace", "chroot", "unshare", "setarch":
+			// These dispatch an argv. Once its start is known, arguments
+			// of the child are data unless it is itself a dispatcher.
+			wrapped = false
 		case "timeout", "sudo", "env", "command", "exec", "nohup", "time", "doas", "nice", "xargs", "builtin",
 			"setsid", "chrt", "ionice", "taskset", "stdbuf":
+			wrapped = true
+		case "script", "su", "runuser":
+			return i, unknown
 		case "cd", "flock", "rg", "grep", "egrep", "fgrep", "git", "echo", "printf", "ls", "cat", "head", "tail", "wc", "sort", "uniq", "test", "find", "rm", "mv", "dd", "sh", "bash", "dash", "fish", "ksh", "zsh":
 			return i, unknown
 		default:
 			return i, unknown || wrapped
 		}
-		wrapped = true
 		i++
+		if wrapper == "setarch" && i < len(words) && !strings.HasPrefix(words[i], "-") {
+			i++ // optional architecture before switches
+		}
 		n, ambiguous := wrapperOptions(wrapper, words[i:], chdir)
 		i += n
 		unknown = unknown || ambiguous
-		if wrapper == "timeout" && i < len(words) {
-			i++ // duration
+		if (wrapper == "timeout" || wrapper == "chroot") && i < len(words) {
+			i++ // duration or new root
 		}
 	}
 	return i, false
@@ -344,6 +368,50 @@ func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, 
 		return blockedMove(args, home, cwd, blocked)
 	case "eval":
 		return a.script(strings.Join(args, " "), cwd, blocked, stdin)
+	case "script", "su", "runuser":
+		// su and runuser accept -c after the user. In runuser -u mode
+		// the first positional word starts argv, so its flags belong to the child.
+		direct := false
+		for len(args) > 0 {
+			arg := args[0]
+			if arg == "--" {
+				args = args[1:]
+				break
+			}
+			if !strings.HasPrefix(arg, "-") {
+				if direct {
+					break
+				}
+				args = args[1:]
+				// BSD script takes a log file followed by argv. Linux
+				// script also accepts command options after the log file.
+				if cmd == "script" && (len(args) == 0 || !strings.HasPrefix(args[0], "-")) {
+					break
+				}
+				continue
+			}
+			args = args[1:]
+			opt, value, attached := wrapperOption(cmd, arg)
+			source := opt == "-c" || opt == "--command" || opt == "--session-command"
+			if !source && !slices.Contains(wrapperValues[cmd], opt) {
+				continue
+			}
+			if !attached {
+				if len(args) == 0 {
+					return Deny
+				}
+				value, args = args[0], args[1:]
+			}
+			if source {
+				return a.script(value, cwd, blocked, stdin)
+			}
+			if cmd == "runuser" && (opt == "-u" || opt == "--user") {
+				direct = true
+			}
+		}
+		if cmd == "script" || direct {
+			return a.blockedSegment(args, home, cwd, blocked, stdin)
+		}
 	case "watch", "parallel":
 		// Re-tokenize a command string, but preserve word boundaries for argv.
 		if len(args) == 1 {
