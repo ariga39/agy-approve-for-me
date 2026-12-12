@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // Capture even a cwd with no literal operands (for example, pwd).
@@ -29,6 +31,9 @@ func changeDir(home, cwd string, args []string) string {
 	if len(args) != 1 || args[0] == "-" || args[0] == "" {
 		return cwd
 	}
+	if cwd == unknownDir && !filepath.IsAbs(args[0]) {
+		return unknownDir
+	}
 	next := absolute(home, cwd, args[0])
 	if physical {
 		if real, _ := resolve(next); real != "" {
@@ -41,9 +46,10 @@ func changeDir(home, cwd string, args []string) string {
 var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*=`)
 
 var wrapperValues = map[string][]string{
-	"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "--chdir", "--user", "--group"},
-	"env":  {"-u", "--unset", "-C", "--chdir"},
-	"doas": {"-u"}, "xargs": {"-I", "-n", "-P"}, "nice": {"-n", "--adjustment"}, "exec": {"-a"},
+	"flock": {"-E", "-w", "--wait", "--timeout"},
+	"sudo":  {"-u", "-g", "-h", "-p", "-C", "-D", "--chdir", "--user", "--group"},
+	"env":   {"-u", "--unset", "-C", "--chdir"},
+	"doas":  {"-u"}, "xargs": {"-I", "-n", "-P"}, "nice": {"-n", "--adjustment"}, "exec": {"-a"},
 	"time":     {"-f", "--format", "-o", "--output"},
 	"timeout":  {"-k", "--kill-after", "-s", "--signal"},
 	"watch":    {"-n", "--interval"},
@@ -53,6 +59,7 @@ var wrapperValues = map[string][]string{
 // Only skip known switches. A value-taking or unknown flag owns the
 // remainder of its cluster, even when the value looks like another flag.
 var wrapperSwitches = map[string]string{
+	"flock":    "sxun",
 	"env":      "i0v",
 	"sudo":     "AbEHikKlnPSsVv",
 	"watch":    "bcdegptwx",
@@ -117,7 +124,7 @@ func commandPosition(words []string, chdir func(string)) (int, bool) {
 		switch wrapper {
 		case "timeout", "sudo", "env", "command", "exec", "nohup", "time", "doas", "nice", "xargs", "builtin",
 			"setsid", "chrt", "ionice", "taskset", "stdbuf":
-		case "rg", "grep", "egrep", "fgrep", "git", "echo", "printf", "ls", "cat", "head", "tail", "wc", "sort", "uniq", "test", "find", "rm", "mv", "dd", "sh", "bash", "dash", "fish", "ksh", "zsh":
+		case "cd", "flock", "rg", "grep", "egrep", "fgrep", "git", "echo", "printf", "ls", "cat", "head", "tail", "wc", "sort", "uniq", "test", "find", "rm", "mv", "dd", "sh", "bash", "dash", "fish", "ksh", "zsh":
 			return i, unknown
 		default:
 			return i, unknown || wrapped
@@ -134,7 +141,7 @@ func commandPosition(words []string, chdir func(string)) (int, bool) {
 	return i, false
 }
 
-func (a *shellAnalysis) blockedSegment(words []string, home, cwd string, blocked pathCheck) Result {
+func (a *shellAnalysis) blockedSegment(words []string, home, cwd string, blocked pathCheck, stdin *syntax.Redirect) Result {
 	a.work += len(words)
 	if a.work > maxShellWork || a.depth >= maxShellDepth {
 		return Deny
@@ -245,7 +252,7 @@ func (a *shellAnalysis) blockedSegment(words []string, home, cwd string, blocked
 				}
 			}
 		}
-		if result := a.blockedUtility(cmd, operands, unknown, home, cwd, blocked); result != Review {
+		if result := a.blockedUtility(cmd, operands, unknown, home, cwd, blocked, stdin); result != Review {
 			return result
 		}
 		if cmd == "eval" || payloadWrapper && !unknown {
@@ -273,7 +280,7 @@ func (a *shellAnalysis) find(args []string, home, cwd string, blocked pathCheck)
 					break
 				}
 			}
-			if r := a.blockedSegment(child, home, cwd, blocked); r != Review {
+			if r := a.blockedSegment(child, home, cwd, blocked, nil); r != Review {
 				return r
 			}
 			if strings.HasSuffix(arg, "dir") {
@@ -289,7 +296,7 @@ func (a *shellAnalysis) find(args []string, home, cwd string, blocked pathCheck)
 						}
 						return blocked(path, mode)
 					}
-					if r := a.blockedSegment(child, home, root, check); r != Review {
+					if r := a.blockedSegment(child, home, root, check, nil); r != Review {
 						return r
 					}
 				}
@@ -320,7 +327,7 @@ func findRoots(args []string, home, cwd string) []string {
 	return roots
 }
 
-func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, home, cwd string, blocked pathCheck) Result {
+func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, home, cwd string, blocked pathCheck, stdin *syntax.Redirect) Result {
 	switch cmd {
 	case "rm":
 		return blockedRemoval(args, home, cwd, blocked)
@@ -344,27 +351,113 @@ func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, 
 				}
 			}
 			if !unknown {
-				return a.blockedSegment(args, home, cwd, blocked)
+				return a.blockedSegment(args, home, cwd, blocked, stdin)
 			}
 		}
-	case "sh", "bash", "dash", "zsh", "ksh", "fish":
-		for i, arg := range args {
-			if strings.HasPrefix(arg, dynamicWord) {
+	case "flock":
+		n, ambiguous := wrapperOptions(cmd, args, nil)
+		if ambiguous {
+			return Deny
+		}
+		if n >= len(args) {
+			return Review
+		}
+		child := args[n+1:] // lock file or descriptor
+		if len(child) > 0 && (child[0] == "-c" || child[0] == "--command") {
+			if len(child) < 2 {
 				return Deny
+			}
+			return a.script(child[1], cwd, blocked)
+		}
+		if len(child) > 0 && strings.HasPrefix(child[0], "--command=") {
+			return a.script(strings.TrimPrefix(child[0], "--command="), cwd, blocked)
+		}
+		return a.blockedSegment(child, home, cwd, blocked, stdin)
+	case "sh", "bash", "dash", "zsh", "ksh", "fish":
+		readStdin := false
+		for i := 0; i < len(args); i++ {
+			arg := args[i]
+			if arg == "--" {
+				if !readStdin && i+1 < len(args) && args[i+1] != "-" {
+					return Review
+				}
+				break
+			}
+			if strings.HasPrefix(arg, dynamicWord) && !readStdin {
+				return Deny
+			}
+			if !strings.HasPrefix(arg, "-") || arg == "-" {
+				if !readStdin && arg != "-" {
+					return Review
+				}
+				break
+			}
+			if arg == "-o" || arg == "-O" || arg == "--rcfile" || arg == "--init-file" {
+				i++
+				continue
 			}
 			if strings.HasPrefix(arg, "--command=") {
 				return a.script(strings.TrimPrefix(arg, "--command="), cwd, blocked)
 			}
-			if arg == "--" {
-				break
-			}
-			short := strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--")
-			if (arg == "--command" || short && strings.Contains(arg, "c")) && i+1 < len(args) {
+			short := !strings.HasPrefix(arg, "--")
+			if arg == "--command" || short && strings.Contains(arg, "c") {
+				if i+1 >= len(args) {
+					return Deny
+				}
 				return a.script(args[i+1], cwd, blocked)
 			}
+			readStdin = readStdin || short && strings.Contains(arg, "s")
+		}
+		if stdin != nil {
+			return a.shellStdin(stdin, cwd, blocked)
 		}
 	}
 	return Review
+}
+
+// Here-document literals are source bytes, not argv. Preserve quotes and
+// backslashes for the nested parser. The outer walk already checked expansions.
+func (a *shellAnalysis) shellStdin(r *syntax.Redirect, cwd string, blocked pathCheck) Result {
+	if r.Op == syntax.WordHdoc {
+		src, known := shellWord(r.Word, a.home)
+		if !known {
+			return Deny
+		}
+		return a.script(src, cwd, blocked)
+	}
+	if r.Hdoc == nil {
+		return Review
+	}
+	var src strings.Builder
+	for _, part := range r.Hdoc.Parts {
+		lit, ok := part.(*syntax.Lit)
+		if !ok {
+			return Deny
+		}
+		src.WriteString(lit.Value)
+	}
+	body := src.String()
+	// With an unquoted delimiter the outer shell consumes these escapes
+	// before the inner shell parses stdin. Quoted delimiters preserve them.
+	quoted := false
+	for _, part := range r.Word.Parts {
+		lit, ok := part.(*syntax.Lit)
+		if !ok || strings.Contains(lit.Value, "\\") {
+			quoted = true
+			break
+		}
+	}
+	if !quoted {
+		body = strings.NewReplacer("\\\\", "\\", "\\$", "$", "\\`", "`", "\\\n", "").Replace(body)
+	}
+	if r.Op == syntax.DashHdoc {
+		lines := strings.Split(body, "\n")
+		for i := range lines {
+			lines[i] = strings.TrimLeft(lines[i], "\t")
+		}
+		body = strings.Join(lines, "\n")
+	}
+	return a.script(body, cwd, blocked)
 }
 
 func blockedRemoval(args []string, home, cwd string, blocked pathCheck) Result {

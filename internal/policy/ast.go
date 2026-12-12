@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -64,9 +65,36 @@ func mergeDirs(dirs, more []string) []string {
 	return dirs
 }
 
+// Revisit the loop only for new working directories. Each iteration
+// consumes the same node and directory budgets as the outer traversal.
+func (a *shellAnalysis) loop(dirs []string, cond, body []*syntax.Stmt) []string {
+	for pending := dirs; len(pending) > 0 && a.result == Review; {
+		next := pending
+		for _, stmt := range cond {
+			next = mergeDirs(next, a.visit(stmt, next))
+		}
+		exits := next
+		for _, stmt := range body {
+			next = a.visit(stmt, next)
+		}
+		old := len(dirs)
+		dirs = mergeDirs(dirs, mergeDirs(exits, next))
+		if len(dirs) > maxShellDirs {
+			a.result = Deny
+			break
+		}
+		pending = dirs[old:]
+	}
+	return dirs
+}
+
+func (a *shellAnalysis) visit(node syntax.Node, dirs []string) []string {
+	return a.visitNode(node, dirs, nil)
+}
+
 // Walk only immediate children here so each subtree can have its own cwd.
 // syntax.Walk in v3.12 omits parameter slice arithmetic.
-func (a *shellAnalysis) visit(node syntax.Node, dirs []string) []string {
+func (a *shellAnalysis) visitNode(node syntax.Node, dirs []string, stdin *syntax.Redirect) []string {
 	if node == nil || a.result != Review {
 		return dirs
 	}
@@ -92,14 +120,25 @@ func (a *shellAnalysis) visit(node syntax.Node, dirs []string) []string {
 			call.Args = append([]*syntax.Word{prefix}, call.Args...)
 			stmt.Cmd = &call
 		}
-		return a.visit(&stmt, dirs)
+		return a.visitNode(&stmt, dirs, stdin)
 	case *syntax.Stmt:
 		for _, r := range n.Redirs {
 			a.visit(r, dirs)
+			if r.N == nil || r.N.Value == "0" {
+				switch r.Op {
+				case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+					stdin = r
+				case syntax.RdrIn, syntax.DplIn, syntax.RdrInOut:
+					stdin = nil
+				}
+			}
 		}
-		next := a.visit(n.Cmd, dirs)
+		next := a.visitNode(n.Cmd, dirs, stdin)
 		if n.Background {
 			return dirs
+		}
+		if n.Negated {
+			return mergeDirs(dirs, next)
 		}
 		return next
 	case *syntax.BinaryCmd:
@@ -116,7 +155,7 @@ func (a *shellAnalysis) visit(node syntax.Node, dirs []string) []string {
 		}
 	case *syntax.IfClause:
 		for _, s := range n.Cond {
-			dirs = a.visit(s, dirs)
+			dirs = mergeDirs(dirs, a.visit(s, dirs))
 		}
 		other := mergeDirs(before, dirs)
 		if n.Else != nil {
@@ -128,8 +167,20 @@ func (a *shellAnalysis) visit(node syntax.Node, dirs []string) []string {
 		return mergeDirs(dirs, other)
 	case *syntax.CaseClause:
 		a.visit(n.Word, dirs)
+		entry, resume := before, before
 		for _, item := range n.Items {
-			dirs = mergeDirs(dirs, a.visit(item, before))
+			exit := a.visit(item, entry)
+			dirs = mergeDirs(dirs, exit)
+			switch item.Op {
+			case syntax.Resume:
+				// A later pattern can fail to match, even if its body ends in ;;.
+				resume = mergeDirs(resume, exit)
+				entry = resume
+			case syntax.Fallthrough:
+				entry = mergeDirs(resume, exit)
+			default:
+				entry = resume
+			}
 		}
 		return dirs
 	case *syntax.ParamExp:
@@ -137,16 +188,11 @@ func (a *shellAnalysis) visit(node syntax.Node, dirs []string) []string {
 			a.visit(n.Slice.Offset, dirs)
 			a.visit(n.Slice.Length, dirs)
 		}
-	case *syntax.SglQuoted:
-		if n.Dollar {
-			a.result = Deny
-			return dirs
-		}
-	case *syntax.DblQuoted:
-		if n.Dollar {
-			a.result = Deny
-			return dirs
-		}
+	case *syntax.ForClause:
+		a.visit(n.Loop, dirs)
+		return a.loop(dirs, nil, n.Do)
+	case *syntax.WhileClause:
+		return a.loop(dirs, n.Cond, n.Do)
 	case *syntax.ExtGlob:
 		// Its pattern is opaque text, potentially containing substitutions.
 		a.result = Deny
@@ -167,8 +213,10 @@ func (a *shellAnalysis) visit(node syntax.Node, dirs []string) []string {
 	switch n := node.(type) {
 	case *syntax.Subshell, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.CoprocClause, *syntax.FuncDecl:
 		return before
-	case *syntax.ForClause, *syntax.WhileClause:
-		return mergeDirs(before, dirs)
+	case *syntax.ArrayElem:
+		if n.Value != nil {
+			a.checkWord(n.Value, dirs)
+		}
 	case *syntax.WordIter:
 		for _, w := range n.Items {
 			a.checkWord(w, dirs)
@@ -191,26 +239,22 @@ func (a *shellAnalysis) visit(node syntax.Node, dirs []string) []string {
 		}
 	case *syntax.Redirect:
 		if n.Op != syntax.Hdoc && n.Op != syntax.DashHdoc && n.Op != syntax.WordHdoc {
-			path, known := shellWord(n.Word, a.home)
-			if !known {
-				a.result = Deny
-				return dirs
-			}
-			for _, cwd := range dirs {
-				if a.blocked(absolute(a.home, cwd, path), literalWord) != Review {
-					a.result = Deny
-					break
-				}
-			}
+			a.checkWord(n.Word, dirs)
 		}
 	case *syntax.CallExpr:
-		return a.call(n, dirs)
+		return a.call(n, dirs, stdin)
 	}
 	return dirs
 }
 
 func (a *shellAnalysis) checkWord(w *syntax.Word, dirs []string) {
-	value, _ := shellWord(w, a.home)
+	value, known := shellWord(w, a.home)
+	if !known && strings.HasPrefix(value, "$") {
+		if _, suffix, ok := strings.Cut(value, "/"); ok && a.blocked(unknownDir+"/"+suffix, literalWord) != Review {
+			a.result = Deny
+			return
+		}
+	}
 	for _, dir := range dirs {
 		if value != "" && a.blocked(absolute(a.home, dir, value), literalWord) != Review {
 			a.result = Deny
@@ -219,10 +263,10 @@ func (a *shellAnalysis) checkWord(w *syntax.Word, dirs []string) {
 	}
 }
 
-func (a *shellAnalysis) call(n *syntax.CallExpr, dirs []string) []string {
+func (a *shellAnalysis) call(n *syntax.CallExpr, dirs []string, stdin *syntax.Redirect) []string {
 	words := make([]string, 0, len(n.Assigns)+len(n.Args))
 	for _, assign := range n.Assigns {
-		if assign.Name == nil || assign.Array != nil {
+		if assign.Name == nil {
 			a.result = Deny
 			return dirs
 		}
@@ -239,22 +283,30 @@ func (a *shellAnalysis) call(n *syntax.CallExpr, dirs []string) []string {
 		}
 		words = append(words, word)
 	}
+	argv := words[len(n.Assigns):]
+	for len(argv) > 0 && (argv[0] == "command" || argv[0] == "builtin" || argv[0] == "time") {
+		argv = argv[1:]
+		if len(argv) > 0 && (argv[0] == "--" || argv[0] == "-p") {
+			argv = argv[1:]
+		}
+	}
 	var next []string
 	for _, cwd := range dirs {
-		a.result = a.blockedSegment(words, a.home, cwd, a.blocked)
+		a.result = a.blockedSegment(words, a.home, cwd, a.blocked, stdin)
 		if a.result != Review {
 			return dirs
 		}
-		argv := words[len(n.Assigns):]
 		if len(argv) > 0 && argv[0] == "cd" {
 			if strings.Contains(strings.Join(argv, " "), dynamicWord) {
-				a.result = Deny
-				return dirs
+				next = mergeDirs(next, []string{cwd, unknownDir})
+				continue
 			}
 			cwd = changeDir(a.home, cwd, argv[1:])
-			a.trackDir(cwd)
+			if cwd != unknownDir {
+				a.trackDir(cwd)
+			}
 		}
-		next = append(next, cwd)
+		next = mergeDirs(next, []string{cwd})
 	}
 	return next
 }
@@ -262,6 +314,7 @@ func (a *shellAnalysis) call(n *syntax.CallExpr, dirs []string) []string {
 // NUL is rejected before parsing. Keep unknown slots distinct from empty
 // arguments even as wrapper handlers slice argv.
 const dynamicWord = "\x00"
+const unknownDir = "\x00cwd"
 
 func shellWord(w *syntax.Word, home string) (string, bool) {
 	var b strings.Builder
@@ -295,8 +348,21 @@ func shellWord(w *syntax.Word, home string) (string, bool) {
 					b.WriteByte(s[i])
 				}
 			case *syntax.SglQuoted:
-				b.WriteString(p.Value)
+				if p.Dollar {
+					known = false
+					// Decode escapes only for positive path checks. Format with nil
+					// arguments performs no printf substitutions or host expansion.
+					// Terminate trailing numeric escapes and truncate at the first NUL.
+					value, _, _ := expand.Format(&expand.Config{}, p.Value+"\x00", nil)
+					value, _, _ = strings.Cut(value, "\x00")
+					b.WriteString(value)
+				} else {
+					b.WriteString(p.Value)
+				}
 			case *syntax.DblQuoted:
+				if p.Dollar {
+					known = false
+				}
 				parts(p.Parts, true)
 			case *syntax.ParamExp:
 				if p.Param.Value == "HOME" && !p.Excl && !p.Length && p.Index == nil && p.Exp == nil && p.Slice == nil && p.Repl == nil && p.Names == 0 {

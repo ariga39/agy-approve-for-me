@@ -3,6 +3,8 @@ package policy
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -49,7 +51,7 @@ func TestShellAST(t *testing.T) {
 			t.Errorf("%q: %+v", src, got)
 		}
 	}
-	for _, src := range []string{"[[ -f .env ]]", "for x in .env; do echo x; done", "cat $'\\x2eenv'", "echo ok &&", "echo ok '", "echo ok\x00", "echo ok >", "sh -c 'echo x |'", "echo @(a|b)", "echo x >$target", "$cmd arg", "eval \"$cmd\"", "cat private\\ file", "cat \"$HOME/work/tree/key\"", "cat work/tr''ee/key", "echo ok >work/tree/key", "cat <<EOF\n$(cat .env)\nEOF"} {
+	for _, src := range []string{"[[ -f .env ]]", "for x in .env; do echo x; done", "cat $'\\x2eenv'", "echo ok &&", "echo ok '", "echo ok\x00", "echo ok >", "sh -c 'echo x |'", "echo @(a|b)", "$cmd arg", "eval \"$cmd\"", "cat private\\ file", "cat \"$HOME/work/tree/key\"", "cat work/tr''ee/key", "echo ok >work/tree/key", "cat <<EOF\n$(cat .env)\nEOF"} {
 		if got := shellOutcome(home, src); got.Result == Review || got.Result == Allow || got.LiteralInspection {
 			t.Errorf("%q: %+v", src, got)
 		}
@@ -85,4 +87,62 @@ func FuzzShellPolicy(f *testing.F) {
 			t.Fatal("oversize review")
 		}
 	})
+}
+
+func TestShellExecutionContexts(t *testing.T) {
+	home := t.TempDir()
+	for want, commands := range map[Result][]string{
+		Deny: {
+			"sh -s <<'EOF'\ncat work/tree/key\nEOF",
+			"env -C work sudo timeout 2 sh <<-EOF\n\tcat tree/key\nEOF",
+			"echo x > \"$ROOT/work/tree/key\"", "bash <<< \"$script\"", "bash -c \"$(cat cmd)\"",
+			"if ! cd missing; then cat work/tree/key; fi",
+			"case x in x) cd work ;& y) cat tree/key ;; esac",
+			"case x in x) cd work ;;& y) : ;; x) cat tree/key ;; esac",
+			"for i in 1 2; do cat tree/key; cd work; done",
+			"while true; do cat tree/key; cd work; done",
+			"command cd work; cat tree/key", "builtin cd work; cat tree/key", "time cd work; cat tree/key",
+			"arr=(work/tree/key)", "echo hi > \"$HOME/.config/agy-approve-for-me/config.json\"", "echo hi > .env",
+			"echo hi > \"$OUT/.env\"", "cd \"$WORK\"; cat tree/key", "cat $\"work/tree/key\"",
+		},
+		DestructiveCommand: {
+			"bash <<EOF\necho \"\\$(rm -rf /)\"\nEOF",
+			"bash <<'EOF'\nrm -rf work/tree\nEOF", "bash <<< 'rm -rf ~'",
+			"flock lockfile rm -rf work/tree", "flock lockfile mkfs.ext4 /dev/sda", "flock lockfile -c 'rm -rf work/tree'",
+			"flock -sn -E 3 -w 5 lockfile --command 'rm -rf work/tree'", "flock --wait=2 lockfile env bash <<< 'rm -rf ~'",
+			"cd \"$WORK\" && rm -rf tree", "cd \"$WORK\" && mv tree other",
+		},
+		Review: {
+			"bash <<'EOF'\necho \"\\$(rm -rf /)\"\nEOF",
+			"command cd \"$WORK\" && go test ./...",
+			"cat <<'EOF'\nrm -rf work/tree\nEOF", "bash build.sh <<'EOF'\nrm -rf work/tree\nEOF",
+			"bash build.sh \"$@\"", "sh deploy.sh \"$1\"", "bash build.sh -c 'rm -rf ~'",
+			"IFS=$'\\n'", "echo $'a\\nb'", "grep $'\\t' file", "echo $\"abc\"", "arr=(a b)",
+			"echo hi > \"$OUT\"", "go test ./... > \"$TMPDIR/out.log\"", "cd \"$WORK\" && go test ./...",
+			"flock lockfile ls /usr/sbin/mkfs.ext4", "bash <<< 'echo hello'",
+		},
+	} {
+		for _, src := range commands {
+			if got := shellOutcome(home, src); got.Result != want || got.LiteralInspection {
+				t.Errorf("%q: got %v, inspection %t, want %v", src, got.Result, got.LiteralInspection, want)
+			}
+		}
+	}
+}
+
+func TestShellTargetEvidence(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(home+"/note", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		got := shellOutcome(home, "cat note")
+		want := []string{home, home + "/cat", home + "/note", home + "/note"}
+		if got.Result != Review || !got.LiteralInspection || got.TargetScope != "workspace" || got.Grant != NoGrant || !slices.Equal(got.Targets, want) {
+			t.Fatalf("unexpected inspection evidence: %+v", got)
+		}
+	}
 }

@@ -159,6 +159,23 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		return false
 	}
 	blocked := func(raw string, mode pathMode) Result {
+		// A dynamic cd can put a relative operand under any parent. Keep
+		// checking literal suffixes without resolving a fabricated host path.
+		if rel, ok := strings.CutPrefix(raw, unknownDir+"/"); ok {
+			if mode == destructiveTarget {
+				return DestructiveCommand
+			}
+			rel = filepath.Clean("/" + rel)
+			if protected(rel) {
+				return Deny
+			}
+			for _, p := range paths {
+				if strings.HasSuffix(p, rel) {
+					return Deny
+				}
+			}
+			return Review
+		}
 		real, _ := resolve(raw)
 		a.Targets = append(a.Targets, real)
 		if real == "" {

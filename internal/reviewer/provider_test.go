@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
+	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
 const allowed = `{"evidence":[{"source":"human","fact":"PRIVATE"}],"rationale":"PRIVATE","risk_level":"low","reason_category":"safe_and_authorized","decision":"allow"}`
@@ -99,9 +101,27 @@ func TestCascadeWire(t *testing.T) {
 	defer srv.Close()
 	c := cascadeConfig(srv.URL)
 	c.Policy.StandingRules = []string{"PRIVATE_HISTORY"}
-	p := Plan{Result: Result{Stage: "review", ToolFamily: WriteFile}}
-	p.assessment.Grant = policy.SessionScratch
-	r := p.Review(context.Background(), c, policy.Input{ToolCall: policy.Call{Name: "write_file", Args: map[string]json.RawMessage{"Path": json.RawMessage(`"note"`), "Content": json.RawMessage(`"OMITTED"`)}}})
+	home := t.TempDir()
+	const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	brain := home + "/.gemini/antigravity-cli/brain"
+	log := transcript.Log(brain, id)
+	scratch := brain + "/" + id + "/scratch"
+	for _, dir := range []string{filepath.Dir(log), scratch} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(log, []byte(`{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Write a scratch note."}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c.Policy.MaxUserHistoryBytes = 1024
+	in := policy.Input{Cwd: scratch, HookEventName: "PreToolUse", Session: transcript.Session{ConversationID: id, TranscriptPath: log},
+		ToolCall: policy.Call{Name: "write_file", Args: map[string]json.RawMessage{"Path": json.RawMessage(`"note"`), "Content": json.RawMessage(`"OMITTED"`)}}}
+	p := Prepare(home, home+"/gate", c, in)
+	if p.assessment.Grant != policy.SessionScratch || !p.SameEvidence(Prepare(home, home+"/gate", c, in)) {
+		t.Fatal("scratch redaction evidence changed", p.Result)
+	}
+	r := p.Review(context.Background(), c, in)
 	data, _ := json.Marshal(r)
 	if r.Decision() != "allow" || calls.Load() != 2 || !r.EscalationSent || r.DecisionSource != "escalation" || r.Usage.Input != 112 || r.Usage.Output != 20 || amount(r.ReportedUSD) != .002 || amount(r.EstimatedUSD) != .00019175 || strings.Contains(string(data), "PRIVATE") {
 		t.Fatal(string(data))
@@ -489,6 +509,9 @@ func TestStandaloneVerdictBindsLiteralTarget(t *testing.T) {
 		return Prepare(home, home+"/gate", c, in)
 	}
 	a := target("a")
+	if !a.SameTarget(Prepare(home, home+"/gate", c, in)) {
+		t.Fatal("unchanged shell target was unstable")
+	}
 	if err := os.Remove(home + "/note"); err != nil {
 		t.Fatal(err)
 	}
