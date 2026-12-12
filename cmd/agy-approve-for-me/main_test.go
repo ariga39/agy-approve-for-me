@@ -320,7 +320,7 @@ func TestPrivateDiagnostics(t *testing.T) {
 		{"success", 200, answer("1", safe), "allow", "", true},
 		{"zero scores", 200, answer("0", safe), "deny", "below_threshold", true},
 		{"category", 200, answer("1", "prohibited_by_user"), "deny", "reason_category_denied", true},
-		{"refusal", 200, `{"answers":[{"type":"refusal","refusal":"CANARY_TEXT"}],"usage":{"input_tokens":123}}`, "deny", "reviewer_refusal", false},
+		{"refusal", 200, strings.Replace(answer("1", safe), `"type":"predicate","probability":1`, `"type":"refusal","refusal":"CANARY_TEXT"`, 1), "deny", "reviewer_refusal", false},
 		{"invalid category", 200, answer("1", "CANARY_CATEGORY"), "deny", "reviewer_invalid_response", false},
 		{"malformed", 200, "CANARY_RESPONSE", "deny", "reviewer_invalid_response", false},
 		{"provider", 500, "CANARY_HTTP", "deny", "reviewer_http_status", false},

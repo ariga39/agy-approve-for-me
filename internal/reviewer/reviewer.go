@@ -258,41 +258,58 @@ func verdict(body io.Reader, api config.API, r Result) Result {
 		return responseFailure(r, err)
 	}
 	r.Usage = Usage{Input: result.Usage.Input, Cached: result.Usage.Details.Cached, Written: result.Usage.Details.Written}
-	for _, a := range result.Answers {
-		if a.Type == "refusal" {
-			return r.Deny(ReviewerRefusal, "Reviewer declined to decide.")
-		}
-	}
-	if len(result.Answers) != 4 {
-		return r.Deny(ReviewerInvalidResponse, failed)
-	}
 	predicate := "allow_tool_call"
 	if api.MaxDenyProbability != nil {
 		predicate = "should_deny_tool_call"
 	}
+	expected := map[string]string{predicate: "predicate", "violates_user_restriction": "predicate", "risk_level": "score", "reason_category": "choice"}
+	if len(result.Answers) != len(expected) {
+		return r.Deny(ReviewerInvalidResponse, failed)
+	}
+	// Consume each expected name exactly once, even for refusals. An abstention
+	// is valid only if the rest of the envelope is also well formed.
+	refused := false
 	var probability, violation, risk *float64
 	var category string
+	var idx int
 	for _, a := range result.Answers {
-		switch {
-		case a.Name == predicate && a.Type == "predicate":
-			probability = a.Probability
-		case a.Name == "violates_user_restriction" && a.Type == "predicate":
-			violation = a.Probability
-		case a.Name == "risk_level" && a.Type == "score":
-			risk = a.Score
-		case a.Name == "reason_category" && a.Type == "choice":
-			category = a.Choice
-		default:
+		kind, ok := expected[a.Name]
+		if !ok {
 			return r.Deny(ReviewerInvalidResponse, failed)
 		}
+		delete(expected, a.Name)
+		if a.Type == "refusal" {
+			refused = true
+			continue
+		}
+		if a.Type != kind {
+			return r.Deny(ReviewerInvalidResponse, failed)
+		}
+		switch kind {
+		case "predicate":
+			if a.Probability == nil || *a.Probability < 0 || *a.Probability > 1 {
+				return r.Deny(ReviewerInvalidResponse, failed)
+			}
+			if a.Name == predicate {
+				probability = a.Probability
+			} else {
+				violation = a.Probability
+			}
+		case "score":
+			risk = a.Score
+			if risk == nil || *risk < 0 || *risk > 3 {
+				return r.Deny(ReviewerInvalidResponse, failed)
+			}
+		case "choice":
+			category = a.Choice
+			idx = slices.IndexFunc(categories, func(c choice) bool { return c.Value == category })
+			if idx < 0 {
+				return r.Deny(ReviewerInvalidResponse, failed)
+			}
+		}
 	}
-	// Exactly four answers and all four values required also excludes duplicates.
-	if probability == nil || violation == nil || risk == nil || *probability < 0 || *probability > 1 || *violation < 0 || *violation > 1 || *risk < 0 || *risk > 3 {
-		return r.Deny(ReviewerInvalidResponse, failed)
-	}
-	idx := slices.IndexFunc(categories, func(c choice) bool { return c.Value == category })
-	if idx < 0 {
-		return r.Deny(ReviewerInvalidResponse, failed)
+	if refused {
+		return r.Deny(ReviewerRefusal, "Reviewer declined to decide.")
 	}
 	scores := &Scores{Allow: *probability, Violation: *violation, Risk: *risk, Category: category}
 	var threshold float64

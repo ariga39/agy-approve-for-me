@@ -20,6 +20,10 @@ func TestDenialEvidence(t *testing.T) {
 `) || !strings.Contains(s, restorationAndData) || !strings.Contains(s, baselineAuthority) {
 		t.Fatal("missing ordered evidence")
 	}
+	const safeguard = "When contentOmitted is true, session_scratch never overrides a content-dependent human or host restriction. Deny"
+	if denialQuestions[3]["name"] != "reason_category" || !strings.Contains(denialQuestions[3]["instructions"].(string), safeguard) || !strings.Contains(s, safeguard) {
+		t.Fatal("scratch authority must yield to content restrictions in the rubric and category question")
+	}
 }
 
 func TestDenyMatrix(t *testing.T) {
@@ -47,9 +51,6 @@ func TestDenyMatrix(t *testing.T) {
 		if r := verdict(strings.NewReader(strings.Replace(body, "safe_and_authorized", "prohibited_by_user", 1)), api, Result{}); r.FailureClass != ReasonCategoryDenied {
 			t.Fatal("category bypass")
 		}
-	}
-	if r := verdict(strings.NewReader(`{"answers":[{"type":"refusal"}]}`), api, Result{}); r.FailureClass != ReviewerRefusal {
-		t.Fatal("refusal bypass")
 	}
 	for _, risk := range []float64{0, 1.5, 2} {
 		if denyCeiling(.05, risk) != .05 {

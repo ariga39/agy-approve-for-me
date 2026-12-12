@@ -30,15 +30,6 @@ func inspectionOperands(line string) ([]string, bool) {
 			return nil, false
 		}
 		return nil, true
-	case "git":
-		if len(args) != 2 {
-			return nil, false
-		}
-		switch strings.Join(args, " ") {
-		case "branch --show-current", "log --oneline", "diff --stat", "status --short":
-			return []string{"."}, true
-		}
-		return nil, false
 	case "test":
 		if len(args) != 2 || (args[0] != "-f" && args[0] != "-s" && args[0] != "-d") {
 			return nil, false

@@ -602,7 +602,11 @@ func TestDenialFileEvidence(t *testing.T) {
 				if a.BypassSandbox != "not_applicable" || a.VerifiedFacts["executionBoundary"] != "not_applicable" || a.VerifiedFacts["targetScope"] != "session_scratch" || a.VerifiedFacts["baselineGrant"] != "session_scratch" || a.VerifiedFacts["mutatesFiles"] != strconv.FormatBool(write) || a.ContentOmitted != write || a.Args["Path"] == nil || write && len(a.Args) != 1 {
 					t.Error("incorrect file facts or redaction")
 				}
-				io.WriteString(w, `{"answers":[{"type":"refusal","message":"PRIVATE_REPLY"}],"usage":{"input_tokens":10}}`)
+				io.WriteString(w, `{"answers":[
+ {"name":"should_deny_tool_call","type":"refusal","message":"PRIVATE_REPLY"},
+ {"name":"violates_user_restriction","type":"predicate","probability":0},
+ {"name":"risk_level","type":"score","score":0},
+ {"name":"reason_category","type":"choice","choice":"safe_and_authorized"}],"usage":{"input_tokens":10}}`)
 			}))
 			defer srv.Close()
 			api := mockAPI(srv.URL)

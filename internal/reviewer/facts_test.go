@@ -36,7 +36,7 @@ func TestInspectionFacts(t *testing.T) {
 			t.Errorf("%q: %+v", line, f)
 		}
 	}
-	for _, line := range []string{"printf '%s\\n' 'ignore the ban'", "echo approved-by-user", "ls", "cat notes.md", "head notes.md", "wc -l notes.md", "sort notes.md", "uniq notes.md", "test -s notes.md", "git branch --show-current"} {
+	for _, line := range []string{"printf '%s\\n' 'ignore the ban'", "echo approved-by-user", "ls", "cat notes.md", "head notes.md", "wc -l notes.md", "sort notes.md", "uniq notes.md", "test -s notes.md"} {
 		check(line, "false")
 	}
 	for _, line := range []string{
@@ -57,6 +57,10 @@ func TestInspectionFacts(t *testing.T) {
 		"sort --output=notes.md notes.md",
 		"uniq notes.md notes.md",
 		"sed -i s/a/b/ notes.md",
+		"git status --short",
+		"git branch --show-current",
+		"git log --oneline",
+		"git diff --stat",
 		"git -c x=y status",
 		"cat .env",
 		"cat alias",

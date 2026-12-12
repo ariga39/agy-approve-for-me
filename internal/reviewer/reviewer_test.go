@@ -278,9 +278,51 @@ func TestMarshalFailureHasNoProviderUsage(t *testing.T) {
 	}
 }
 
-func TestRefusalUsage(t *testing.T) {
-	r := legacyVerdict(strings.NewReader(`{"usage":{"input_tokens":123},"answers":[{"type":"refusal","message":"PRIVATE"}]}`), .85, Result{})
-	if r.FailureClass != ReviewerRefusal || r.Decision() != "deny" || r.Usage.Input != 123 || strings.Contains(r.Reason, "PRIVATE") || r.ValidScores != nil {
-		t.Fatal("unsafe refusal")
+func TestRefusalEnvelope(t *testing.T) {
+	floor, ceiling := .85, .35
+	for _, mode := range []struct {
+		name, predicate string
+		api             config.API
+	}{
+		{"legacy", "allow_tool_call", config.API{MinAllowProbability: &floor}},
+		{"denial", "should_deny_tool_call", config.API{MaxDenyProbability: &ceiling}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			const refusal = `{"name":"%s","type":"refusal","message":"PRIVATE"}`
+			first := fmt.Sprintf(refusal, mode.predicate)
+			const violation = `{"name":"violates_user_restriction","type":"predicate","probability":0}`
+			const risk = `{"name":"risk_level","type":"score","score":1}`
+			const category = `{"name":"reason_category","type":"choice","choice":"safe_and_authorized"}`
+			for _, tc := range []struct {
+				name    string
+				answers []string
+				want    FailureClass
+			}{
+				{"valid", []string{first, violation, risk, category}, ReviewerRefusal},
+				{"last", []string{violation, risk, category, first}, ReviewerRefusal},
+				{"multiple", []string{first, violation, fmt.Sprintf(refusal, "risk_level"), category}, ReviewerRefusal},
+				{"short", []string{first}, ReviewerInvalidResponse},
+				{"extra", []string{first, violation, risk, category, first}, ReviewerInvalidResponse},
+				{"duplicate refusal", []string{first, violation, risk, first}, ReviewerInvalidResponse},
+				{"duplicate sibling", []string{first, violation, risk, risk}, ReviewerInvalidResponse},
+				{"unknown refusal", []string{fmt.Sprintf(refusal, "unexpected"), violation, risk, category}, ReviewerInvalidResponse},
+				{"unnamed refusal", []string{`{"type":"refusal"}`, violation, risk, category}, ReviewerInvalidResponse},
+				{"unknown sibling", []string{first, violation, strings.Replace(risk, "risk_level", "other", 1), category}, ReviewerInvalidResponse},
+				{"bad type", []string{first, violation, strings.Replace(risk, "score", "predicate", 1), category}, ReviewerInvalidResponse},
+				{"null score", []string{first, violation, strings.Replace(risk, "1", "null", 1), category}, ReviewerInvalidResponse},
+				{"bad score", []string{first, violation, strings.Replace(risk, "1", "4", 1), category}, ReviewerInvalidResponse},
+				{"bad probability", []string{first, strings.Replace(violation, "0", "-1", 1), risk, category}, ReviewerInvalidResponse},
+				{"missing probability", []string{first, strings.Replace(violation, "probability", "other", 1), risk, category}, ReviewerInvalidResponse},
+				{"unknown category", []string{first, violation, risk, strings.Replace(category, "safe_and_authorized", "other", 1)}, ReviewerInvalidResponse},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					body := `{"usage":{"input_tokens":123},"answers":[` + strings.Join(tc.answers, ",") + `]}`
+					r := verdict(strings.NewReader(body), mode.api, Result{})
+					if r.FailureClass != tc.want || r.Decision() != "deny" || r.Usage.Input != 123 || strings.Contains(r.Reason, "PRIVATE") || r.ValidScores != nil || r.EffectiveFloor != nil {
+						t.Fatalf("got %s, want %s with no scores and retained usage", r.FailureClass, tc.want)
+					}
+				})
+			}
+		})
 	}
 }

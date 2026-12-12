@@ -96,7 +96,7 @@ The hook requires one valid answer per question. Refusals, invalid ranges, missi
 
 ### Choosing a probability mode
 
-Existing configurations keep the **v2 affirmative** contract. When both settings are absent, the minimum `allow_tool_call` probability is 0.85. Setting only `api.minAllowProbability` selects that exact minimum in (0, 1]. For example, 0.99 still requires 0.99 approval at every noncritical risk level.
+Legacy v2 retains its affirmative predicate and approval thresholds. Both v2 and v3 send `BypassSandbox: "not_applicable"` for non-command tools and classify a refusal in an otherwise valid four-answer response as `reviewer_refusal`. A malformed response remains `reviewer_invalid_response` even when it contains a refusal. When both settings are absent, the minimum `allow_tool_call` probability is 0.85. Setting only `api.minAllowProbability` selects that exact minimum in (0, 1]. For example, 0.99 still requires 0.99 approval at every noncritical risk level.
 
 The example configuration opts into **v3 denial** (F3). To migrate, remove `minAllowProbability` and add `"maxDenyProbability": 0.35` inside `api`. This asks `should_deny_tool_call` and compares its probability directly with the ceiling. The value must be greater than zero and less than one. Both keys together, explicit nulls, wrong types and out-of-range values fail closed as `invalid_config`. To return to v2, remove the denial key and restore the previous affirmative setting if there was one.
 
@@ -107,7 +107,7 @@ The example configuration opts into **v3 denial** (F3). To migrate, remove `minA
 | 2 to below 2.5 | Higher of configured minimum and 0.90 | Lower of configured maximum and 0.10 |
 | 2.5 or higher | Always deny | Always deny |
 
-V3 sends standing rules and trusted file texts as separate ordered records. The hook derives top-level `verifiedFacts` from the tool type, checked paths, execution boundary and baseline grant. Only a narrow set of literal inspection commands can receive `mutatesFiles: "false"`. Unsupported shell syntax and compound commands get `unknown`. These facts confer no additional authority. The same scratch redaction applies in both modes.
+V3 sends standing rules and trusted file texts as separate ordered records. The hook derives top-level `verifiedFacts` from the tool type, checked paths, execution boundary and baseline grant. Only a narrow set of literal inspection commands can receive `mutatesFiles: "false"`. Git commands, unsupported shell syntax and compound commands get `unknown`. Even Git inspection can refresh the index or invoke configured helpers. These facts confer no additional authority. The same scratch redaction applies in both modes.
 
 ## Private diagnostics
 
