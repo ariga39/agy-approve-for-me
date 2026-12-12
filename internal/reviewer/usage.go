@@ -115,6 +115,23 @@ func (n *counter) UnmarshalJSON(data []byte) error {
 // A missing counter affects billing, independently of the verdict. A malformed
 // reported charge is a protocol failure even when the answers are well formed.
 func price(api config.API, raw json.RawMessage) (Accounting, bool) {
+	if raw == nil {
+		return unknownUsage, true
+	}
+	// A counter's UnmarshalJSON can stop decoding before a later cost field.
+	var billing struct {
+		Cost json.RawMessage `json:"cost"`
+	}
+	if json.Unmarshal(raw, &billing) != nil {
+		return unknownUsage, false
+	}
+	var a Accounting
+	if billing.Cost != nil {
+		if json.Unmarshal(billing.Cost, &a.ReportedUSD) != nil || a.ReportedUSD == nil || *a.ReportedUSD < 0 {
+			return unknownUsage, false
+		}
+	}
+
 	var wire struct {
 		Input   counter `json:"input_tokens"`
 		Output  counter `json:"output_tokens"`
@@ -127,21 +144,9 @@ func price(api config.API, raw json.RawMessage) (Accounting, bool) {
 		Completion struct {
 			Reasoning counter `json:"reasoning_tokens"`
 		} `json:"output_tokens_details"`
-		Cost json.RawMessage `json:"cost"`
-	}
-	if raw == nil {
-		return unknownUsage, true
 	}
 	err := json.Unmarshal(raw, &wire)
 	provider := api.ProviderName()
-	var a Accounting
-	if wire.Cost != nil {
-		var cost *float64
-		if json.Unmarshal(wire.Cost, &cost) != nil || cost == nil || *cost < 0 {
-			return unknownUsage, false
-		}
-		a.ReportedUSD = cost
-	}
 	if !wire.Cached.present {
 		wire.Cached = wire.Details.Cached
 	}
@@ -156,7 +161,7 @@ func price(api config.API, raw json.RawMessage) (Accounting, bool) {
 		a.UsageIncomplete = true
 		return a, err == nil
 	}
-	if wire.Cost == nil {
+	if a.ReportedUSD == nil {
 		cost, ok := estimate(provider, api.Model, a.Usage)
 		if ok {
 			a.EstimatedUSD = &cost

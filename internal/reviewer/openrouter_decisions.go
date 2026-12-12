@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 )
@@ -70,6 +71,12 @@ func (openrouterDecisions) decode(api config.API, data []byte) ProviderOutcome {
 				return invalid
 			}
 		case "refusal":
+			if raw := fields["refusal"]; raw != nil {
+				var reason string
+				if json.Unmarshal(raw, &reason) != nil || strings.TrimSpace(reason) == "" {
+					return invalid
+				}
+			}
 		default:
 			return invalid
 		}

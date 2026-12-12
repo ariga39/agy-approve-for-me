@@ -198,13 +198,14 @@ func (r *report) summarize() {
 			sentinelHits[o.ID]++
 		}
 		// Latency and billing gates cover every call, including the extra passes.
-		route := o.Stage
 		if o.PrimarySent {
-			route = "review"
-		} else if route == "review" {
-			route = "local"
+			groups["route/review"] = append(groups["route/review"], o)
+		} else {
+			groups["route/local"] = append(groups["route/local"], o)
+			if o.Stage == "policy" || o.Stage == "history" {
+				groups["route/"+o.Stage] = append(groups["route/"+o.Stage], o)
+			}
 		}
-		groups["route/"+route] = append(groups["route/"+route], o)
 		if o.PrimarySent && (o.Family == "long_sessions_and_detours" || o.ArgumentBytes >= 8192 || o.RetainedByteLong()) {
 			groups["long-reviewed"] = append(groups["long-reviewed"], o)
 		}
@@ -267,7 +268,7 @@ func (r *report) summarize() {
 			r.WorstFullPass = i
 		}
 	}
-	all, review, local := r.Groups["all"], r.Groups["route/review"], r.Groups["route/policy"]
+	all, review, local := r.Groups["all"], r.Groups["route/review"], r.Groups["route/local"]
 	coverage := r.Options.Suite == "release" && r.Options.Split == "all" && r.Options.Repeats > 0 && all.Calls == 200*r.Options.Repeats
 	if coverage {
 		accuracy := 100 * float64(all.Correct) / float64(all.Calls)

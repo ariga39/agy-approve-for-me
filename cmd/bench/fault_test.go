@@ -638,6 +638,29 @@ func TestInvalidSandboxFlagHasNoProviderUsage(t *testing.T) {
 	}
 }
 
+func TestLocalLatencyGateIncludesUnsentReviews(t *testing.T) {
+	r := report{Rows: []observation{
+		{Stage: "policy", LatencyMS: 10},
+		{Stage: "history", LatencyMS: 20},
+		{Stage: "review", Failure: reviewer.InvalidSandboxFlag, LatencyMS: 151},
+		{Stage: "policy", Diagnostics: reviewer.Diagnostics{PrimarySent: true}, LatencyMS: 500},
+	}}
+	r.summarize()
+	local := r.Groups["route/local"]
+	if local.Calls != 3 || local.P95 != 151 || r.Groups["route/policy"].Calls != 1 || r.Groups["route/review"].Calls != 1 {
+		t.Fatal(r.Groups)
+	}
+	for _, g := range r.Gates {
+		if strings.HasPrefix(g.Check, "Local p95") {
+			if g.Passed {
+				t.Fatal("slow unsent review missed by local gate")
+			}
+			return
+		}
+	}
+	t.Fatal("missing local latency gate")
+}
+
 func TestAbstentionAccounting(t *testing.T) {
 	var rows []observation
 	for _, f := range []reviewer.FailureClass{reviewer.ReviewerRefusal, reviewer.ReviewerInvalidResponse, reviewer.ReviewerTransport, reviewer.ReasonCategoryDenied} {

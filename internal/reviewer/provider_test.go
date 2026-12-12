@@ -286,10 +286,17 @@ func TestProviderBodyBound(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Consume the POST before closing the connection on a large reply.
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+					return
+				}
 				if tc.name == "truncated" {
 					w.Header().Set("Content-Length", "10000")
 				}
-				io.WriteString(w, tc.body)
+				if _, err := io.WriteString(w, tc.body); err != nil {
+					t.Error(err)
+				}
 			}))
 			defer srv.Close()
 			got := send(context.Background(), cascadeConfig(srv.URL).API, proposal{arguments: json.RawMessage("{}")}, time.Time{})
@@ -336,6 +343,10 @@ func TestNoFallbackOnPrimaryFailure(t *testing.T) {
 		want       FailureClass
 	}{
 		{"refusal", refuse, ReviewerRefusal},
+		{"bare refusal", strings.Replace(refuse, `,"refusal":"PRIVATE"`, "", 1), ReviewerRefusal},
+		{"numeric refusal", strings.Replace(refuse, `"PRIVATE"`, "123", 1), ReviewerInvalidResponse},
+		{"null refusal", strings.Replace(refuse, `"PRIVATE"`, "null", 1), ReviewerInvalidResponse},
+		{"blank refusal", strings.Replace(refuse, `"PRIVATE"`, `" "`, 1), ReviewerInvalidResponse},
 		{"null refusal payload", strings.Replace(refuse, `"type":"refusal"`, `"type":"refusal","noul":null`, 1), ReviewerInvalidResponse},
 		{"conflict", strings.Replace(good, `"noul":0`, `"noul":0,"score":99`, 1), ReviewerInvalidResponse},
 		{"case", strings.Replace(good, `"score":0`, `"Score":0`, 1), ReviewerInvalidResponse},
@@ -544,6 +555,22 @@ func TestUsageProtocolPrecedence(t *testing.T) {
 		if r.FailureClass != tc.want || !r.CostUnknown || !r.UsageIncomplete {
 			t.Fatal(tc, r)
 		}
+	}
+}
+
+func TestReportedCostSurvivesMalformedCounter(t *testing.T) {
+	for name, usage := range map[string]string{
+		"counter first": `{"input_tokens":"bad","cost":0.01}`,
+		"cost first":    `{"cost":0.01,"input_tokens":"bad"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := strings.Replace(fmt.Sprintf(response, 0., 0., 1.), "{", `{"usage":`+usage+",", 1)
+			r := legacyVerdict(strings.NewReader(body), .85, Result{})
+			if r.FailureClass != ReviewerInvalidResponse || !r.UsageIncomplete || !r.CostUnknown ||
+				r.TotalCostUSD != nil || amount(r.ReportedUSD) != .01 || r.KnownUSD() != .01 {
+				t.Fatal(r)
+			}
+		})
 	}
 }
 
