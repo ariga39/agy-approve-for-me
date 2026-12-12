@@ -34,7 +34,7 @@ func TestHostConfig(t *testing.T) {
 	write(valid)
 	c, e := Load(home)
 	must(e)
-	if c.API.APIKey != "test-only" || c.API.MinAllowProbability != nil || c.API.MaxDenyProbability == nil || *c.API.MaxDenyProbability != .35 {
+	if c.API.APIKey != "test-only" || c.API.MinAllowProbability == nil || *c.API.MinAllowProbability != .85 || c.API.MaxDenyProbability != nil {
 		t.Fatal("incorrect config")
 	}
 	info, e := os.Stat(path)
@@ -44,7 +44,7 @@ func TestHostConfig(t *testing.T) {
 		t.Fatal("wrong owner accepted")
 	}
 	for _, bad := range []string{"null", "0", "-1", "1.1"} {
-		write(strings.Replace(valid, "0.35", bad, 1))
+		write(strings.Replace(valid, "0.85", bad, 1))
 		reject()
 	}
 	write(strings.Replace(valid, "https:", "http:", 1))
