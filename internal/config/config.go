@@ -71,34 +71,18 @@ func Load(home string) (Config, error) {
 	}{Config: &c}
 	input.Policy.Policy = &c.Policy
 	input.Policy.Limit = &limit
-	dir := filepath.Join(home, Dir)
-	d, e := os.Lstat(dir)
-	if e != nil || !secure(d, os.ModeDir|0700) {
-		return c, invalid
-	}
-	f, e := os.OpenFile(filepath.Join(dir, "config.json"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, e := openConfig(home)
 	if e != nil {
-		return c, invalid
+		return c, e
 	}
 	defer f.Close()
-	info, e := f.Stat()
-	if e != nil || !secure(info, 0600) {
-		return c, invalid
-	}
 	dec := json.NewDecoder(f)
 	dec.DisallowUnknownFields()
 	if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF || input.Policy.Limit == nil {
 		return c, invalid
 	}
 	c.Policy.MaxTrustedRuleBytes = *input.Policy.Limit
-	a := c.API
-	u, e := url.Parse(a.BaseURL)
-	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-		!(u.Scheme == "https" || (u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()))) ||
-		strings.TrimSpace(a.APIKey) == "" || a.APIKey == "REPLACE_ME" || strings.TrimSpace(a.Model) == "" {
-		return c, invalid
-	}
-	if a.MinAllowProbability == nil || *a.MinAllowProbability <= 0 || *a.MinAllowProbability > 1 || a.TimeoutMs <= 0 || c.Policy.MaxUserHistoryBytes <= 0 {
+	if !validAPI(c.API) || c.Policy.MaxUserHistoryBytes <= 0 {
 		return c, invalid
 	}
 	if err := c.Policy.LoadRules(home); err != nil {
@@ -174,4 +158,55 @@ func readRule(path string, limit int) (string, error) {
 		return "", invalid
 	}
 	return string(data), nil
+}
+
+func openConfig(home string) (*os.File, error) {
+	dir := filepath.Join(home, Dir)
+	d, e := os.Lstat(dir)
+	if e != nil || !secure(d, os.ModeDir|0700) {
+		return nil, invalid
+	}
+	f, e := os.OpenFile(filepath.Join(dir, "config.json"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if e != nil {
+		return nil, invalid
+	}
+
+	info, e := f.Stat()
+	if e != nil || !secure(info, 0600) {
+		f.Close()
+		return nil, invalid
+	}
+
+	return f, nil
+}
+
+func validAPI(a API) bool {
+	u, e := url.Parse(a.BaseURL)
+	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		!(u.Scheme == "https" || (u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()))) ||
+		strings.TrimSpace(a.APIKey) == "" || a.APIKey == "REPLACE_ME" || strings.TrimSpace(a.Model) == "" {
+		return false
+	}
+	if a.MinAllowProbability == nil || *a.MinAllowProbability <= 0 || *a.MinAllowProbability > 1 || a.TimeoutMs <= 0 {
+		return false
+	}
+
+	return true
+}
+
+// LoadAPI projects only the reviewer connection and thresholds. It never opens rule files.
+func LoadAPI(home string) (API, error) {
+	f, err := openConfig(home)
+	if err != nil {
+		return API{}, err
+	}
+	defer f.Close()
+	floor := .85
+	var input struct{ API API }
+	input.API = API{Model: "gpt-6-luna", MinAllowProbability: &floor}
+	dec := json.NewDecoder(f)
+	if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF || !validAPI(input.API) {
+		return API{}, invalid
+	}
+	return input.API, nil
 }

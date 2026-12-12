@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/hook"
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
@@ -35,7 +36,7 @@ func TestHookHelper(t *testing.T) {
 	if len(os.Args) < 3 || os.Args[2] != "--" {
 		return
 	}
-	run(time.Now(), 800*time.Millisecond, func() string {
+	hook.Run(time.Now(), 800*time.Millisecond, os.Stdin, config.Load, func() string {
 		if os.Args[3] == "panic" {
 			panic("worker")
 		}
@@ -44,7 +45,7 @@ func TestHookHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func invoke(t *testing.T, home, input, want string) decision {
+func invoke(t *testing.T, home, input, want string) hook.Decision {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -67,7 +68,7 @@ func invoke(t *testing.T, home, input, want string) decision {
 	if e != nil {
 		t.Fatal(e)
 	}
-	var d decision
+	var d hook.Decision
 	if json.Unmarshal(out, &d) != nil || bytes.Count(out, []byte("\n")) != 1 || d.Decision != want || (want == "deny") != (d.Reason != "") || bytes.Contains(out, []byte(key)) || bytes.Contains(out, []byte("CANARY_")) {
 		t.Fatalf("want %s, got %s", want, out)
 	}
@@ -398,7 +399,7 @@ func TestAuditFailureOverridesAllow(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	r := evaluate(start, start.Add(time.Second), f.home, in)
+	r := hook.Evaluate(start, start.Add(time.Second), f.home, in, config.Load)
 	if r.FailureClass != reviewer.AuditFailure || r.Decision() != "deny" {
 		t.Fatal(r)
 	}
@@ -426,7 +427,7 @@ func TestLocalAndHistoryDiagnostics(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		r := evaluate(start, start.Add(time.Second), f.home, in)
+		r := hook.Evaluate(start, start.Add(time.Second), f.home, in, config.Load)
 		if r.FailureClass != tc.want || r.Decision() != "deny" || r.ValidScores != nil || r.EffectiveFloor != nil {
 			t.Fatal(r)
 		}
