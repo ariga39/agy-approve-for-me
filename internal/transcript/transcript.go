@@ -193,6 +193,11 @@ func requestText(body string) (string, error) {
 	return body, nil
 }
 
+var mentionPairs = map[rune]rune{
+	'`': '`', '\'': '\'', '"': '"', '(': ')', '[': ']', '{': '}',
+	'（': '）', '「': '」', '『': '』', '《': '》', '【': '】', '“': '”', '‘': '’',
+}
+
 // A bare mention is prose only when the whole turn is free of relay
 // attributes and closing tags. Never mix the literal and relay grammars.
 func bareMentions(body string) bool {
@@ -209,10 +214,13 @@ func bareMentions(body string) bool {
 		if !ok {
 			return false
 		}
-		r, _ := utf8.DecodeRuneInString(rest)
-		if rest != "" && !unicode.Is(unicode.Pe, r) && !unicode.Is(unicode.Pf, r) &&
-			!strings.ContainsRune("`'\",.;:!?，。；：！？、", r) {
-			return false
+		if rest == "" {
+			return true
+		}
+		before, _ := utf8.DecodeLastRuneInString(prefix)
+		after, size := utf8.DecodeRuneInString(rest)
+		if close, paired := mentionPairs[before]; !paired || close != after {
+			return strings.ContainsRune(".!?。！？", after) && strings.TrimSpace(rest[size:]) == ""
 		}
 		body = rest
 	}
