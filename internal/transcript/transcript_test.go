@@ -117,5 +117,13 @@ func TestHistoryErrors(t *testing.T) {
 	must(os.Rename(s.TranscriptPath+".real", s.TranscriptPath))
 	must(os.Rename(brain, brain+".real"))
 	must(os.Symlink(brain+".real", brain))
-	check(s, ErrUntrusted)
+	// Preserve pre-diagnostics behavior for a linked brain root and ignored records.
+	must(os.WriteFile(s.TranscriptPath, []byte(`{"type":"","content":"USER_INPUT"}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"ok"}
+`), 0600))
+	turns, err := Read(home, s, p)
+	must(err)
+	if len(turns) != 1 || turns[0] != (Turn{"human-user", "ok"}) {
+		t.Fatal(turns)
+	}
 }

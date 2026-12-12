@@ -2,9 +2,11 @@ package policy
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
@@ -137,11 +139,12 @@ func Check(home, exe string, c config.Config, in Input) Result {
 	}
 	var target string
 	pathCount := 0
-	for key, value := range call.Args {
+	// Keep the first failing path check independent of map iteration order.
+	for _, key := range slices.Sorted(maps.Keys(call.Args)) {
 		k := strings.ToLower(key)
 		if strings.HasSuffix(k, "path") || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
 			var path string
-			if json.Unmarshal(value, &path) != nil || path == "" {
+			if json.Unmarshal(call.Args[key], &path) != nil || path == "" {
 				return InvalidInput
 			}
 			if blocked(absolute(home, in.Cwd, path), structuredPath) {

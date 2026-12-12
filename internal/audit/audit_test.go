@@ -29,7 +29,8 @@ func TestTelemetry(t *testing.T) {
 		if tc.usage == nil {
 			stage = "policy"
 		}
-		r := reviewer.Result{Stage: stage, FailureClass: reviewer.ProtectedTarget}
+		r := validResult()
+		r.Stage = stage
 		if tc.usage != nil {
 			r.Usage = *tc.usage
 		}
@@ -61,13 +62,39 @@ func TestTelemetry(t *testing.T) {
 	}
 }
 
-func TestRejectUnknownCategory(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "audit.jsonl")
-	r := reviewer.Result{Stage: "review", ValidScores: &reviewer.Scores{Category: "CANARY_CATEGORY"}}
-	if err := Append(path, time.Now(), "test", r); err == nil {
-		t.Fatal("invalid category accepted")
+func validResult() reviewer.Result {
+	return reviewer.Result{Stage: "review", ToolFamily: reviewer.Other, SandboxState: reviewer.NotApplicable, SandboxSource: reviewer.None,
+		RetainedTurnBucket: "0", RetainedByteBucket: "0"}
+}
+
+func TestRejectUnknownDiagnostics(t *testing.T) {
+	const bad = "CANARY_UNAPPROVED"
+	// Decision is derived from FailureClass, so it cannot be injected through Append.
+	r := validResult()
+	if !validDiagnostics(r, r.Decision()) || validDiagnostics(r, bad) {
+		t.Fatal("incorrect decision validation")
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatal("unexpected audit file")
+	for field, mutate := range map[string]func(*reviewer.Result){
+		"stage":                 func(r *reviewer.Result) { r.Stage = bad },
+		"tool_family":           func(r *reviewer.Result) { r.ToolFamily = bad },
+		"first_failing_check":   func(r *reviewer.Result) { r.FailureClass = bad },
+		"http_status_class":     func(r *reviewer.Result) { r.HTTPStatusClass = bad },
+		"sandbox_state":         func(r *reviewer.Result) { r.SandboxState = bad },
+		"sandbox_source":        func(r *reviewer.Result) { r.SandboxSource = bad },
+		"retained_turns_bucket": func(r *reviewer.Result) { r.RetainedTurnBucket = bad },
+		"retained_bytes_bucket": func(r *reviewer.Result) { r.RetainedByteBucket = bad },
+		"reason_category":       func(r *reviewer.Result) { r.ValidScores = &reviewer.Scores{Category: bad} },
+	} {
+		t.Run(field, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.jsonl")
+			r := validResult()
+			mutate(&r)
+			if err := Append(path, time.Now(), "test", r); err != os.ErrInvalid {
+				t.Fatalf("got %v, want invalid diagnostic", err)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("unexpected audit file")
+			}
+		})
 	}
 }

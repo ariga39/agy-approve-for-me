@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
@@ -25,9 +26,31 @@ func usageMetrics(u reviewer.Usage, model string) *metrics {
 	return m
 }
 
+func oneOf[T ~string](value T, allowed ...T) bool {
+	return slices.Contains(allowed, value)
+}
+
+func validDiagnostics(r reviewer.Result, decision string) bool {
+	return oneOf(r.Stage, "policy", "history", "review") &&
+		oneOf(decision, "allow", "deny") &&
+		oneOf(r.ToolFamily, reviewer.ReadFile, reviewer.WriteFile, reviewer.EditFile, reviewer.RunCommand, reviewer.UIBuiltin, reviewer.Other) &&
+		oneOf(r.FailureClass, "", reviewer.InvalidInput, reviewer.InvalidConfig, reviewer.ProtectedTarget, reviewer.InvalidSandboxFlag,
+			reviewer.HistoryOverBudget, reviewer.HistoryInvalid, reviewer.HistoryUntrusted, reviewer.AuthorizationChanged,
+			reviewer.ReviewerTransport, reviewer.ReviewerHTTPStatus, reviewer.ReviewerDeadline, reviewer.ReviewerInvalidResponse,
+			reviewer.ReasonCategoryDenied, reviewer.ViolationVeto, reviewer.CriticalRisk, reviewer.BelowThreshold,
+			reviewer.AuditFailure, reviewer.OuterDeadline, reviewer.InternalPanic) &&
+		oneOf(r.HTTPStatusClass, "", "1xx", "2xx", "3xx", "4xx", "5xx") &&
+		oneOf(r.SandboxState, reviewer.Bypass, reviewer.Sandboxed, reviewer.Omitted, reviewer.Invalid, reviewer.NotApplicable) &&
+		oneOf(r.SandboxSource, reviewer.Explicit, reviewer.HostDefault, reviewer.None) &&
+		oneOf(r.RetainedTurnBucket, "0", "1-5", "6-20", "21-60", "61+") &&
+		oneOf(r.RetainedByteBucket, "0", "1-2k", "2k-8k", "8k-32k", "32k+") &&
+		(r.ValidScores == nil || reviewer.ValidCategory(r.ValidScores.Category))
+}
+
 // Never record arguments, response text or reasons.
 func Append(path string, start time.Time, model string, r reviewer.Result) error {
-	if r.ValidScores != nil && !reviewer.ValidCategory(r.ValidScores.Category) {
+	decision := r.Decision()
+	if !validDiagnostics(r, decision) {
 		return os.ErrInvalid
 	}
 	var m *metrics
@@ -63,7 +86,7 @@ func Append(path string, start time.Time, model string, r reviewer.Result) error
 		*metrics
 	}{
 		Time: now.UTC(), Latency: now.Sub(start).Milliseconds(),
-		Stage: r.Stage, Tool: r.ToolFamily, Decision: r.Decision(),
+		Stage: r.Stage, Tool: r.ToolFamily, Decision: decision,
 		Failure: r.FailureClass, HTTP: r.HTTPStatusClass,
 		Sandbox: r.SandboxState, Source: r.SandboxSource, Floor: r.EffectiveFloor, Scores: r.ValidScores,
 		Policy: reviewer.PolicyVersion, Prompt: reviewer.PromptVersion,

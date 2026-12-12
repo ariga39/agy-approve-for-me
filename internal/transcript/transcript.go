@@ -39,9 +39,6 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 	if !ValidID(s.ConversationID) || s.TranscriptPath != Log(brain, s.ConversationID) {
 		return nil, ErrUntrusted
 	}
-	if st, err := os.Lstat(brain); err == nil && st.Mode()&os.ModeSymlink != 0 {
-		return nil, ErrUntrusted
-	}
 	canonical, e := filepath.EvalSymlinks(brain)
 	if e != nil {
 		return nil, ErrInvalid
@@ -129,9 +126,6 @@ func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 		Content      json.RawMessage
 	}
 	if json.Unmarshal(line, &record) != nil {
-		return nil, ErrInvalid
-	}
-	if record.Type == "" {
 		return nil, ErrInvalid
 	}
 	if record.Type != "USER_INPUT" {

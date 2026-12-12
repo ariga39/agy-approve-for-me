@@ -185,3 +185,24 @@ func TestStandingPermissions(t *testing.T) {
 	in.HookEventName = "PostToolUse"
 	check("update_steps", "", InvalidInput)
 }
+
+func TestDeterministicPathFailure(t *testing.T) {
+	home := t.TempDir()
+	in := Input{HookEventName: "PreToolUse", Cwd: home}
+	bad := json.RawMessage("42")
+	protected := json.RawMessage(`".env"`)
+	for _, tc := range []struct {
+		first, second json.RawMessage
+		want          Result
+	}{
+		{bad, protected, InvalidInput},
+		{protected, bad, Deny},
+	} {
+		in.ToolCall = Call{Name: "write_file", Args: map[string]json.RawMessage{"SourceFile": tc.second, "DestinationFile": tc.first}}
+		for range 32 {
+			if got := Check(home, home+"/hook", config.Config{}, in); got != tc.want {
+				t.Fatalf("got %v want %v", got, tc.want)
+			}
+		}
+	}
+}
