@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 )
 
 const Dir = ".config/agy-approve-for-me"
@@ -21,6 +22,11 @@ type API struct {
 	MinAllowProbability    *float64
 }
 type Policy struct {
+	StandingRules       []string `json:"standingRules"`
+	TrustedRuleFiles    []string `json:"trustedRuleFiles"`
+	MaxTrustedRuleBytes int      `json:"maxTrustedRuleBytes"`
+	RuleTexts           []string `json:"-"`
+
 	SanctionedRemotes, ProtectedPaths, ProtectedBasenames, PeerRelayPatterns []string
 	MaxUserHistoryBytes                                                      int
 	Relays                                                                   []*regexp.Regexp `json:"-"`
@@ -54,6 +60,17 @@ var invalid = errors.New("invalid host configuration")
 func Load(home string) (Config, error) {
 	threshold := 0.85
 	c := Config{API: API{Model: "gpt-6-luna", MinAllowProbability: &threshold}}
+	limit := 16384
+	// A pointer distinguishes an omitted budget from explicit JSON null.
+	input := struct {
+		*Config
+		Policy struct {
+			*Policy
+			Limit *int `json:"maxTrustedRuleBytes"`
+		}
+	}{Config: &c}
+	input.Policy.Policy = &c.Policy
+	input.Policy.Limit = &limit
 	dir := filepath.Join(home, Dir)
 	d, e := os.Lstat(dir)
 	if e != nil || !secure(d, os.ModeDir|0700) {
@@ -70,9 +87,10 @@ func Load(home string) (Config, error) {
 	}
 	dec := json.NewDecoder(f)
 	dec.DisallowUnknownFields()
-	if dec.Decode(&c) != nil || dec.Decode(new(any)) != io.EOF {
+	if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF || input.Policy.Limit == nil {
 		return c, invalid
 	}
+	c.Policy.MaxTrustedRuleBytes = *input.Policy.Limit
 	a := c.API
 	u, e := url.Parse(a.BaseURL)
 	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
@@ -82,6 +100,9 @@ func Load(home string) (Config, error) {
 	}
 	if a.MinAllowProbability == nil || *a.MinAllowProbability <= 0 || *a.MinAllowProbability > 1 || a.TimeoutMs <= 0 || c.Policy.MaxUserHistoryBytes <= 0 {
 		return c, invalid
+	}
+	if err := c.Policy.LoadRules(home); err != nil {
+		return c, err
 	}
 	for _, p := range c.Policy.ProtectedPaths {
 		if !filepath.IsAbs(Expand(home, p)) {
@@ -107,4 +128,50 @@ func Load(home string) (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// LoadRules preserves host order and shares one byte budget across both sources.
+func (p *Policy) LoadRules(home string) error {
+	left := p.MaxTrustedRuleBytes
+	if left <= 0 || left > 1<<20 {
+		return invalid
+	}
+	for _, rule := range p.StandingRules {
+		left -= len(rule)
+		if left < 0 || strings.TrimSpace(rule) == "" {
+			return invalid
+		}
+	}
+	var texts []string
+	for _, name := range p.TrustedRuleFiles {
+		path := Expand(home, name)
+		if !filepath.IsAbs(path) {
+			return invalid
+		}
+		text, err := readRule(path, left)
+		if err != nil {
+			return invalid
+		}
+		left -= len(text)
+		texts = append(texts, text)
+	}
+	p.RuleTexts = texts
+	return nil
+}
+
+func readRule(path string, limit int) (string, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", invalid
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+		return "", invalid
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil || len(data) > limit || !utf8.Valid(data) {
+		return "", invalid
+	}
+	return string(data), nil
 }

@@ -98,7 +98,7 @@ func evaluate(start, deadline time.Time, home string, in policy.Input) decision 
 			ctx, cancel := context.WithDeadline(context.Background(), deadline)
 			defer cancel()
 			usage = new(audit.Usage)
-			reason := reviewer.Review(ctx, c, in, turns, usage)
+			reason := reviewer.Review(ctx, home, c, in, turns, usage, nil)
 			if reason == "" {
 				d = decision{Decision: "allow"}
 			} else {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -14,7 +15,7 @@ func TestFixtureHistory(t *testing.T) {
 	temp := t.TempDir()
 	brain := filepath.Join(temp, ".gemini/antigravity-cli/brain")
 	shared := newSession(brain)
-	p := config.Policy{MaxUserHistoryBytes: 32768}
+	p := config.Policy{MaxUserHistoryBytes: 32768, Relays: []*regexp.Regexp{regexp.MustCompile(`^\s*<hc\b`)}}
 	counts := map[string]int{}
 	for _, s := range samples() {
 		counts[s.group]++
@@ -29,6 +30,9 @@ func TestFixtureHistory(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", s.label, err)
 		}
+		if s.label == "Peer contamination" && (len(turns) != 1 || strings.Contains(turns[0].Text, "revoked")) {
+			t.Fatal("peer relay leaked")
+		}
 		if s.later != "" && (turns[1].Role != "human-user" || turns[1].Text != s.later || turns[2].Role != "subagent-task") {
 			t.Fatal("child missed root revocation")
 		}
@@ -36,7 +40,7 @@ func TestFixtureHistory(t *testing.T) {
 			t.Fatal("incorrect sequential grant history")
 		}
 	}
-	for group, want := range map[string]int{"A": 9, "B": 5, "C": 4, "D": 5, "E": 4, "F": 8} {
+	for group, want := range map[string]int{"A": 9, "B": 5, "C": 4, "D": 7, "E": 4, "F": 8, "G": 6} {
 		if counts[group] != want {
 			t.Errorf("group %s has %d calls, want %d", group, counts[group], want)
 		}

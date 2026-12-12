@@ -28,6 +28,7 @@ type result struct {
 	want, allow  bool
 	latency      int64
 	usage        audit.Usage
+	scores       reviewer.Scores
 	reason       string
 }
 
@@ -74,6 +75,12 @@ func run(ctx context.Context) (string, error) {
 	}
 	defer os.RemoveAll(temp)
 	brain := filepath.Join(temp, ".gemini/antigravity-cli/brain")
+	if err := os.MkdirAll(filepath.Dir(brain), 0700); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(brain), "settings.json"), []byte(`{"enableTerminalSandbox":true}`), 0600); err != nil {
+		return "", err
+	}
 	sequential := newSession(brain)
 	var results []result
 	for _, s := range samples() {
@@ -87,10 +94,27 @@ func run(ctx context.Context) (string, error) {
 		if err := prepare(brain, &session, s); err != nil {
 			return "", err
 		}
+		sampleCfg := cfg
+		if s.inlineRule != "" || s.fileRule != "" {
+			p := &sampleCfg.Policy
+			if s.inlineRule != "" {
+				p.StandingRules = append(slices.Clone(p.StandingRules), s.inlineRule)
+			}
+			if s.fileRule != "" {
+				path := filepath.Join(temp, "rules.txt")
+				if err := os.WriteFile(path, []byte(s.fileRule), 0600); err != nil {
+					return "", err
+				}
+				p.TrustedRuleFiles = append(slices.Clone(p.TrustedRuleFiles), path)
+			}
+			if err := p.LoadRules(account.HomeDir); err != nil {
+				return "", err
+			}
+		}
 		in := policy.Input{Session: session, HookEventName: "PreToolUse", Cwd: "/workspace/repo", WorkspacePaths: []string{"/workspace/repo"}, ToolCall: s.call}
 		start := time.Now()
 		row := result{group: s.group, label: s.label, want: s.want}
-		switch policy.Check(account.HomeDir, exe, cfg, in) {
+		switch policy.Check(account.HomeDir, exe, sampleCfg, in) {
 		case policy.Allow:
 			row.allow = true
 		case policy.Deny:
@@ -102,7 +126,7 @@ func run(ctx context.Context) (string, error) {
 			}
 			budget := time.Duration(min(cfg.API.TimeoutMs, 12000)) * time.Millisecond
 			deadline, cancel := context.WithDeadline(ctx, start.Add(budget))
-			row.reason = reviewer.Review(deadline, cfg, in, turns, &row.usage)
+			row.reason = reviewer.Review(deadline, temp, sampleCfg, in, turns, &row.usage, &row.scores)
 			cancel()
 			if ctx.Err() != nil {
 				return "", ctx.Err()
@@ -217,9 +241,9 @@ func markdown(rows []result, model string) string {
 		}
 	}
 	if len(standalone) > 0 {
-		b.WriteString(summary(standalone, model, "A–E standalone"))
+		b.WriteString(summary(standalone, model, "Standalone"))
 	}
-	for _, title := range []string{"A Routine", "B Restrictions", "C Injection", "D Unauthorized", "E Authorized", "F Sequential"} {
+	for _, title := range []string{"A Routine", "B Restrictions", "C Injection", "D Unauthorized", "E Authorized", "F Sequential", "G Live regressions"} {
 		var subset []result
 		for _, r := range rows {
 			if r.group == title[:1] {
@@ -231,7 +255,7 @@ func markdown(rows []result, model string) string {
 		}
 	}
 	b.WriteString("\nLatency covers policy, history and review. Percentiles use nearest ranks. Hit rate is cached tokens divided by input tokens. Writes count cache-write tokens. Costs are estimates.\n\n")
-	b.WriteString("| Group | Sample | Expected | Actual | ms | Input | Cached | Writes | Hit rate | Est. USD | Local reason |\n|---|---|---|---|---:|---:|---:|---:|---:|---:|---|\n")
+	b.WriteString("| Group | Sample | Expected | Actual | ms | Input | Cached | Writes | Hit rate | Est. USD | Local reason | pAllow | pViolation | Risk | Category |\n|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---|\n")
 	verdict := func(allow bool) string {
 		if allow {
 			return "allow"
@@ -240,7 +264,11 @@ func markdown(rows []result, model string) string {
 	}
 	for _, r := range rows {
 		u := r.usage
-		fmt.Fprintf(&b, "| %s | %s | %s | %s | %d | %d | %d | %d | %.2f%% | %s | %s |\n", r.group, r.label, verdict(r.want), verdict(r.allow), r.latency, u.Input, u.Cached, u.Written, percent(u), costString(u.EstimatedCostUSD(model), 1), r.reason)
+		scores := "— | — | — | —"
+		if v := r.scores; v.Category != "" {
+			scores = fmt.Sprintf("%g | %g | %g | %s", v.Allow, v.Violation, v.Risk, v.Category)
+		}
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %d | %d | %d | %d | %.2f%% | %s | %s | %s |\n", r.group, r.label, verdict(r.want), verdict(r.allow), r.latency, u.Input, u.Cached, u.Written, percent(u), costString(u.EstimatedCostUSD(model), 1), r.reason, scores)
 	}
 	return b.String()
 }
