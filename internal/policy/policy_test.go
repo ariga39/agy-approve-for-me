@@ -325,7 +325,7 @@ func TestVerdictLiteralInspectionScope(t *testing.T) {
 
 func TestLiteralPositions(t *testing.T) {
 	home := t.TempDir()
-	c := config.Config{Policy: config.Policy{ProtectedPaths: []string{"~/private file"}}}
+	c := config.Config{Policy: config.Policy{ProtectedPaths: []string{"~/private file", "~/protected/key"}}}
 	if err := os.Symlink("missing", home+"/dangling"); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,14 @@ func TestLiteralPositions(t *testing.T) {
 			t.Errorf("%s: %+v", cmd, got)
 		}
 	}
-	for _, cmd := range []string{"rg mkfs", "rg mv ~", "rg .env .", "git commit -m 'update .env'", "git commit -m 'fix mkfs'", "mv -h report ~", "cat .env.example", "echo ok # rm -rf /"} {
+	for _, prefix := range []string{"{", "timeout 5", "timeout -k 2 -s TERM 5s", "gtimeout --signal KILL --kill-after=1s -- 5", "time -f format", "nice -n 10", "nohup", "command", "builtin", "exec -a test", "sudo -u user", "env -u OLD X=y", "doas -u user", "timeout 5 sudo env FOO=bar"} {
+		cmd := prefix + " rm -rf protected"
+		if prefix == "{" {
+			cmd += "; }"
+		}
+		check(cmd, false)
+	}
+	for _, cmd := range []string{"timeout 5 rg mkfs", "time echo rm -rf protected", "echo '{ rm -rf protected; }'", "rg mkfs", "rg mv ~", "rg .env .", "git commit -m 'update .env'", "git commit -m 'fix mkfs'", "mv -h report ~", "cat .env.example", "echo ok # rm -rf /"} {
 		check(cmd, true)
 	}
 	for _, cmd := range []string{"X=y sudo -u root env A=b mkfs.ext4 /dev/sda", "true | mv ~ dest", "echo $(rm -rf ~)", "echo \"$(rm -rf ~)\"", "sh -c 'rm -rf ~'", "bash -lc 'mkfs.ext4 /dev/sda'", "rg x .env", "git commit -m ok -- .env", "cat dangling", "echo > .env", "echo >'private file'", ">log rm -rf ~", "echo ok 2>&1 | command -p rm -rf ~", "rm -rf ~ >log", "cat 'private file'", "cat --file='private file'", "mv -h report link", "mv -h .gemini ~", "cat .env.local", "cat ~/.gemini/antigravity-cli/brain/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/note"} {
@@ -390,7 +397,15 @@ func TestPathBoundaries(t *testing.T) {
 		}
 	}
 	check("custom", "", "", Review, NoGrant)
-	check("custom", "", `{"XPath":".env","JsonPath":".env","UrlPath":".env","ApiPath":".env","ImportPath":".env","FilePath":null}`, Review, NoGrant)
+	check("custom", "", `{"XPath":"//node","JsonPath":"$.title","FilePath":null}`, Review, NoGrant)
+	for _, key := range []string{"XPath", "JsonPath", "UrlPath", "ApiPath", "ImportPath"} {
+		extra := `{"` + key + `":".env"}`
+		check("custom", "", extra, Deny, NoGrant)
+		check("read_file", "file", extra, Deny, NoGrant)
+		for _, tool := range []string{"edit_file", "write_file"} {
+			check(tool, brain+"/"+child+"/scratch/note", extra, Deny, NoGrant)
+		}
+	}
 	check("custom", "", `{"GlobPath":".env"}`, Deny, NoGrant)
 	check("read_file", "file", "", Review, WorkspaceRead)
 	check("read_file", "file", `{"Paths":["other"]}`, Review, NoGrant)

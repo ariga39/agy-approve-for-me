@@ -185,10 +185,8 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 	// Keep the first failing path check independent of map iteration order.
 	for _, key := range slices.Sorted(maps.Keys(call.Args)) {
 		k := strings.ToLower(key)
-		switch k {
-		case "xpath", "jsonpath", "urlpath", "apipath", "importpath":
-			continue
-		}
+		// A suffix alone cannot establish a non-filesystem field. Check
+		// every possible target before granting or redacting a file call.
 		if !fileTool && string(call.Args[key]) == "null" {
 			continue
 		}

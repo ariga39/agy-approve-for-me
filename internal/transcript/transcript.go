@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
-	"unicode/utf8"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/evidence"
@@ -161,7 +160,8 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) 
 }
 
 var relayOpen = regexp.MustCompile(`^<hc(?:\s+[A-Za-z_][A-Za-z0-9_.:-]*="[^"<>]*")*>`)
-var relayMarker = regexp.MustCompile(`</?hc\b`)
+var relayMarker = regexp.MustCompile(`</?hc`)
+var ambiguousEnvelope = regexp.MustCompile(`(?m)(?:^[^\S\n]*<|</)(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b`)
 
 var envelopeMarker = regexp.MustCompile(`</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b`)
 var trailerOpen = regexp.MustCompile(`^<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)
@@ -188,14 +188,41 @@ func requestText(body string) (string, error) {
 		}
 		body = strings.TrimSpace(request)
 	}
-	// Inline opening tags can be prose. A leading envelope or unmatched
-	// closing delimiter cannot be attributed to a human safely.
-	for _, tag := range envelopeMarker.FindAllStringIndex(body, -1) {
-		if tag[0] == 0 || strings.HasPrefix(body[tag[0]:], "</") {
+	return body, nil
+}
+
+// Remove only complete relay spans. A second opener before the close or
+// a stray close after it makes the boundary of peer text ambiguous.
+func stripRelays(body string) (string, error) {
+	var human strings.Builder
+	for {
+		loc := relayMarker.FindStringIndex(body)
+		if loc == nil {
+			break
+		}
+		prefix := body[:loc[0]]
+		body = body[loc[0]:]
+		open := relayOpen.FindString(body)
+		inner, rest, closed := strings.Cut(body[len(open):], "</hc>")
+		if !closed && human.Len() == 0 && strings.TrimSpace(prefix[strings.LastIndexByte(prefix, '\n')+1:]) != "" && open == "<hc>" && !relayMarker.MatchString(inner) {
+			// An isolated literal tag in human prose, e.g. "describe <hc>".
+			body = prefix + body
+			break
+		}
+		if open == "" || !closed || relayMarker.MatchString(inner) {
 			return "", ErrInvalid
 		}
+		human.WriteString(strings.TrimRight(prefix, " \t"))
+		human.WriteByte(' ')
+		body = strings.TrimLeft(rest, " \t")
 	}
-	return body, nil
+	human.WriteString(body)
+	text := strings.TrimSpace(human.String())
+	// Removing a leading relay may expose a trailer at the start of a line.
+	if ambiguousEnvelope.MatchString(text) {
+		return "", ErrInvalid
+	}
+	return text, nil
 }
 
 func contentText(raw json.RawMessage) (string, error) {
@@ -223,31 +250,29 @@ func contentText(raw json.RawMessage) (string, error) {
 
 func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	line = bytes.TrimSpace(line)
-	if len(line) == 0 || line[0] != '{' || !utf8.Valid(line) {
+	if len(line) == 0 || line[0] != '{' || strictjson.CheckFields(line, strictjson.Fields{"type": {}}) != nil {
 		return nil, ErrInvalid
 	}
+	var header struct{ Type string }
+	if json.Unmarshal(line, &header) != nil || header.Type == "" {
+		return nil, ErrInvalid
+	}
+	if header.Type != "USER_INPUT" {
+		return nil, nil
+	}
+
 	var record struct {
-		Source, Type string
-		Content      json.RawMessage
+		Source  string
+		Content json.RawMessage
 	}
-	if json.Unmarshal(line, &record) != nil || record.Type == "" {
-		return nil, ErrInvalid
-	}
-	// Even a duplicate type that overwrote USER_INPUT must not hide a turn.
-	if record.Type != "USER_INPUT" && !bytes.Contains(line, []byte("USER_INPUT")) && !bytes.Contains(line, []byte(`\u`)) {
-		return nil, nil
-	}
-	if strictjson.CheckFields(line, strictjson.Fields{"type": {}, "source": {}, "content": {"type": {}, "text": {}}}) != nil {
-		return nil, ErrInvalid
-	}
-	if record.Type != "USER_INPUT" {
-		return nil, nil
-	}
-	if record.Source == "" {
+	if strictjson.CheckFields(line, strictjson.Fields{"source": {}, "content": {}}) != nil || json.Unmarshal(line, &record) != nil || record.Source == "" {
 		return nil, ErrInvalid
 	}
 	if record.Source != "USER_EXPLICIT" {
 		return nil, nil
+	}
+	if strictjson.CheckFields(record.Content, strictjson.Fields{"type": {}, "text": {}}) != nil {
+		return nil, ErrInvalid
 	}
 	body, err := contentText(record.Content)
 	if err != nil {
@@ -257,22 +282,9 @@ func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if body == "" {
-		return nil, nil
-	}
-	if strings.HasPrefix(body, "</hc") {
-		return nil, ErrInvalid
-	}
-	if strings.HasPrefix(body, "<hc") {
-		for body != "" {
-			opening := relayOpen.FindString(body)
-			inner, rest, closed := strings.Cut(body[len(opening):], "</hc>")
-			if opening == "" || !closed || relayMarker.MatchString(inner) {
-				return nil, ErrInvalid
-			}
-			body = strings.TrimSpace(rest)
-		}
-		return nil, nil
+	body, err = stripRelays(body)
+	if err != nil || body == "" {
+		return nil, err
 	}
 	for _, pattern := range p.Relays {
 		if match := pattern.FindStringIndex(body); match != nil {

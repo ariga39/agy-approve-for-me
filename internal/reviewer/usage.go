@@ -127,7 +127,8 @@ func price(api config.API, raw json.RawMessage) Accounting {
 	var a Accounting
 	if billing.Cost != nil {
 		if json.Unmarshal(billing.Cost, &a.ReportedUSD) != nil || a.ReportedUSD == nil || *a.ReportedUSD < 0 {
-			return unknownUsage
+			a.ReportedUSD = nil
+			a.CostUnknown = true
 		}
 	}
 
@@ -160,7 +161,7 @@ func price(api config.API, raw json.RawMessage) Accounting {
 		a.UsageIncomplete = true
 		return a
 	}
-	if a.ReportedUSD == nil {
+	if a.ReportedUSD == nil && !a.CostUnknown {
 		cost, ok := estimate(provider, api.Model, a.Usage)
 		if ok {
 			a.EstimatedUSD = &cost

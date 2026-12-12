@@ -108,7 +108,9 @@ var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*=`)
 var wrapperValues = map[string][]string{
 	"sudo": {"-u", "-g", "-h", "-p", "-C", "--user", "--group"},
 	"env":  {"-u", "--unset", "-C", "--chdir"},
-	"doas": {"-u"}, "xargs": {"-I", "-n", "-P"}, "nice": {"-n"}, "exec": {"-a"},
+	"doas": {"-u"}, "xargs": {"-I", "-n", "-P"}, "nice": {"-n", "--adjustment"}, "exec": {"-a"},
+	"time":    {"-f", "--format", "-o", "--output"},
+	"timeout": {"-k", "--kill-after", "-s", "--signal"},
 }
 
 // Find the executable after literal assignments and command wrappers.
@@ -120,8 +122,11 @@ func commandIndex(words []string) int {
 			continue
 		}
 		wrapper := filepath.Base(words[i])
+		if wrapper == "gtimeout" {
+			wrapper = "timeout"
+		}
 		switch wrapper {
-		case "sudo", "env", "command", "exec", "nohup", "time", "doas", "nice", "xargs", "builtin", "if", "then", "else", "do", "while", "!":
+		case "{", "timeout", "sudo", "env", "command", "exec", "nohup", "time", "doas", "nice", "xargs", "builtin", "if", "then", "else", "do", "while", "!":
 			i++
 			for i < len(words) && strings.HasPrefix(words[i], "-") {
 				opt := words[i]
@@ -133,6 +138,9 @@ func commandIndex(words []string) int {
 					i++
 				}
 			}
+			if wrapper == "timeout" && i < len(words) {
+				i++
+			} // duration
 		default:
 			return i
 		}

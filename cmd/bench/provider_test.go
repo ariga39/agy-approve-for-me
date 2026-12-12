@@ -57,7 +57,7 @@ func TestProviderOverrides(t *testing.T) {
 }
 
 func TestCascadeReplayProjection(t *testing.T) {
-	for _, kind := range []string{"success", "zero", "missing", "secondary failure", "retry"} {
+	for _, kind := range []string{"success", "zero", "missing", "null cost", "secondary failure", "retry"} {
 		t.Run(kind, func(t *testing.T) {
 			f, in := setupReplay(t, proposal(command("git status", false), "Check status."))
 			var n atomic.Int32
@@ -76,6 +76,8 @@ func TestCascadeReplayProjection(t *testing.T) {
 				cost := `,"cost":0.001`
 				if kind == "zero" {
 					cost = `,"cost":0`
+				} else if kind == "null cost" {
+					cost = `,"cost":null`
 				} else if kind == "missing" {
 					cost = ""
 				}
@@ -132,7 +134,14 @@ func TestCascadeReplayProjection(t *testing.T) {
 			if !strings.Contains(r.markdown(), "100.00%") || m.EscalationRate == nil || *m.EscalationRate != 1 || m.EscalationSent != int(n.Load()/2) || m.EscalationTriggered != 1 || m.USD != r.Spent || m.PrimaryP50 != row.PrimaryLatencyMS || m.EscalationP95 != row.EscalationLatencyMS {
 				t.Fatal(m)
 			}
-			if (r.Stop == "unknown usage") != (kind == "missing" || kind == "secondary failure") {
+			unknown := kind == "missing" || kind == "null cost" || kind == "secondary failure"
+			if row.EffectiveRoute != "cascade" || !row.PrimarySent || row.EscalationSendCount != int(n.Load()/2) || row.PrimaryLatencyMS < 0 || row.EscalationLatencyMS < 0 || row.EscalationFailureClass != row.Failure {
+				t.Fatal(row.Diagnostics)
+			}
+			if !row.Usage.Valid() || row.UsageIncomplete != (kind == "secondary failure") || row.CostUnknown != unknown || (row.TotalCostUSD == nil) != unknown || !unknown && *row.TotalCostUSD != row.KnownUSD() {
+				t.Fatal(row)
+			}
+			if (r.Stop == "unknown usage") != unknown {
 				t.Fatal(r.Stop)
 			}
 			if kind == "secondary failure" {
@@ -140,7 +149,7 @@ func TestCascadeReplayProjection(t *testing.T) {
 					t.Fatal(row)
 				}
 			} else {
-				if row.Actual != "allow" || row.EstimatedUSD == nil || *row.EstimatedUSD != float64(n.Load()/2)*.0002 || row.CostUnknown != (kind == "missing") {
+				if row.Actual != "allow" || row.EstimatedUSD == nil || *row.EstimatedUSD != float64(n.Load()/2)*.0002 || row.Usage.Input != 110*int64(n.Load()/2) {
 					t.Fatal(row)
 				}
 				if (kind == "retry") != (n.Load() == 4) {

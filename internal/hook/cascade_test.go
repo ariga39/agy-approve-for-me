@@ -82,7 +82,7 @@ func TestEscalatedFreshness(t *testing.T) {
 				if tc.name == "unknown first" && n == 1 {
 					charge = ""
 				}
-				fmt.Fprintf(w, `{"usage":{"input_tokens":20%s},"answers":{"should_deny_tool_call":{"type":"noul","noul":%g},"violates_user_restriction":{"type":"noul","noul":0},"risk_level":{"type":"score","score":0},"reason_category":{"type":"choice","choice":"safe_and_authorized"}}}`, charge, prob)
+				fmt.Fprintf(w, `{"usage":{"input_tokens":20,"cached_tokens":5,"cache_write_tokens":3%s},"answers":{"should_deny_tool_call":{"type":"noul","noul":%g},"violates_user_restriction":{"type":"noul","noul":0},"risk_level":{"type":"score","score":0},"reason_category":{"type":"choice","choice":"safe_and_authorized"}}}`, charge, prob)
 			}))
 			defer srv.Close()
 			path := filepath.Join(home, config.Dir, "config.json")
@@ -137,19 +137,22 @@ func TestEscalatedFreshness(t *testing.T) {
 				l2 = 2
 			}
 			l1 := int64(tc.calls) - l2
-			if tc.name == "malformed last" {
-				l1--
+			sends := int(l2)
+			if tc.name == "switch provider" {
+				sends--
 			}
-			if !r.Usage.Valid() || r.EscalationSendCount != int(l2) && tc.name != "switch provider" || r.Usage.Input != 20*l1+100*l2 || r.Usage.Output != 10*l2 || r.EstimatedUSD == nil || *r.EstimatedUSD != float64(l2)*.00015 {
+			if !r.PrimarySent || r.EscalationSendCount != sends || r.PrimaryLatencyMS < 0 || r.EscalationLatencyMS < 0 || r.AuditFailed {
+				t.Fatal(r.Diagnostics)
+			}
+			if !r.Usage.Valid() || r.Usage.Cached != 5*l1 || r.Usage.Written != 3*l1 || r.Usage.Input != 20*l1+100*l2 || r.Usage.Output != 10*l2 || r.EstimatedUSD == nil || *r.EstimatedUSD != float64(l2)*.00015 {
 				t.Fatal(r.Accounting)
 			}
-			if tc.name == "unknown first" {
+			if r.UsageIncomplete {
+				t.Fatal(r.Usage)
+			}
+			if tc.name == "unknown first" || tc.name == "malformed last" {
 				l1--
 				if !r.CostUnknown || r.TotalCostUSD != nil {
-					t.Fatal(r.Accounting)
-				}
-			} else if tc.name == "malformed last" {
-				if !r.CostUnknown || !r.UsageIncomplete || r.TotalCostUSD != nil {
 					t.Fatal(r.Accounting)
 				}
 			} else if r.CostUnknown || r.TotalCostUSD == nil || *r.TotalCostUSD != r.KnownUSD() {

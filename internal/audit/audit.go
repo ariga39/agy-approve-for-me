@@ -66,6 +66,11 @@ func Append(path string, start time.Time, r reviewer.Result) error {
 	if r.Stage == "review" || r.Usage != (reviewer.Usage{}) || r.EscalationSent {
 		m = usageMetrics(r.Usage)
 	}
+	// Do not validate a lexical parent and then let a symlink followed
+	// by ".." select a different directory at open time.
+	if filepath.Clean(path) != path {
+		return os.ErrInvalid
+	}
 	if err := ensureParent(filepath.Dir(path)); err != nil {
 		return err
 	}

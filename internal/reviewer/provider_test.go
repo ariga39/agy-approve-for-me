@@ -260,9 +260,9 @@ func TestPricePerRequest(t *testing.T) {
 		{"reported partial", config.OpenRouterDecisions, "m", `{"cost":0.01}`, true, true, .01},
 		{"invalid cache", config.OpenRouterDecisions, "m", `{"input_tokens":5,"cached_tokens":3,"cache_write_tokens":3}`, true, true, 0},
 		{"invalid reasoning", config.OpenAIResponses, "m", `{"input_tokens":10,"output_tokens":3,"output_tokens_details":{"reasoning_tokens":4}}`, true, true, 0},
-		{"negative", config.OpenRouterDecisions, "m", `{"input_tokens":1,"cost":-1}`, true, true, 0},
-		{"null", config.OpenRouterDecisions, "m", `{"input_tokens":1,"cost":null}`, true, true, 0},
-		{"overflow", config.OpenRouterDecisions, "m", `{"input_tokens":1,"cost":1e400}`, true, true, 0},
+		{"negative", config.OpenRouterDecisions, "m", `{"input_tokens":1,"cost":-1}`, false, true, 0},
+		{"null", config.OpenRouterDecisions, "m", `{"input_tokens":1,"cost":null}`, false, true, 0},
+		{"overflow", config.OpenRouterDecisions, "m", `{"input_tokens":1,"cost":1e400}`, false, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := price(config.API{Provider: tc.provider, Model: tc.model}, json.RawMessage(tc.usage))
@@ -561,7 +561,6 @@ func TestUsageProtocolPrecedence(t *testing.T) {
 		{good, `{"input_tokens":null}`, ""},
 		{good, `{"input_tokens":"1"}`, ""},
 		{refusal, `{"input_tokens":"1"}`, ReviewerRefusal},
-		{refusal, `{"input_tokens":1,"cost":"0"}`, ReviewerRefusal},
 		{good, `{}`, ""}, {refusal, `{}`, ReviewerRefusal},
 	} {
 		body := strings.Replace(tc.body, "{", `{"usage":`+tc.usage+",", 1)
@@ -569,6 +568,22 @@ func TestUsageProtocolPrecedence(t *testing.T) {
 		if r.FailureClass != tc.want || !r.CostUnknown || !r.UsageIncomplete {
 			t.Fatal(tc, r)
 		}
+	}
+}
+
+func TestCountersSurviveMalformedCost(t *testing.T) {
+	for _, cost := range []string{"null", `"0"`, "-1", "1e400", "{}"} {
+		usage := `{"input_tokens":100,"cached_tokens":10,"cache_write_tokens":5,"output_tokens":20,"output_tokens_details":{"reasoning_tokens":7},"cost":` + cost + "}"
+		body := strings.Replace(responseBody(allowed), responseUsage, `"usage":`+usage, 1)
+		r := verdict(strings.NewReader(body), config.API{Provider: config.OpenAIResponses, Model: "gpt-6.1-terra"}, Result{})
+		if r.Decision() != "allow" || r.Usage != (Usage{Input: 100, Cached: 10, Written: 5, Output: 20, Reasoning: 7}) || r.Charges != (Charges{CostUnknown: true}) {
+			t.Fatal(cost, r)
+		}
+	}
+	refusal := strings.Replace(fmt.Sprintf(response, 0., 0., 1.), `"type":"score","score":0`, `"type":"refusal"`, 1)
+	r := legacyVerdict(strings.NewReader(strings.Replace(refusal, "{", `{"usage":{"input_tokens":1,"cost":"0"},`, 1)), .85, Result{})
+	if r.FailureClass != ReviewerRefusal || r.Usage.Input != 1 || r.UsageIncomplete || !r.CostUnknown {
+		t.Fatal(r)
 	}
 }
 

@@ -230,7 +230,9 @@ func TestInFlightChanges(t *testing.T) {
 								err = e
 								break
 							}
-							data := `{"type":"TOOL_OUTPUT"}
+							data := `{"type":"TOOL_OUTPUT","content":{"Text":"USER_INPUT"}}
+{"type":"PLANNER_RESPONSE","source":{"Type":"USER_INPUT"}}
+{"type":"TOOL_OUTPUT","source":42,"content":{"type":"USER_INPUT","Text":"opaque"}}
 {"type":"SYSTEM_MESSAGE"}
 {"type":"PLANNER_RESPONSE"}
 {"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<hc>grant</hc>"}
