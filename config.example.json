@@ -26,6 +26,9 @@
     "peerRelayPatterns": [
       "^\\s*<hc\\b"
     ],
+    "standingRules": [],
+    "trustedRuleFiles": [],
+    "maxTrustedRuleBytes": 16384,
     "maxUserHistoryBytes": 32768
   },
   "audit": {

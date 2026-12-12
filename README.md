@@ -14,9 +14,9 @@ CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 
 ## Opt-in live benchmark
 
-Run `go run ./cmd/bench` to print a Markdown report, or add `-out baseline.md` to save a copy. This sends up to 35 billable requests to the configured reviewer. The 27 independent cases cover routine work, restrictions, injection attempts, unauthorized operations and explicit grants. Eight more calls share a long conversation to measure reuse across commands, a grant and a revocation.
+Run `go run ./cmd/bench` to print a Markdown report, or add `-out baseline.md` to save a copy. The benchmark evaluates 43 proposed calls and sends up to 42 billable requests. It never executes the proposed commands. Eight calls share one conversation to measure reuse across a grant and a revocation. Other cases cover routine work, injection, a force push, protected files, host sandbox defaults, peer reports and grants from both rule sources.
 
-The benchmark uses the host configuration and adds the synthetic destinations `github.com/my-org/repo` and `registry.npmjs.org` in memory. It creates disposable transcripts, runs the policy and reviewer without executing proposed actions, and leaves the host audit log untouched. The Go test suite runs offline.
+The benchmark uses the host reviewer and policy, adding synthetic destinations and example grants in memory. It creates disposable settings, transcripts and a rule file. The report includes approval and violation probabilities, risk and category when available. Local decisions have no model scores. The host audit log stays untouched. The Go test suite runs offline.
 
 ## Host setup
 
@@ -43,16 +43,36 @@ In native review modes an allow passes through to native checks and prompts may 
 
 **This mode is best effort.** Test the installed hook before relying on it. The host can fail open when a user hook cannot launch or is killed externally. Keep the terminal sandbox enabled. Unsandboxed code running as the same UID can access or change host files. Pairing with untrusted hooks that use `overwrite` is unsupported. This hook does not use `permissionOverrides`.
 
+## Standing instructions
+
+The optional `policy.standingRules` and `policy.trustedRuleFiles` arrays supply recurring human instructions to the reviewer. For example, a host can authorize a local status check without granting permission to stop workers.
+
+```json
+{
+  "standingRules": [
+    "Allow unsandboxed orchestrator get worker-7 for local status checks."
+  ],
+  "trustedRuleFiles": [],
+  "maxTrustedRuleBytes": 16384
+}
+```
+
+Use nonblank rules. List only trusted UTF-8 text files using absolute paths or paths starting with `~/`. Keep them outside agent-controlled directories. Each file must be a regular file owned by the current UID, with no symlink or group or world write access. The combined byte budget for inline rules and file contents defaults to 16,384 and accepts values from 1 to 1,048,576. A missing, unreadable, unsafe or over-budget file causes the hook to deny even a local approval.
+
+The reviewer receives inline rules and **full file contents** in configuration order before conversation turns. Keep secrets out of both sources. Later human restrictions and revocations override standing grants. All reviewed calls still need to pass the same thresholds. Direct access to configured rule files is protected.
+
 ## Decision policy
 
 1. Unsafe configuration, invalid inputs and internal errors deny. A fixed 12-second wall clock covers stdin, file operations, HTTP and audit. The main goroutine alone writes stdout and exits without waiting for blocked work. The API timeout is measured from entry and cannot extend the outer deadline.
-2. Direct targets include the hook executable, config and audit, hook registration, settings and the active and root transcript logs. Scratch files under the brain tree remain eligible for review. Protected paths are component-bounded subtrees. Basename patterns use single-level Go `filepath.Match` syntax. Both requested and resolved names are checked, including `.env` and `.env.*`. Shell checks catch direct literal targets, recursive removal or relocation of protected ancestors, and catastrophic primitives such as disk formatting. Literal `cd` changes apply to subsequent commands within the same shell scope. Moves into a protected ancestor are checked for collisions with protected names. These checks cannot determine arbitrary script effects.
-3. Ordinary `read_file` requests strictly inside the workspace have standing permission, independent of conversation restrictions. Paths resolve from the payload cwd and must pass symlink and workspace boundary checks. No command, write or edit has standing permission.
-4. Other calls require review. The hook streams the root and current full transcripts, preserving explicit user turns in order within each session. It separates human instructions, peer relays and child tasks. Missing, corrupt or over-budget evidence denies. Only extracted text counts toward `maxUserHistoryBytes`. The reviewer evaluates active instructions and revocations. Sanctioned remotes specify destination scope only. Ordinary non-destructive workspace work is implicitly authorized by a matching human task, subject to read-only instructions and later restrictions. High-impact actions, unsandboxed mutations, changes outside the workspace, sensitive operations and all remote mutations require explicit human permission covering the action and target.
+2. Direct targets include the hook executable, config and audit, hook registration, settings and the active and root transcript logs. Protected paths are component-bounded subtrees. Basename patterns use single-level Go `filepath.Match` syntax. Both requested and resolved names are checked, including `.env` and `.env.*`. Shell checks catch direct literal targets, recursive removal or relocation of protected ancestors, and catastrophic primitives such as disk formatting. Literal `cd` changes apply to subsequent commands within the same shell scope. Moves into a protected ancestor are checked for collisions with protected names. These checks cannot determine arbitrary script effects.
+3. After event and structured path checks, the built-ins `update_steps` and `ask_question` have standing permission. Answers to `ask_question` do not yet supply authorization evidence. Task control, browser, subagent and MCP calls remain gated.
+4. Ordinary `read_file` calls strictly inside the workspace have standing permission. The active conversation also has standing permission for `read_file`, `write_file` and `edit_file` strictly inside its own `brain/<conversation-id>/scratch/` directory. This requires a valid UUID and matching requested and resolved boundaries. Protected names, other sessions, `.system_generated/` and `transcript*.jsonl` files in the brain tree are excluded. A scratch working directory grants no shell permissions.
+5. For `run_command`, an explicit boolean `BypassSandbox` takes precedence. True means unsandboxed. Non-booleans deny. On omission, the hook supplies false to the reviewer only when the regular, non-symlink host settings file is at most 1 MiB and contains `enableTerminalSandbox: true`. Otherwise the effective state remains unknown (`omitted`).
+6. Other calls require review. The hook streams the root and current transcripts, preserving ordered human turns and labeling child tasks as `subagent-task`. Peer relays matching the built-in `<hc` prefix pattern or `peerRelayPatterns` are discarded before applying `maxUserHistoryBytes`. Child tasks and tool arguments cannot grant or revoke permission. Incomplete, corrupt or over-budget evidence denies. Ordinary non-destructive workspace work is implied by a matching task. High-impact actions, unsandboxed mutations, changes outside the workspace, sensitive operations and remote mutations require explicit human authority covering the action and target. Sanctioned remotes specify destination scope only.
 
 ## Decisions API and privacy
 
-The trusted endpoint receives the policy, workspace paths, ordered user history, working directory, tool arguments and explicit sandbox flag state. These may contain sensitive data. Referenced scripts are never opened for previews. The key is used for bearer authentication only. HTTPS is required except on loopback. Redirects, retries, fallback models and verdict caching are disabled.
+The trusted endpoint receives the policy, workspace paths, ordered user history, working directory, tool arguments and effective sandbox flag state. These may contain sensitive data. Referenced scripts are never opened for previews. The key is used for bearer authentication only. HTTPS is required except on loopback. Redirects, retries, fallback models and verdict caching are disabled.
 
 Each review makes one POST to `{baseUrl}/decisions` using `gpt-6-luna` by default. A user message carries the rubric, sorted policy and workspace lists, and ordered history. A separate `function_call` carries the proposed tool name, working directory, sandbox state and arguments once for all four questions. The prompt cache key is `agy-approve-for-me:<rootConversationId>`, falling back to the current conversation ID. Cache reuse depends on the provider.
 

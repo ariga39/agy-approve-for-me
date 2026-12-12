@@ -123,3 +123,65 @@ func TestPaths(t *testing.T) {
 	}
 
 }
+
+func TestStandingPermissions(t *testing.T) {
+	home := t.TempDir()
+	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
+	const id = "11111111-1111-1111-1111-111111111111"
+	sibling := brain + "/22222222-2222-2222-2222-222222222222/scratch"
+	scratch := brain + "/" + id + "/scratch"
+	must := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, dir := range []string{scratch, sibling, home + "/work"} {
+		must(os.MkdirAll(dir, 0700))
+	}
+	for _, file := range []string{scratch + "/note", scratch + "/.env", sibling + "/note", home + "/work/note"} {
+		must(os.WriteFile(file, nil, 0600))
+	}
+	must(os.Symlink(home+"/work", scratch+"/escape"))
+	must(os.Symlink(scratch+"/.env", scratch+"/alias"))
+	must(os.Symlink(scratch+"/note", scratch+"/alias.pem"))
+	must(os.Symlink(scratch, home+"/alias"))
+	in := Input{Session: transcript.Session{ConversationID: id}, HookEventName: "PreToolUse", Cwd: scratch, WorkspacePaths: []string{home}}
+	c := config.Config{Policy: config.Policy{ProtectedBasenames: []string{"*.pem"}, ProtectedPaths: []string{scratch + "/private"}, TrustedRuleFiles: []string{scratch + "/rules"}}}
+	check := func(tool, path string, want Result) {
+		t.Helper()
+		args := map[string]json.RawMessage{}
+		if path != "" {
+			args["Path"], _ = json.Marshal(path)
+		}
+		if tool == "run_command" {
+			args["CommandLine"] = json.RawMessage(`"pwd"`)
+		}
+		in.ToolCall = Call{Name: tool, Args: args}
+		if got := Check(home, home+"/bin/hook", c, in); got != want {
+			t.Errorf("%s %s got %v want %v", tool, path, got, want)
+		}
+	}
+	for _, name := range []string{"ask_question", "update_steps"} {
+		check(name, "", Allow)
+		check(name, ".env", Deny)
+	}
+	for _, name := range []string{"unknown", "mcp__test__update_steps", "mcp__ask_question", "browser", "web_search", "spawn_subagent", "cancel_task", "run_command"} {
+		check(name, "", Review)
+	}
+	for _, name := range []string{"read_file", "write_file", "edit_file"} {
+		check(name, "note", Allow)
+		for _, path := range []string{sibling + "/note", ".env", "alias", "alias.pem", "key.pem", "private/data", "rules", ".system_generated/log", "transcript_full.jsonl", "sub/transcript.jsonl"} {
+			check(name, path, Deny)
+		}
+		for _, path := range []string{scratch, home + "/alias/note", "escape/note", "../outside", "../scratch/note", "escape/new"} {
+			check(name, path, Review)
+		}
+	}
+	check("write_file", "new/sub/note", Allow)
+	check("edit_file", home+"/work/note", Review)
+	in.ConversationID = "../bad"
+	check("write_file", "note", Review)
+	in.HookEventName = "PostToolUse"
+	check("update_steps", "", Deny)
+}

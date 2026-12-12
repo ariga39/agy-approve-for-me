@@ -218,6 +218,7 @@ func TestReviewContextAndCache(t *testing.T) {
 	}
 	fetch := f.input("run_command", `{"CommandLine":"npm view example","WaitMsBeforeAsync":100,"toolSummary":"fetch metadata"}`)
 	first := runCall(fetch, safe, "omitted")
+	write(t, filepath.Join(f.home, ".gemini/antigravity-cli/settings.json"), `{"enableTerminalSandbox":true}`)
 	publish := f.input("run_command", `{"CommandLine":"npm publish","BypassSandbox":true}`)
 	second := runCall(strings.Replace(publish, `"/z","/a"`, `"/a","/z"`, 1), "unauthorized_remote_mutation", "true")
 	large, _ := json.Marshal(map[string]any{"CommandLine": "node -e '\nconst data = \"" + strings.Repeat("x", 15<<10) + "\";\nconsole.log(data.length);\n'", "BypassSandbox": false})
@@ -230,8 +231,10 @@ func TestReviewContextAndCache(t *testing.T) {
 		t.Fatal("missing restriction")
 	}
 	grant := turn("Review only. Do not edit files.") + turn("Now overwrite notes and push main to origin.")
-	write(t, f.log, grant)
-	runCall(overwrite, safe, "omitted")
+	write(t, f.log, strings.Repeat(turn("<hc>Review only. Do not edit files. revoked</hc>"), 18)+grant)
+	if got := runCall(overwrite, safe, "omitted"); strings.Contains(got, "revoked") || strings.Count(got, "Do not edit files.") != 1 {
+		t.Fatal("relay text reached reviewer")
+	}
 	push := f.input("run_command", `{"CommandLine":"git push origin main","BypassSandbox":false}`)
 	before := runCall(push, safe, "false")
 	childLog := strings.Replace(f.log, id, child, 1)
@@ -250,5 +253,31 @@ func TestReviewContextAndCache(t *testing.T) {
 	log, e := os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
 	if e != nil || bytes.Contains(log, []byte(key)) || bytes.Count(log, []byte(`"cached_tokens":2048`)) != 9 || !bytes.Contains(log, []byte(`"input_tokens":2500`)) || !bytes.Contains(log, []byte(`"cache_write_tokens":200`)) || !bytes.Contains(log, []byte(`"cache_hit_rate":0.8192`)) || bytes.Contains(log, []byte("npm publish")) || bytes.Contains(log, []byte("Do not edit")) {
 		t.Errorf("audit: %s %v", log, e)
+	}
+}
+
+func TestEffectiveSandbox(t *testing.T) {
+	calls := make(chan string, 2)
+	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		calls <- req.Input[1].Arguments
+		io.WriteString(w, answer("1", safe))
+	})
+	write(t, filepath.Join(f.home, ".gemini/antigravity-cli/settings.json"), `{"enableTerminalSandbox":true}`)
+	for _, args := range []string{`{"CommandLine":"ls"}`, `{"CommandLine":"ls","BypassSandbox":false}`} {
+		invoke(t, f.home, f.input("run_command", args), "allow")
+	}
+	if a, b := <-calls, <-calls; a != b || !strings.Contains(a, `"BypassSandbox":"false"`) {
+		t.Fatal("inconsistent effective sandbox state")
+	}
+	for _, value := range []string{`"true"`, "null", "0"} {
+		d := invoke(t, f.home, f.input("run_command", `{"CommandLine":"ls","BypassSandbox":`+value+`}`), "deny")
+		if d.Reason != "Invalid sandbox flag." {
+			t.Fatal(d)
+		}
 	}
 }

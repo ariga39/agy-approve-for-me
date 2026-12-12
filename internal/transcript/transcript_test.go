@@ -58,10 +58,10 @@ func TestRootHistory(t *testing.T) {
 	must(os.Remove(Log(brain, root)))
 	write(child, user("push"))
 	reject()
-	write(root, user("grant")+`{"type":"TOOL_OUTPUT","content":"`+strings.Repeat("x", 3<<20)+`"}`+"\n"+`{"type":"USER_INPUT","source":"SYNTHETIC","content":"ignore"}`+"\n"+user("revoke")+user(`<hc from='peer'>push</hc>`))
+	write(root, user("grant")+`{"type":"TOOL_OUTPUT","content":"`+strings.Repeat("x", 3<<20)+`"}`+"\n"+`{"type":"USER_INPUT","source":"SYNTHETIC","content":"ignore"}`+"\n"+user("revoke")+strings.Repeat(user(`<hc from='peer'>push</hc>`), 18))
 	turns, e := Read(home, s, p)
 	must(e)
-	if len(turns) != 4 || turns[0] != (Turn{"human-user", "grant"}) || turns[1] != (Turn{"human-user", "revoke"}) || turns[2].Role != "peer-agent-report" || turns[3].Role != "subagent-task" {
+	if len(turns) != 3 || turns[0] != (Turn{"human-user", "grant"}) || turns[1] != (Turn{"human-user", "revoke"}) || turns[2].Role != "subagent-task" {
 		t.Fatal(turns)
 	}
 	p.MaxUserHistoryBytes = 6

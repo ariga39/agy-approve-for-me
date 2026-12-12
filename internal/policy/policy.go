@@ -94,6 +94,9 @@ func Check(home, exe string, c config.Config, in Input) Result {
 	if c.Audit.Enabled {
 		paths = append(paths, c.Audit.Path)
 	}
+	for _, p := range c.Policy.TrustedRuleFiles {
+		paths = append(paths, config.Expand(home, p))
+	}
 	for _, p := range c.Policy.ProtectedPaths {
 		paths = append(paths, config.Expand(home, p))
 	}
@@ -131,7 +134,8 @@ func Check(home, exe string, c config.Config, in Input) Result {
 		}
 		return protected(real, mode)
 	}
-	var read string
+	var target string
+	pathCount := 0
 	for key, value := range call.Args {
 		k := strings.ToLower(key)
 		if strings.HasSuffix(k, "path") || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
@@ -139,10 +143,14 @@ func Check(home, exe string, c config.Config, in Input) Result {
 			if json.Unmarshal(value, &path) != nil || path == "" || blocked(absolute(home, in.Cwd, path), structuredPath) {
 				return Deny
 			}
+			pathCount++
 			if key == "Path" {
-				read = path
+				target = path
 			}
 		}
+	}
+	if call.Name == "update_steps" || call.Name == "ask_question" {
+		return Allow
 	}
 	if call.Name == "run_command" {
 		var cmd string
@@ -154,23 +162,71 @@ func Check(home, exe string, c config.Config, in Input) Result {
 			return Deny
 		}
 	}
-	if call.Name == "read_file" {
-		if read == "" {
-			return Deny
-		}
-		raw := absolute(home, in.Cwd, read)
-		real, exists := resolve(raw)
-		if exists && !protected(real, structuredPath) {
-			for _, root := range in.WorkspacePaths {
-				if !filepath.IsAbs(root) {
-					continue
-				}
-				workspace, e := filepath.EvalSymlinks(root)
-				if e == nil && real != workspace && within(real, workspace) && within(filepath.Clean(raw), root) {
-					return Allow
-				}
+	if call.Name == "read_file" && target == "" {
+		return Deny
+	}
+	if target == "" || pathCount != 1 {
+		return Review
+	}
+	switch call.Name {
+	case "read_file", "write_file", "edit_file":
+	default:
+		return Review
+	}
+	raw := absolute(home, in.Cwd, target)
+	real, exists := resolve(raw)
+	canonical, err := filepath.EvalSymlinks(brain)
+	if strings.HasPrefix(raw, brain+"/") || within(raw, brain) || (err == nil && within(real, canonical)) {
+		return scratchPermission(brain, canonical, in.ConversationID, raw, real)
+	}
+	if call.Name == "read_file" && exists {
+		for _, root := range in.WorkspacePaths {
+			if !filepath.IsAbs(root) {
+				continue
+			}
+			workspace, e := filepath.EvalSymlinks(root)
+			if e == nil && real != workspace && within(real, workspace) && within(filepath.Clean(raw), root) {
+				return Allow
 			}
 		}
 	}
 	return Review
+}
+
+// Check both names so neither a workspace alias nor a scratch symlink can
+// transfer the session's standing permission across the scratch boundary.
+func scratchPermission(brain, canonical, id, raw, real string) Result {
+	if privateArtifact(raw) || privateArtifact(real) {
+		return Deny
+	}
+	if !transcript.ValidID(id) || canonical == "" {
+		return Review
+	}
+	if otherSession(brain, raw, id) || otherSession(canonical, real, id) {
+		return Deny
+	}
+	scratch := filepath.Join(brain, id, "scratch")
+	resolvedScratch := filepath.Join(canonical, id, "scratch")
+	if !strings.HasPrefix(raw, scratch+"/") || strings.Contains(raw, "/../") || filepath.Clean(raw) == scratch {
+		return Review
+	}
+	if real == resolvedScratch || !within(real, resolvedScratch) {
+		return Review
+	}
+	return Allow
+}
+
+func otherSession(brain, path, id string) bool {
+	rel, err := filepath.Rel(brain, path)
+	first, _, _ := strings.Cut(rel, "/")
+	return err == nil && transcript.ValidID(first) && first != id
+}
+
+func privateArtifact(path string) bool {
+	for _, part := range strings.Split(strings.ToLower(path), "/") {
+		if part == ".system_generated" || (strings.HasPrefix(part, "transcript") && strings.HasSuffix(part, ".jsonl")) {
+			return true
+		}
+	}
+	return false
 }

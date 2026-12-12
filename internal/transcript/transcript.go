@@ -24,13 +24,15 @@ type Turn struct {
 var uuid = regexp.MustCompile(`(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 var invalid = errors.New("incomplete conversation history")
 
+func ValidID(id string) bool { return uuid.MatchString(id) }
+
 func Log(brain, id string) string {
 	return filepath.Join(brain, id, ".system_generated/logs/transcript_full.jsonl")
 }
 
 func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
-	if !uuid.MatchString(s.ConversationID) || s.TranscriptPath != Log(brain, s.ConversationID) {
+	if !ValidID(s.ConversationID) || s.TranscriptPath != Log(brain, s.ConversationID) {
 		return nil, invalid
 	}
 	canonical, e := filepath.EvalSymlinks(brain)
@@ -41,7 +43,7 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 	var turns []Turn
 	left := p.MaxUserHistoryBytes
 	read := func(id, role string) error {
-		if !uuid.MatchString(id) {
+		if !ValidID(id) {
 			return invalid
 		}
 		path := Log(canonical, id)
@@ -136,8 +138,7 @@ func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	}
 	for _, r := range p.Relays {
 		if r.MatchString(body) {
-			role = "peer-agent-report"
-			break
+			return nil, nil
 		}
 	}
 	return &Turn{role, body}, nil
