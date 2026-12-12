@@ -2,16 +2,20 @@ package reviewer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/evidence"
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
@@ -97,7 +101,7 @@ func TestHostSandbox(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if hostSandbox(home) {
+	if enabled, _ := hostSandbox(home); enabled {
 		t.Fatal("missing settings")
 	}
 	const enabled = `{"enableTerminalSandbox":true}`
@@ -105,7 +109,7 @@ func TestHostSandbox(t *testing.T) {
 		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if hostSandbox(home) != (text == enabled) {
+		if actual, _ := hostSandbox(home); actual != (text == enabled) {
 			t.Errorf("incorrect sandbox state for %d bytes", len(text))
 		}
 	}
@@ -118,7 +122,7 @@ func TestHostSandbox(t *testing.T) {
 	if err := os.Symlink(path+".real", path); err != nil {
 		t.Fatal(err)
 	}
-	if hostSandbox(home) {
+	if enabled, _ := hostSandbox(home); enabled {
 		t.Fatal("symlink accepted")
 	}
 }
@@ -197,10 +201,74 @@ func TestReviewerFailures(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), limit)
 			defer cancel()
-			r := Review(ctx, t.TempDir(), c, policy.Input{}, nil)
-			if r.FailureClass != tc.want || r.HTTPStatusClass != tc.class || r.ValidScores != nil || r.EffectiveFloor != nil || r.Reason != failed {
+			r := (Plan{Result: Result{Stage: "review"}}).Review(ctx, c, policy.Input{})
+			if !r.UsageIncomplete || r.FailureClass != tc.want || r.HTTPStatusClass != tc.class || r.ValidScores != nil || r.EffectiveFloor != nil || r.Reason != failed {
 				t.Fatal(r)
 			}
 		})
+	}
+}
+
+func TestSandboxEvidenceIntegrity(t *testing.T) {
+	home := t.TempDir()
+	gemini := filepath.Join(home, ".gemini")
+	dir := filepath.Join(gemini, "antigravity-cli")
+	path := filepath.Join(dir, "settings.json")
+	must := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	must(os.MkdirAll(dir, 0700))
+	data := []byte(`{"enableTerminalSandbox":true}`)
+	must(os.WriteFile(path, data, 0600))
+	ok, v := hostSandbox(home)
+	if !ok || v.Path != path || v.SHA256 != sha256.Sum256(data) || v.Size != int64(len(data)) || v.Mode != 0600 || v.UID != uint32(os.Getuid()) || v.Ino == 0 {
+		t.Fatal(v)
+	}
+	for _, p := range []string{gemini, dir, path} {
+		info, err := os.Lstat(p)
+		must(err)
+		info.Sys().(*syscall.Stat_t).Uid++
+		if evidence.Trusted(info) {
+			t.Error("foreign owner accepted", p)
+		}
+		for _, extra := range []os.FileMode{0020, 0002} {
+			must(os.Chmod(p, info.Mode().Perm()|extra))
+			if ok, _ := hostSandbox(home); ok {
+				t.Error("unsafe mode", p)
+			}
+			must(os.Chmod(p, info.Mode().Perm()))
+		}
+		must(os.Rename(p, p+".real"))
+		must(os.Symlink(p+".real", p))
+		if ok, _ := hostSandbox(home); ok {
+			t.Error("link accepted", p)
+		}
+		must(os.Remove(p))
+		must(os.Rename(p+".real", p))
+	}
+	alias := filepath.Join(t.TempDir(), "home")
+	must(os.Symlink(home, alias))
+	if ok, _ := hostSandbox(alias); !ok {
+		t.Fatal("rejected OS ancestor alias")
+	}
+}
+
+func TestOmittedContentRestriction(t *testing.T) {
+	const rule = "When contentOmitted is true for a scratch write or edit, deny whenever an active human or host restriction depends on inspecting the file contents"
+	input, err := sessionInput(config.Policy{StandingRules: []string{"Never store passwords in scratch notes."}}, nil, []transcript.Turn{{Role: "human-user", Text: "Write a scratch note without secrets."}})
+	if err != nil || !strings.Contains(input, rule) {
+		t.Fatal("missing fail-closed rule for redacted scratch content")
+	}
+}
+
+func TestMarshalFailureHasNoProviderUsage(t *testing.T) {
+	p := Plan{Result: Result{Stage: "review"}}
+	in := policy.Input{ToolCall: policy.Call{Args: map[string]json.RawMessage{"bad": json.RawMessage("{")}}}
+	r := p.Review(context.Background(), config.Config{}, in)
+	if r.FailureClass != InvalidInput || r.UsageIncomplete {
+		t.Fatal(r)
 	}
 }

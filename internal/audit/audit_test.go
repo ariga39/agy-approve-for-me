@@ -45,6 +45,9 @@ func TestTelemetry(t *testing.T) {
 		if err := json.Unmarshal(data, &event); err != nil {
 			t.Fatal(err)
 		}
+		if _, ok := event["usage_incomplete"]; ok {
+			t.Fatal("unexpected incomplete usage flag")
+		}
 		if event["latency_ms"].(float64) < 20 {
 			t.Fatal(string(data))
 		}

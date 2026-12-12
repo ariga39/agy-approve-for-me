@@ -8,6 +8,10 @@ type Usage struct {
 	Written int64 `json:"cache_write_tokens"`
 }
 
+func (u Usage) Valid() bool {
+	return u.Input > 0 && u.Cached >= 0 && u.Written >= 0 && u.Cached <= u.Input && u.Written <= u.Input-u.Cached
+}
+
 // EstimatedCostUSD returns nil for models without a known rate.
 func (u Usage) EstimatedCostUSD(model string) *float64 {
 	if model == "gpt-6-luna" || strings.HasPrefix(model, "gpt-6-luna-") {

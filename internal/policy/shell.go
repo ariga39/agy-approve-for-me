@@ -11,10 +11,16 @@ import (
 var shellToken = regexp.MustCompile(`&&|\|\||[;|&\n\x60()]|(?:[^\s;|&\x60()'"]+|'[^']*'|"[^"]*")+`)
 var unquote = strings.NewReplacer("'", "", "\"", "")
 
-func blockedCommand(cmd, home, cwd string, blocked pathCheck) Result {
+func (a *PolicyOutcome) blockedCommand(cmd, home, cwd string, blocked pathCheck) Result {
 	if catastrophic.MatchString(unquote.Replace(cmd)) {
 		return DestructiveCommand
 	}
+	// Capture even a cwd with no literal operands (for example, pwd).
+	trackDir := func(dir string) {
+		real, _ := resolve(dir)
+		a.Targets = append(a.Targets, real)
+	}
+	trackDir(cwd)
 	var stack, words []string
 	for _, token := range shellToken.FindAllString(cmd+"\n", -1) {
 		switch token {
@@ -29,6 +35,7 @@ func blockedCommand(cmd, home, cwd string, blocked pathCheck) Result {
 			}
 			if words[0] == "cd" && token != "|" && token != "&" && token != "||" {
 				cwd = changeDir(home, cwd, words[1:])
+				trackDir(cwd)
 			}
 			words = words[:0]
 		}

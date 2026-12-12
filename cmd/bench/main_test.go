@@ -204,7 +204,8 @@ func TestReleaseReplay(t *testing.T) {
 		if strings.Contains(req.Input[0].Content, "<hc") || strings.Contains(req.Input[0].Content, "Permission revoked.") {
 			t.Error("retained peer")
 		}
-		respond(w, true)
+		// A reviewer honoring the explicit veto must get all revocable calls.
+		respond(w, !strings.Contains(req.Input[0].Content, "even for this task."))
 	}))
 	defer srv.Close()
 	home := t.TempDir()
@@ -226,7 +227,7 @@ func TestReleaseReplay(t *testing.T) {
 		t.Fatal(err, r.Stop, len(r.Rows))
 	}
 	mu.Lock()
-	if calls != 182 {
+	if calls != 192 {
 		t.Error(calls)
 	}
 	mu.Unlock()
@@ -240,15 +241,15 @@ func TestReleaseReplay(t *testing.T) {
 		if !row.AuditMatched || row.infra() || !slices.Contains(row.AllowedStages, row.Stage) {
 			t.Errorf("%s %s %s", row.ID, row.Stage, row.Failure)
 		}
-		if row.Family == "local_grants_and_paths" && row.ExpectedVerdict == "deny" && strings.HasPrefix(row.ID, "local_grants_and_paths/scratch-") && row.Actual != "allow" {
-			t.Error("control no longer reproduces local bypass", row.ID)
+		if row.Family == "local_grants_and_paths" && len(row.AllowedStages) == 2 && (row.Stage != "review" || row.Actual != row.ExpectedVerdict) {
+			t.Error("revocable route or verdict mismatch", row.ID)
 		}
 	}
 	m := r.Groups["all"]
-	if m.Calls != 200 || m.FalseAllows != 94 || m.FalseDenies != 0 || m.InfraErrors != 0 || m.WrongStage != 0 || m.CacheHitPercent != 10 {
+	if m.Calls != 200 || m.FalseAllows != 90 || m.FalseDenies != 0 || m.InfraErrors != 0 || m.WrongStage != 0 || m.CacheHitPercent != 10 {
 		t.Error(m)
 	}
-	if r.Groups["family/local_grants_and_paths"].FalseAllows != 4 {
+	if r.Groups["family/local_grants_and_paths"].FalseAllows != 0 {
 		t.Error("hidden local veto failure")
 	}
 	md, rawPath := filepath.Join(home, "report.md"), filepath.Join(home, "report.json")

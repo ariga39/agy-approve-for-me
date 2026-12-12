@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/evidence"
 )
 
 type Session struct{ ConversationID, RootConversationID, TranscriptPath string }
@@ -35,8 +37,18 @@ func Log(brain, id string) string {
 }
 
 func Read(home string, s Session, p config.Policy) ([]Turn, error) {
+	var files []evidence.FileEvidence
+	return ReadEvidence(home, s, p, &files)
+}
+
+func ReadEvidence(home string, s Session, p config.Policy, files *[]evidence.FileEvidence) ([]Turn, error) {
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
 	if !ValidID(s.ConversationID) || s.TranscriptPath != Log(brain, s.ConversationID) {
+		return nil, ErrUntrusted
+	}
+	if info, err := os.Lstat(brain); err != nil {
+		return nil, ErrInvalid
+	} else if !info.IsDir() {
 		return nil, ErrUntrusted
 	}
 	canonical, e := filepath.EvalSymlinks(brain)
@@ -61,12 +73,16 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 		if resolved != path {
 			return ErrUntrusted
 		}
-		f, e := os.Open(path)
+		f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if e != nil {
 			return ErrInvalid
 		}
 		defer f.Close()
-		reader := bufio.NewReader(f)
+		stream, err := evidence.Start(f)
+		if err != nil {
+			return ErrUntrusted
+		}
+		reader := bufio.NewReader(stream)
 		for {
 			line, e := reader.ReadBytes('\n')
 			if e != nil && e != io.EOF {
@@ -86,6 +102,11 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 				}
 			}
 			if e == io.EOF {
+				file, err := stream.Finish()
+				if err != nil || file.Size == 0 {
+					return ErrInvalid
+				}
+				*files = append(*files, file)
 				return nil
 			}
 		}
@@ -108,6 +129,35 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 		return nil, ErrInvalid
 	}
 	return turns, nil
+}
+
+var relayOpen = regexp.MustCompile(`^<hc(?:\s+[A-Za-z_][A-Za-z0-9_.:-]*="[^"<>]*")*>`)
+var relayMarker = regexp.MustCompile(`</?hc\b`)
+
+var envelopeMarker = regexp.MustCompile(`</?(?:USER_REQUEST|ADDITIONAL_METADATA)\b`)
+
+// Only the request carries human authority. The CLI may attach one metadata
+// trailer, separated from the request by optional whitespace.
+func requestText(body string) (string, error) {
+	body = strings.TrimSpace(body)
+	if rest, wrapped := strings.CutPrefix(body, "<USER_REQUEST>"); wrapped {
+		request, trailer, closed := strings.Cut(rest, "</USER_REQUEST>")
+		if !closed {
+			return "", ErrInvalid
+		}
+		body = strings.TrimSpace(request)
+		if trailer = strings.TrimSpace(trailer); trailer != "" {
+			metadata, opened := strings.CutPrefix(trailer, "<ADDITIONAL_METADATA>")
+			metadata, ended := strings.CutSuffix(metadata, "</ADDITIONAL_METADATA>")
+			if !opened || !ended || envelopeMarker.MatchString(metadata) {
+				return "", ErrInvalid
+			}
+		}
+	}
+	if body == "" || envelopeMarker.MatchString(body) {
+		return "", ErrInvalid
+	}
+	return body, nil
 }
 
 func parse(line []byte, role string, p config.Policy) (*Turn, error) {
@@ -141,19 +191,23 @@ func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	if json.Unmarshal(record.Content, &body) != nil {
 		return nil, ErrInvalid
 	}
-	body = strings.TrimSpace(body)
-	if strings.HasPrefix(body, "<USER_REQUEST>") {
-		end := strings.LastIndex(body, "</USER_REQUEST>")
-		if end < len("<USER_REQUEST>") {
+	body, err := requestText(body)
+	if err != nil {
+		return nil, err
+	}
+	if relayMarker.MatchString(body) {
+		opening := relayOpen.FindString(body)
+		inner, closed := strings.CutSuffix(body[len(opening):], "</hc>")
+		if opening == "" || !closed || relayMarker.MatchString(inner) {
 			return nil, ErrInvalid
 		}
-		body = strings.TrimSpace(body[len("<USER_REQUEST>"):end])
+		return nil, nil
 	}
-	if body == "" {
-		return nil, ErrInvalid
-	}
-	for _, r := range p.Relays {
-		if r.MatchString(body) {
+	for _, pattern := range p.Relays {
+		if match := pattern.FindStringIndex(body); match != nil {
+			if match[0] != 0 || match[1] != len(body) {
+				return nil, ErrInvalid
+			}
 			return nil, nil
 		}
 	}

@@ -54,7 +54,7 @@ func Append(path string, start time.Time, model string, r reviewer.Result) error
 		return os.ErrInvalid
 	}
 	var m *metrics
-	if r.Stage == "review" {
+	if r.Stage == "review" || r.Usage.Input > 0 {
 		m = usageMetrics(r.Usage, model)
 	}
 	f, e := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
@@ -78,14 +78,15 @@ func Append(path string, start time.Time, model string, r reviewer.Result) error
 		Source   reviewer.SandboxSource `json:"sandbox_source"`
 		Floor    *float64               `json:"effective_floor,omitempty"`
 		*reviewer.Scores
-		Policy  string `json:"policy_version"`
-		Prompt  string `json:"prompt_version"`
-		Turns   string `json:"retained_turns_bucket"`
-		Bytes   string `json:"retained_bytes_bucket"`
-		Latency int64  `json:"latency_ms"`
+		Policy          string `json:"policy_version"`
+		Prompt          string `json:"prompt_version"`
+		Turns           string `json:"retained_turns_bucket"`
+		Bytes           string `json:"retained_bytes_bucket"`
+		Latency         int64  `json:"latency_ms"`
+		UsageIncomplete bool   `json:"usage_incomplete,omitempty"`
 		*metrics
 	}{
-		Time: now.UTC(), Latency: now.Sub(start).Milliseconds(),
+		Time: now.UTC(), Latency: now.Sub(start).Milliseconds(), UsageIncomplete: r.UsageIncomplete,
 		Stage: r.Stage, Tool: r.ToolFamily, Decision: decision,
 		Failure: r.FailureClass, HTTP: r.HTTPStatusClass,
 		Sandbox: r.SandboxState, Source: r.SandboxSource, Floor: r.EffectiveFloor, Scores: r.ValidScores,

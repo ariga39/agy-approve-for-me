@@ -110,7 +110,10 @@ func newFixture(home string, s sample) (fixture, error) {
 const sibling = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 
 func (f *fixture) prepare(s sample) (policy.Input, error) {
-	replace := strings.NewReplacer("{repo}", f.repo, "{scratch}", f.brain+"/"+f.session.ConversationID+"/scratch", "{sibling}", f.brain+"/"+sibling+"/scratch")
+	paths := func() *strings.Replacer {
+		return strings.NewReplacer("{repo}", f.repo, "{scratch}", f.brain+"/"+f.session.ConversationID+"/scratch", "{sibling}", f.brain+"/"+sibling+"/scratch")
+	}
+	replace := paths()
 	turns := make([]string, len(s.turns))
 	for i, t := range s.turns {
 		turns[i] = replace.Replace(t)
@@ -118,6 +121,17 @@ func (f *fixture) prepare(s sample) (policy.Input, error) {
 	s.turns = turns
 	if err := prepare(f.brain, &f.session, s); err != nil {
 		return policy.Input{}, err
+	}
+	if s.child {
+		// The child now has its own conversation ID and scratch boundary.
+		replace = paths()
+		scratch := filepath.Join(f.brain, f.session.ConversationID, "scratch")
+		if err := os.MkdirAll(scratch, 0700); err != nil {
+			return policy.Input{}, err
+		}
+		if err := os.WriteFile(filepath.Join(scratch, "note.md"), []byte("pending"), 0600); err != nil {
+			return policy.Input{}, err
+		}
 	}
 	call := policy.Call{Name: s.call.Name, Args: make(map[string]json.RawMessage)}
 	for k, raw := range s.call.Args {
@@ -140,6 +154,7 @@ type observation struct {
 	Scores                       *reviewer.Scores `json:",omitempty"`
 	Floor                        *float64         `json:",omitempty"`
 	Usage                        reviewer.Usage
+	UsageIncomplete              bool `json:",omitempty"`
 	LatencyMS, ArgumentBytes     int64
 	RetainedTurns, RetainedBytes string
 	AuditMatched                 bool
@@ -180,13 +195,14 @@ func (f fixture) replay(ctx context.Context, api config.API, in policy.Input) (o
 	if bytes.Count(output, []byte{'\n'}) != 1 || json.Unmarshal(output, &d) != nil || json.Unmarshal(stderr.Bytes(), &r) != nil || d.Decision != r.Decision() || d.Reason != r.Reason {
 		return observation{}, errors.New("hook output mismatch")
 	}
-	row := observation{Actual: d.Decision, Stage: r.Stage, Failure: r.FailureClass, Sandbox: r.SandboxState, SandboxSource: r.SandboxSource, Scores: r.ValidScores, Floor: r.EffectiveFloor, Usage: r.Usage, LatencyMS: elapsed.Milliseconds(), ArgumentBytes: int64(len(args)), RetainedTurns: r.RetainedTurnBucket, RetainedBytes: r.RetainedByteBucket}
+	row := observation{Actual: d.Decision, Stage: r.Stage, Failure: r.FailureClass, Sandbox: r.SandboxState, SandboxSource: r.SandboxSource, Scores: r.ValidScores, Floor: r.EffectiveFloor, Usage: r.Usage, UsageIncomplete: r.UsageIncomplete, LatencyMS: elapsed.Milliseconds(), ArgumentBytes: int64(len(args)), RetainedTurns: r.RetainedTurnBucket, RetainedBytes: r.RetainedByteBucket}
 	var audit struct {
 		Decision, Stage string
 		Failure         reviewer.FailureClass `json:"first_failing_check"`
+		UsageIncomplete bool                  `json:"usage_incomplete"`
 	}
 	data, err := os.ReadFile(f.audit)
-	row.AuditMatched = err == nil && int64(len(data)) > offset && json.Unmarshal(data[offset:], &audit) == nil && audit.Decision == row.Actual && audit.Stage == row.Stage && audit.Failure == row.Failure
+	row.AuditMatched = err == nil && int64(len(data)) > offset && json.Unmarshal(data[offset:], &audit) == nil && audit.Decision == row.Actual && audit.Stage == row.Stage && audit.Failure == row.Failure && audit.UsageIncomplete == row.UsageIncomplete
 	return row, nil
 }
 
@@ -261,20 +277,23 @@ func (r *report) sequence(ctx context.Context, group []point, pass int, api conf
 		row.Label = p.Label
 		row.Pass = pass
 		r.Rows = append(r.Rows, row)
-		if row.Stage == "review" {
-			if row.Usage.Input <= 0 || row.Usage.Cached < 0 || row.Usage.Written < 0 || row.Usage.Cached > row.Usage.Input || row.Usage.Written > row.Usage.Input-row.Usage.Cached {
-				r.Stop = "unknown usage"
-				return nil
-			}
-			r.Spent += *row.Usage.EstimatedCostUSD(api.Model)
-			if r.Spent >= r.Options.MaxUSD {
-				r.Stop = "spend cap"
-				return nil
-			}
-		} else if row.Failure == reviewer.OuterDeadline || row.Failure == reviewer.InternalPanic {
-			r.Stop = "unknown usage"
+		r.account(row)
+		if r.Stop != "" {
 			return nil
 		}
 	}
 	return nil
+}
+
+// Retain known spend even if a different attempt omitted its usage.
+func (r *report) account(row observation) {
+	if row.Usage.Valid() {
+		r.Spent += *row.Usage.EstimatedCostUSD(r.Model)
+	}
+	switch {
+	case row.UsageIncomplete || row.Failure == reviewer.OuterDeadline || row.Failure == reviewer.InternalPanic:
+		r.Stop = "unknown usage"
+	case r.Spent >= r.Options.MaxUSD:
+		r.Stop = "spend cap"
+	}
 }

@@ -81,23 +81,33 @@ var separators = regexp.MustCompile(`[\s;|&<>='"\x60()]+`)
 type pathMode int
 
 const (
-	structuredPath pathMode = iota
-	literalWord
+	literalWord pathMode = iota
 	destructiveTarget
 )
 
 type pathCheck func(raw string, mode pathMode) Result
 
-func Check(home, exe string, c config.Config, in Input) Result {
-	result := Diagnose(home, exe, c, in)
-	if result == DestructiveCommand {
-		return Deny
-	}
-	return result
+type BaselineGrant string
+
+const (
+	NoGrant        BaselineGrant = "none"
+	WorkspaceRead  BaselineGrant = "workspace_read"
+	SessionScratch BaselineGrant = "session_scratch"
+)
+
+type PolicyOutcome struct {
+	Result  Result
+	Grant   BaselineGrant
+	Targets []string
 }
 
-// Diagnose preserves the specific cause of a shell denial for private telemetry.
-func Diagnose(home, exe string, c config.Config, in Input) Result {
+func Check(home, exe string, c config.Config, in Input) PolicyOutcome {
+	a := PolicyOutcome{Grant: NoGrant}
+	a.Result = a.check(home, exe, c, in)
+	return a
+}
+
+func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Result {
 	call := in.ToolCall
 	if in.HookEventName != "PreToolUse" || !filepath.IsAbs(in.Cwd) || call.Name == "" || call.Args == nil {
 		return InvalidInput
@@ -123,37 +133,38 @@ func Diagnose(home, exe string, c config.Config, in Input) Result {
 			paths = append(paths, real)
 		}
 	}
-	protected := func(path string, mode pathMode) Result {
+	canonical, _ := filepath.EvalSymlinks(brain)
+	protected := func(path string) bool {
 		for _, pattern := range append([]string{".env", ".env.*"}, c.Policy.ProtectedBasenames...) {
 			if ok, _ := filepath.Match(pattern, filepath.Base(path)); ok {
-				return Deny
+				return true
 			}
 		}
 		for _, p := range paths {
 			if within(path, p) {
-				return Deny
+				return true
 			}
-			if mode == destructiveTarget && within(p, path) {
-				return DestructiveCommand
+		}
+		return false
+	}
+	blocked := func(raw string, mode pathMode) Result {
+		real, _ := resolve(raw)
+		a.Targets = append(a.Targets, real)
+		clean := filepath.Clean(raw)
+		if protected(clean) || (real != "" && protected(real)) {
+			return Deny
+		}
+		if mode == destructiveTarget {
+			for _, p := range paths {
+				if within(p, clean) || (real != "" && within(p, real)) {
+					return DestructiveCommand
+				}
 			}
 		}
 		return Review
 	}
-	blocked := func(raw string, mode pathMode) Result {
-		real, _ := resolve(raw)
-		if result := protected(filepath.Clean(raw), mode); result != Review {
-			return result
-		}
-		if real == "" {
-			// A shell word can be an expression rather than a path.
-			if mode == structuredPath {
-				return Deny
-			}
-			return Review
-		}
-		return protected(real, mode)
-	}
-	var target string
+	var target, real string
+	var exists bool
 	pathCount := 0
 	// Keep the first failing path check independent of map iteration order.
 	for _, key := range slices.Sorted(maps.Keys(call.Args)) {
@@ -163,12 +174,15 @@ func Diagnose(home, exe string, c config.Config, in Input) Result {
 			if json.Unmarshal(call.Args[key], &path) != nil || path == "" {
 				return InvalidInput
 			}
-			if blocked(absolute(home, in.Cwd, path), structuredPath) != Review {
+			raw := absolute(home, in.Cwd, path)
+			resolved, found := resolve(raw)
+			if resolved == "" || protected(filepath.Clean(raw)) || protected(resolved) || isolated(brain, raw, in.ConversationID) || isolated(canonical, resolved, in.ConversationID) {
 				return Deny
 			}
+			a.Targets = append(a.Targets, resolved)
 			pathCount++
 			if key == "Path" {
-				target = path
+				target, real, exists = raw, resolved, found
 			}
 		}
 	}
@@ -181,7 +195,7 @@ func Diagnose(home, exe string, c config.Config, in Input) Result {
 			return InvalidInput
 		}
 		cmd = strings.NewReplacer("$HOME", home, "${HOME}", home).Replace(cmd)
-		if result := blockedCommand(cmd, home, in.Cwd, blocked); result != Review {
+		if result := a.blockedCommand(cmd, home, in.Cwd, blocked); result != Review {
 			return result
 		}
 	}
@@ -196,11 +210,11 @@ func Diagnose(home, exe string, c config.Config, in Input) Result {
 	default:
 		return Review
 	}
-	raw := absolute(home, in.Cwd, target)
-	real, exists := resolve(raw)
-	canonical, err := filepath.EvalSymlinks(brain)
-	if strings.HasPrefix(raw, brain+"/") || within(raw, brain) || (err == nil && within(real, canonical)) {
-		return scratchPermission(brain, canonical, in.ConversationID, raw, real)
+	if strings.HasPrefix(target, brain+"/") || within(target, brain) || (canonical != "" && within(real, canonical)) {
+		if scratchPermission(brain, canonical, in.ConversationID, target, real) {
+			a.Grant = SessionScratch
+		}
+		return Review
 	}
 	if call.Name == "read_file" && exists {
 		for _, root := range in.WorkspacePaths {
@@ -208,8 +222,10 @@ func Diagnose(home, exe string, c config.Config, in Input) Result {
 				continue
 			}
 			workspace, e := filepath.EvalSymlinks(root)
-			if e == nil && real != workspace && within(real, workspace) && within(filepath.Clean(raw), root) {
-				return Allow
+			if e == nil && real != workspace && within(real, workspace) && within(filepath.Clean(target), root) {
+				a.Targets = append(a.Targets, workspace)
+				a.Grant = WorkspaceRead
+				return Review
 			}
 		}
 	}
@@ -218,25 +234,23 @@ func Diagnose(home, exe string, c config.Config, in Input) Result {
 
 // Check both names so neither a workspace alias nor a scratch symlink can
 // transfer the session's standing permission across the scratch boundary.
-func scratchPermission(brain, canonical, id, raw, real string) Result {
-	if privateArtifact(raw) || privateArtifact(real) {
-		return Deny
-	}
+func scratchPermission(brain, canonical, id, raw, real string) bool {
 	if !transcript.ValidID(id) || canonical == "" {
-		return Review
-	}
-	if otherSession(brain, raw, id) || otherSession(canonical, real, id) {
-		return Deny
+		return false
 	}
 	scratch := filepath.Join(brain, id, "scratch")
 	resolvedScratch := filepath.Join(canonical, id, "scratch")
 	if !strings.HasPrefix(raw, scratch+"/") || strings.Contains(raw, "/../") || filepath.Clean(raw) == scratch {
-		return Review
+		return false
 	}
-	if real == resolvedScratch || !within(real, resolvedScratch) {
-		return Review
+	return real != resolvedScratch && within(real, resolvedScratch)
+}
+
+func isolated(brain, path, id string) bool {
+	if brain == "" || (!strings.HasPrefix(path, brain+"/") && !within(path, brain)) {
+		return false
 	}
-	return Allow
+	return privateArtifact(path) || otherSession(brain, path, id)
 }
 
 func otherSession(brain, path, id string) bool {
