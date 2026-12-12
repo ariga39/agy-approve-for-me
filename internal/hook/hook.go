@@ -98,8 +98,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 		deadline = end
 	}
 	plan := reviewer.Prepare(home, exe, c, in)
-	var usage reviewer.Usage
-	incomplete := false
+	var prior reviewer.Result
 	var r reviewer.Result
 	for attempt := 0; ; attempt++ {
 		end := deadline
@@ -110,10 +109,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 		ctx, cancel := context.WithDeadline(context.Background(), end)
 		r = plan.Review(ctx, c, in)
 		cancel()
-		incomplete = incomplete || r.UsageIncomplete
-		usage.Input += r.Usage.Input
-		usage.Cached += r.Usage.Cached
-		usage.Written += r.Usage.Written
+		r.IncludePrior(prior)
 		if r.FailureClass != "" {
 			if attempt > 0 && r.FailureClass == reviewer.ReviewerDeadline {
 				r = changed(r)
@@ -129,8 +125,10 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 				r = changed(r)
 				break
 			}
+			prior = r
 			r = plan.Result.Deny(reviewer.InvalidConfig, "Missing or unsafe host configuration.")
 			r.Stage = "policy"
+			r.IncludePrior(prior)
 			break
 		}
 		fresh := reviewer.Prepare(home, exe, next, in)
@@ -145,6 +143,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 			break
 		}
 		if fresh.Result.FailureClass != "" {
+			fresh.Result.IncludePrior(r)
 			r = fresh.Result
 			break
 		}
@@ -155,11 +154,10 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 			r = changed(r)
 			break
 		}
+		prior = r
 		c, plan = next, fresh
 	}
-	r.Usage = usage
-	r.UsageIncomplete = incomplete
-	if c.Audit.Enabled && audit.Append(c.Audit.Path, start, c.API.Model, r) != nil {
+	if c.Audit.Enabled && audit.Append(c.Audit.Path, start, r) != nil {
 		return r.Deny(reviewer.AuditFailure, "Audit append failed.")
 	}
 	return r

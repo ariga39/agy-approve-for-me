@@ -1,0 +1,196 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"net"
+	"net/url"
+	"strings"
+)
+
+const (
+	OpenAIDecisions     = "openai-decisions"
+	OpenRouterDecisions = "openrouter-decisions"
+	OpenAIResponses     = "openai-responses"
+	AllowFloor          = "allow_floor"
+	DenyCeiling         = "deny_ceiling"
+	Verdict             = "verdict"
+)
+
+type API struct {
+	BaseURL             string   `json:"baseUrl"`
+	APIKey              string   `json:"apiKey"`
+	Model               string   `json:"model"`
+	Provider            string   `json:"provider,omitempty"`
+	Mode                string   `json:"mode,omitempty"`
+	TimeoutMs           int64    `json:"timeoutMs"`
+	MinAllowProbability *float64 `json:"minAllowProbability,omitempty"`
+	MaxDenyProbability  *float64 `json:"maxDenyProbability,omitempty"`
+	ReasoningEffort     string   `json:"reasoningEffort,omitempty"`
+	MaxOutputTokens     int      `json:"maxOutputTokens,omitempty"`
+}
+
+type Escalation struct {
+	Enabled              bool     `json:"enabled"`
+	Provider             string   `json:"provider,omitempty"`
+	BaseURL              string   `json:"baseUrl,omitempty"`
+	APIKey               string   `json:"apiKey,omitempty"`
+	Model                string   `json:"model,omitempty"`
+	TimeoutMs            int64    `json:"timeoutMs,omitempty"`
+	MinRemainingBudgetMs int64    `json:"minRemainingBudgetMs,omitempty"`
+	ReasoningEffort      string   `json:"reasoningEffort,omitempty"`
+	MaxOutputTokens      int      `json:"maxOutputTokens,omitempty"`
+	Above                float64  `json:"above"`
+	Below                float64  `json:"below"`
+	RiskAtLeast          *float64 `json:"riskAtLeast,omitempty"`
+}
+
+type Projection struct {
+	API        `json:"api"`
+	Escalation *Escalation `json:"escalation,omitempty"`
+}
+
+func (a API) ProviderName() string {
+	if a.Provider == "" {
+		return OpenAIDecisions
+	}
+	return a.Provider
+}
+
+func (a API) EffectiveMode() string {
+	if a.Mode != "" {
+		return a.Mode
+	}
+	if a.Provider == OpenAIResponses {
+		return Verdict
+	}
+	if a.MaxDenyProbability != nil {
+		return DenyCeiling
+	}
+	return AllowFloor
+}
+
+func (a API) UsesV3Policy() bool { return a.EffectiveMode() != AllowFloor }
+
+func connection(base, key, model string) bool {
+	u, err := url.Parse(base)
+	return err == nil && u.Hostname() != "" && u.User == nil && !u.ForceQuery && u.RawQuery == "" && !strings.Contains(base, "#") &&
+		(u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback())) &&
+		strings.TrimSpace(key) != "" && strings.TrimSpace(key) != "REPLACE_ME" && strings.TrimSpace(model) != ""
+}
+
+func responseOptions(effort string, tokens int) bool {
+	switch effort {
+	case "none", "minimal", "low", "medium":
+		return tokens >= 64 && tokens <= 2048
+	}
+	return false
+}
+
+// Keep absent fields distinct from explicit null and empty strings.
+func fields(raw json.RawMessage, dst any) (map[string]bool, error) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil || m == nil {
+		return nil, invalid
+	}
+	present := make(map[string]bool, len(m))
+	for k, v := range m {
+		if bytes.Equal(v, []byte("null")) {
+			return nil, invalid
+		}
+		present[strings.ToLower(k)] = true
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(dst) != nil {
+		return nil, invalid
+	}
+	return present, nil
+}
+
+func resolve(primary, secondary json.RawMessage) (Projection, error) {
+	var p Projection
+	a := &p.API
+	keys, err := fields(primary, a)
+	if err != nil {
+		return p, invalid
+	}
+	if !keys["provider"] {
+		a.Provider = OpenAIDecisions
+	}
+	if !keys["model"] && a.Provider == OpenAIDecisions {
+		a.Model = "gpt-6-luna"
+	}
+	if !keys["mode"] {
+		a.Mode = a.EffectiveMode()
+	}
+	if a.TimeoutMs <= 0 || !connection(a.BaseURL, a.APIKey, a.Model) {
+		return p, invalid
+	}
+	switch a.Provider {
+	case OpenAIDecisions, OpenRouterDecisions:
+		if keys["reasoningeffort"] || keys["maxoutputtokens"] {
+			return p, invalid
+		}
+		switch a.Mode {
+		case AllowFloor:
+			if a.MinAllowProbability == nil {
+				v := .85
+				a.MinAllowProbability = &v
+			}
+			if a.MaxDenyProbability != nil || *a.MinAllowProbability <= 0 || *a.MinAllowProbability > 1 {
+				return p, invalid
+			}
+		case DenyCeiling:
+			if a.MaxDenyProbability == nil {
+				v := .35
+				a.MaxDenyProbability = &v
+			}
+			if a.MinAllowProbability != nil || *a.MaxDenyProbability <= 0 || *a.MaxDenyProbability >= 1 {
+				return p, invalid
+			}
+		default:
+			return p, invalid
+		}
+	case OpenAIResponses:
+		if !keys["reasoningeffort"] {
+			a.ReasoningEffort = "low"
+		}
+		if !keys["maxoutputtokens"] {
+			a.MaxOutputTokens = 512
+		}
+		if a.Mode != Verdict || a.MinAllowProbability != nil || a.MaxDenyProbability != nil || !responseOptions(a.ReasoningEffort, a.MaxOutputTokens) {
+			return p, invalid
+		}
+	default:
+		return p, invalid
+	}
+	if secondary == nil {
+		return p, nil
+	}
+	e := &Escalation{ReasoningEffort: "low", MaxOutputTokens: 512}
+	k, err := fields(secondary, e)
+	if err != nil || !k["enabled"] {
+		return p, invalid
+	}
+	if !e.Enabled {
+		if len(k) != 1 {
+			return p, invalid
+		}
+		return p, nil
+	}
+	if a.Mode != DenyCeiling || e.Provider != OpenAIResponses || !connection(e.BaseURL, e.APIKey, e.Model) || !responseOptions(e.ReasoningEffort, e.MaxOutputTokens) {
+		return p, invalid
+	}
+	if e.TimeoutMs <= 0 || e.TimeoutMs > min(a.TimeoutMs, 12000) || e.MinRemainingBudgetMs <= 0 || e.MinRemainingBudgetMs > e.TimeoutMs {
+		return p, invalid
+	}
+	if !k["above"] || !k["below"] || e.Above < 0 || e.Above > *a.MaxDenyProbability || e.Above >= e.Below || e.Below > 1 {
+		return p, invalid
+	}
+	if risk := e.RiskAtLeast; risk != nil && (*risk < 0 || *risk > 3) {
+		return p, invalid
+	}
+	p.Escalation = e
+	return p, nil
+}

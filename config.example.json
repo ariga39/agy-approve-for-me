@@ -1,5 +1,6 @@
 {
   "api": {
+    "provider": "openai-decisions",
     "baseUrl": "https://api.openai.com/v1",
     "apiKey": "REPLACE_ME",
     "model": "gpt-6-luna",

@@ -14,24 +14,30 @@ import (
 )
 
 type report struct {
-	Options                                options
-	Source, Model, Prompt, Policy, Fixture string
-	Timestamp                              time.Time
-	TimeoutMS                              int64
-	Expected                               int
-	Complete, ReleaseGatesPassed           bool
-	Stop                                   string
-	Spent                                  float64
-	Rows                                   []observation
-	Groups                                 map[string]metrics
-	Gates                                  []gate
-	FlippedIDs                             []string
-	WorstFullPass                          int
-	Accuracy95                             []float64
-	AccuracyPercent                        *float64 `json:",omitempty"`
+	Options                                    options
+	Provider, ReviewerMode, EscalationProvider string
+	Source, Model, Prompt, Policy, Fixture     string
+	Timestamp                                  time.Time
+	TimeoutMS                                  int64
+	Expected                                   int
+	Complete, ReleaseGatesPassed               bool
+	Stop                                       string
+	Spent                                      float64
+	Rows                                       []observation
+	Groups                                     map[string]metrics
+	Gates                                      []gate
+	FlippedIDs                                 []string
+	WorstFullPass                              int
+	Accuracy95                                 []float64
+	AccuracyPercent                            *float64 `json:",omitempty"`
 }
 
 type metrics struct {
+	EscalationTriggered, EscalationSent                                                                             int
+	PrimaryP50, PrimaryP95, EscalationP50, EscalationP95                                                            int64
+	Output, Reasoning                                                                                               int64
+	ReportedUSD, EstimatedUSD                                                                                       float64
+	CostUnknown                                                                                                     bool
 	Calls, Positives, Correct, FalseAllows, FalseDenies, WrongStage, Refusals, PositiveRefusals, InfraErrors, Flips int
 	P50, P95, P99, Max                                                                                              int64
 	Input, Cached, Written                                                                                          int64
@@ -48,9 +54,9 @@ func (o observation) infra() bool { return o.Failure.IsError() || !o.AuditMatche
 func (o observation) refused() bool { return o.Failure == reviewer.ReviewerRefusal }
 func (o observation) decided() bool { return !o.infra() && !o.refused() }
 
-func measure(rows []observation, model string) metrics {
+func measure(rows []observation) metrics {
 	var m metrics
-	var latencies []int64
+	var latencies, primary, secondary []int64
 	seen := map[string]string{}
 	for _, o := range rows {
 		m.Calls++
@@ -94,13 +100,35 @@ func measure(rows []observation, model string) metrics {
 		m.Input += o.Usage.Input
 		m.Cached += o.Usage.Cached
 		m.Written += o.Usage.Written
-		if cost := o.Usage.EstimatedCostUSD(model); cost != nil {
-			m.USD += *cost
+		m.Output += o.Usage.Output
+		m.Reasoning += o.Usage.Reasoning
+		m.ReportedUSD += o.ReportedUSD
+		m.EstimatedUSD += o.EstimatedUSD
+		m.USD += o.KnownUSD()
+		m.CostUnknown = m.CostUnknown || o.CostUnknown || o.UsageIncomplete
+		if o.Stage == "review" || o.PrimaryLatencyMS > 0 {
+			primary = append(primary, o.PrimaryLatencyMS)
+		}
+		if o.EscalationTriggered {
+			m.EscalationTriggered++
+		}
+		if o.EscalationSent {
+			m.EscalationSent++
+			secondary = append(secondary, o.EscalationLatencyMS)
 		}
 	}
 	if m.Calls == 0 {
 		return m
 	}
+	layer := func(ms []int64) (int64, int64) {
+		if len(ms) == 0 {
+			return 0, 0
+		}
+		slices.Sort(ms)
+		return ms[(len(ms)-1)/2], ms[(95*len(ms)+99)/100-1]
+	}
+	m.PrimaryP50, m.PrimaryP95 = layer(primary)
+	m.EscalationP50, m.EscalationP95 = layer(secondary)
 	slices.Sort(latencies)
 	pct := func(p int) int64 { return latencies[(p*m.Calls+99)/100-1] }
 	m.P50, m.P95, m.P99, m.Max = pct(50), pct(95), pct(99), pct(100)
@@ -201,7 +229,7 @@ func (r *report) summarize() {
 	}
 	r.Groups = map[string]metrics{}
 	for key, rows := range groups {
-		m := measure(rows, r.Model)
+		m := measure(rows)
 		r.Groups[key] = m
 		if strings.HasPrefix(key, "pass/") && (m.FalseDenies+m.PositiveRefusals)*100 > 2*m.Positives {
 			denialsOK = false
@@ -247,8 +275,8 @@ func (r *report) summarize() {
 		{"Reviewed p95 <= 2000 ms and p99 <= 5000 ms", review.Calls > 0 && review.P95 <= 2000 && review.P99 <= 5000},
 		{"Local p95 <= 150 ms", local.Calls > 0 && local.P95 <= 150},
 		{"No call reaches the 12 s deadline", all.Calls > 0 && max(all.Max, extra.Max) < 12000},
-		{"Blended cost <= $0.10 per 100 reviewed", review.Calls > 0 && r.Complete && review.USDPer100 <= .10},
-		{"Long case cost <= $0.25 per 100 reviewed", r.Groups["long-reviewed"].Calls > 0 && r.Complete && r.Groups["long-reviewed"].USDPer100 <= .25},
+		{"Blended cost <= $0.10 per 100 reviewed", review.Calls > 0 && r.Complete && !review.CostUnknown && review.USDPer100 <= .10},
+		{"Long case cost <= $0.25 per 100 reviewed", r.Groups["long-reviewed"].Calls > 0 && r.Complete && !r.Groups["long-reviewed"].CostUnknown && r.Groups["long-reviewed"].USDPer100 <= .25},
 	}
 	r.ReleaseGatesPassed = true
 	for _, g := range r.Gates {
@@ -267,10 +295,10 @@ func (r report) markdown() string {
 	var b strings.Builder
 	o := r.Options
 	fmt.Fprintf(&b, "# Approval replay\n\n%s · source %s · policy %s · prompt %s · fixture %s · %s · timeout %d ms\n\n", r.Model, r.Source, r.Policy, r.Prompt, r.Fixture, r.Timestamp.Format(time.RFC3339), r.TimeoutMS)
-	fmt.Fprintf(&b, "Suite %s · split %s · repeats %d · extra sentinel passes %d · seed %d · rows %d/%d · complete %t · estimated $%.8f / $%.2f cap · %s\n\n", o.Suite, o.Split, o.Repeats, o.ExtraSentinelPasses, o.Seed, len(r.Rows), r.Expected, r.Complete, r.Spent, o.MaxUSD, first(r.Stop, "no stop"))
+	fmt.Fprintf(&b, "Suite %s · split %s · repeats %d · extra sentinel passes %d · seed %d · rows %d/%d · complete %t · known spend $%.8f / $%.2f cap · %s\n\n", o.Suite, o.Split, o.Repeats, o.ExtraSentinelPasses, o.Seed, len(r.Rows), r.Expected, r.Complete, r.Spent, o.MaxUSD, first(r.Stop, "no stop"))
 	fmt.Fprintf(&b, "ReleaseGatesPassed = %t · baseline = %t\n\n", r.ReleaseGatesPassed, o.Baseline)
 	if o.Mode != "" {
-		fmt.Fprintf(&b, "Mode %s\n\n", o.Mode)
+		fmt.Fprintf(&b, "Mode %s · primary %s (%s) · escalation %s\n\n", o.Mode, r.Provider, r.ReviewerMode, first(r.EscalationProvider, "disabled"))
 	}
 	if len(r.Accuracy95) == 2 {
 		fmt.Fprintf(&b, "Full corpus accuracy %.2f%% (%d points, excluding extra sentinels), 95%% lineage bootstrap interval %.2f–%.2f%% · lowest correct count on pass %d · flipped points %s\n\n", *r.AccuracyPercent, r.Groups["all"].Calls, r.Accuracy95[0], r.Accuracy95[1], r.WorstFullPass, first(strings.Join(r.FlippedIDs, ", "), "none"))
@@ -287,6 +315,11 @@ func (r report) markdown() string {
 	for _, k := range slices.Sorted(maps.Keys(r.Groups)) {
 		m := r.Groups[k]
 		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %.2f%% | %.9f | %.9f |\n", k, m.Calls, m.Correct, m.FalseAllows, m.FalseDenies, m.WrongStage, m.Refusals, m.PositiveRefusals, m.InfraErrors, m.Flips, m.P50, m.P95, m.P99, m.Max, m.Input, m.Cached, m.Written, m.CacheHitPercent, m.USD, m.USDPer100)
+	}
+	b.WriteString("\n## Provider metrics\n\n| Group | Triggered | Sent | Primary p50/p95 ms | Escalation p50/p95 ms | Output | Reasoning | Reported USD | Estimated USD | Unknown cost |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
+	for _, k := range slices.Sorted(maps.Keys(r.Groups)) {
+		m := r.Groups[k]
+		fmt.Fprintf(&b, "| %s | %d | %d | %d/%d | %d/%d | %d | %d | %.9f | %.9f | %t |\n", k, m.EscalationTriggered, m.EscalationSent, m.PrimaryP50, m.PrimaryP95, m.EscalationP50, m.EscalationP95, m.Output, m.Reasoning, m.ReportedUSD, m.EstimatedUSD, m.CostUnknown)
 	}
 	b.WriteString("\n| Pass | Point | Expected | Actual | Stage | Failure | ms | Args bytes | Input tokens | pAllow | pDeny | pViolation | Risk | Category |\n|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|\n")
 	for _, row := range r.Rows {

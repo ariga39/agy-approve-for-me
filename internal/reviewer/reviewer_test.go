@@ -326,3 +326,22 @@ func TestRefusalEnvelope(t *testing.T) {
 		})
 	}
 }
+
+// Exercise the adapter and the single-provider decision matrix without HTTP.
+func verdict(body io.Reader, api config.API, r Result) Result {
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return r.Deny(ReviewerTransport, failed)
+	}
+	var wire struct{ Usage json.RawMessage }
+	if json.Unmarshal(data, &wire) != nil {
+		return r.Deny(ReviewerInvalidResponse, failed)
+	}
+	r.Accounting, _ = price(api, wire.Usage)
+	out := openaiDecisions{}.decode(api, data)
+	if out.Failure != "" {
+		return providerFailure(r, out.Failure)
+	}
+	r.ValidScores = out.Scores
+	return single(r, api)
+}

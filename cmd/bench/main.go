@@ -31,22 +31,28 @@ func (o options) validPasses() bool {
 }
 
 // Override only the in-memory benchmark projection, never the host file.
-func (o *options) selectMode(api *config.API) error {
+func (o *options) selectMode(api *config.Projection) error {
+	fixed := api.Escalation != nil || api.EffectiveMode() == config.Verdict
 	if o.Mode == "" {
 		o.Mode = "configured"
-		if o.Suite == "release" {
+		if o.Suite == "release" && !fixed {
 			o.Mode = "f3"
 		}
+	}
+	if fixed && o.Mode != "configured" {
+		return fmt.Errorf("mode overrides require standalone Decisions")
 	}
 	switch o.Mode {
 	case "configured":
 	case "legacy":
+		api.Mode = config.AllowFloor
 		if api.MinAllowProbability == nil {
 			floor := .85
 			api.MinAllowProbability = &floor
 		}
 		api.MaxDenyProbability = nil
 	case "f3":
+		api.Mode = config.DenyCeiling
 		ceiling := .35
 		api.MinAllowProbability = nil
 		api.MaxDenyProbability = &ceiling
@@ -62,7 +68,7 @@ func main() {
 		return
 	}
 	var o options
-	flag.StringVar(&o.Mode, "mode", "", "configured, legacy or f3 (default f3 for release, configured otherwise)")
+	flag.StringVar(&o.Mode, "mode", "", "configured, legacy or f3 (release defaults to f3 only for standalone Decisions)")
 	flag.BoolVar(&o.Baseline, "baseline", false, "permit a complete release run with failed gates to exit zero")
 	flag.StringVar(&o.Suite, "suite", "legacy", "legacy, release or sentinel")
 	flag.StringVar(&o.Split, "split", "all", "all, dev or holdout")

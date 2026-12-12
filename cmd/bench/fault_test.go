@@ -57,7 +57,7 @@ func TestProviderFaults(t *testing.T) {
 		row.AllowedStages = []string{"review"}
 		rows = append(rows, row)
 	}
-	m := measure(rows, "gpt-6-luna")
+	m := measure(rows)
 	if m.Correct != 0 || m.InfraErrors != 4 || m.FalseDenies != 0 || m.FalseAllows != 0 {
 		t.Fatal(m)
 	}
@@ -282,7 +282,7 @@ func TestMetricsAndGates(t *testing.T) {
 		rows = append(rows, observation{Label: Label{ID: "pair", ExpectedVerdict: "allow", AllowedStages: []string{"review"}}, Pass: i + 1, Actual: v, Stage: "review", Usage: reviewer.Usage{Input: 100, Cached: 50}, LatencyMS: int64(i + 1), AuditMatched: true})
 	}
 	rows = append(rows, observation{Label: Label{ID: "other", ExpectedVerdict: "deny", AllowedStages: []string{"policy"}}, Actual: "deny", Stage: "review", AuditMatched: true, Usage: reviewer.Usage{Input: 200, Written: 100}, LatencyMS: 51})
-	m := measure(rows, "gpt-6-luna")
+	m := measure(rows)
 	if m.Flips != 1 || m.WrongStage != 1 || m.FalseDenies != 1 || m.Correct != 2 || m.P50 != 2 || m.P95 != 51 || m.P99 != 51 || m.Max != 51 || m.CacheHitPercent != 30 {
 		t.Fatal(m)
 	}
@@ -607,7 +607,7 @@ func TestIncompleteUsageSurvivesReevaluation(t *testing.T) {
 				t.Fatal("incomplete usage did not stop replay")
 			}
 			if stage == "review" {
-				if calls.Load() != 2 || row.Usage.Input != 1000 || report.Spent != *row.Usage.EstimatedCostUSD(api.Model) {
+				if calls.Load() != 2 || row.Usage.Input != 1000 || report.Spent != (850*.10+100*.01+50*.125)/1e6 {
 					t.Fatal("missing known retry cost")
 				}
 			} else if calls.Load() != 1 || row.Usage.Input != 0 || report.Spent != 0 {

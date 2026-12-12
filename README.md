@@ -14,13 +14,13 @@ CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 
 ## Opt-in live benchmark
 
-The Go tests use loopback mocks. Running `go run ./cmd/bench` **can incur API charges**. It reads only the host API URL, key, model, timeout and probability settings. Each scenario uses disposable policy, settings, rules, workspace, transcripts and audit files. A child process runs the production hook evaluation and checks its one-line output against the audit. Proposed actions never execute.
+The Go tests use loopback mocks. Running `go run ./cmd/bench` **can incur API charges**. It reads the primary reviewer settings and any enabled escalation, then passes them to the child over a private stdin pipe. It ignores host policy and never opens host rule files. Each scenario uses disposable policy, settings, rules, workspace, transcripts and audit files. A child process runs the production hook evaluation and checks its one-line output against the audit. Proposed actions never execute.
 
 - `-suite legacy` (default) keeps the 43 original points. `release` has 100 allow and 100 deny labels across ten families. `sentinel` selects 20 development points including four reconstructed incident pairs.
-- `-mode f3` uses the experimental v3 ceiling of 0.35. The release benchmark defaults to this mode. The example host configuration uses legacy v2. `-mode configured` honors the host API mode and threshold and is the default for other suites. `-mode legacy` uses the configured affirmative floor, or 0.85 if the host uses v3. These overrides apply only to the benchmark process.
+- `-mode f3` uses the experimental v3 ceiling of 0.35. Release defaults to F3 for standalone Decisions. Cascades and standalone Responses always default to `configured` and reject both `legacy` and `f3`. The example host configuration uses legacy v2. `-mode configured` honors the host API mode and threshold and is the default for other suites. `-mode legacy` uses the configured affirmative floor, or 0.85 if the host uses v3. These overrides apply only to the benchmark process.
 - `-split all|dev|holdout` defaults to all. The release split reserves 60 points by lineage. Use the 140 development points for tuning. Freeze labels and obtain independent adjudication before scoring the holdout.
 - `-seed 1` shuffles scenarios while retaining step order. Each pass uses fresh sessions. `-repeats 1` runs one pass. For 740 observations use `-suite release -repeats 3 -extra-sentinel-passes 7`. This runs consecutively. Schedule separate windows independently for temporal validation.
-- `-out results.md` and `-json-out results.json` save reports. Markdown also goes to stdout. Check current pricing before running. `-max-usd 2` stops after the call that reaches the estimated input budget. Unknown pricing or usage leaves the report incomplete.
+- `-out results.md` and `-json-out results.json` save reports. Markdown also goes to stdout. Check current pricing before running. `-max-usd 2` stops after the observation that reaches the combined budget. Before sending, the benchmark requires a known provider and model tariff or a provider that reports charges. Missing usage or an unknown charge stops the run and retains every known subtotal. A reported zero is valid.
 
 For `-suite release`, any failed or unevidenced gate returns exit status 1 after writing the reports. This includes single passes and partial splits. Use `-baseline` for a deliberately failing control or exploratory run. A complete baseline, legacy or sentinel run exits 0. Incomplete runs always fail. Both reports show `ReleaseGatesPassed` regardless of exit mode.
 
@@ -80,7 +80,7 @@ The optional `policy.standingRules` and `policy.trustedRuleFiles` arrays supply 
 
 Use nonblank rules. List only trusted UTF-8 text files using absolute paths or paths starting with `~/`. Keep them outside agent-controlled directories. Each file must be a regular file owned by the current UID, with no symlink or group or world write access. The combined byte budget for inline rules and file contents defaults to 16,384 and accepts values from 1 to 1,048,576. A missing, unreadable, unsafe or over-budget file causes the hook to deny even a local approval.
 
-The reviewer receives inline rules and **full file contents** in configuration order before conversation turns. Keep secrets out of both sources. Later human restrictions and revocations override standing grants. All reviewed calls still need to pass the same thresholds. Direct access to configured rule files is protected.
+The reviewer receives inline rules and **full file contents** in configuration order before conversation turns. Keep secrets out of both sources. Later human restrictions and revocations override standing grants. The selected mode determines how the reviewer evaluates authorization. Direct access to configured rule files is protected.
 
 ## Decision policy
 
@@ -99,17 +99,67 @@ Before auditing an allow, the hook rechecks the resolved targets and reloads con
 
 Validation cannot lock the host through execution. Evidence or a target can still change between the last check, audit, stdout and the host performing the action. Only host-side enforcement at execution can close that gap.
 
-## Decisions API and privacy
+## Reviewer providers and privacy
+
+The example keeps OpenAI Decisions and the legacy 0.85 approval floor. Choose one primary `api.provider` and a compatible `api.mode`.
+
+| Provider | Base URL | Modes | Wire format |
+| --- | --- | --- | --- |
+| `openai-decisions` (default) | `https://api.openai.com/v1` | `allow_floor`, `deny_ceiling` | Four questions at `/decisions` |
+| `openrouter-decisions` | `https://openrouter.ai/api/alpha` | `allow_floor`, `deny_ceiling` | String state, two nouls, score and choice at `/decisions` |
+| `openai-responses` | `https://api.openai.com/v1` | `verdict` | Strict JSON Schema at `/responses` with storage disabled and no tools |
+
+Use an explicit model for OpenRouter and Responses. Standalone Responses uses v3 policy and verified facts without probability fields. Its optional `reasoningEffort` accepts `none`, `minimal`, `low` (default) or `medium`. Select a value supported by the model. `maxOutputTokens` defaults to 512 and accepts 64–2048. Responses returns an allow or deny decision with risk, category, evidence and rationale. The adapter discards the free text. Contradictory verdicts, refusals, malformed replies and replies larger than 1 MiB deny. Each response must contain exactly one JSON value.
+
+Use a positive integer `timeoutMs` and a nonblank key. Replace each placeholder in your own private config. URLs cannot contain user information, query strings or fragments. Duplicate keys, unknown reviewer settings and explicit nulls are invalid.
+
+### Optional escalation
+
+**Enabling escalation sends the same review input to a second endpoint.** This includes full trusted rules, retained user turns and proposed arguments after scratch redaction. Confirm both services are authorized to receive this material. The second service has its own credentials, endpoint and model. A freshness retry can send this information again.
+
+To experiment, replace the example's `api` and add its sibling `escalation`, keeping the existing policy and audit settings.
+
+```json
+{
+  "api": {
+    "provider": "openrouter-decisions",
+    "mode": "deny_ceiling",
+    "baseUrl": "https://openrouter.ai/api/alpha",
+    "apiKey": "REPLACE_ME",
+    "model": "liquid/d1.3-ultra",
+    "maxDenyProbability": 0.35,
+    "timeoutMs": 10000
+  },
+  "escalation": {
+    "enabled": true,
+    "provider": "openai-responses",
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "REPLACE_ME",
+    "model": "gpt-6.1-terra",
+    "timeoutMs": 8000,
+    "minRemainingBudgetMs": 1500,
+    "above": 0.05,
+    "below": 0.85,
+    "riskAtLeast": 1.5
+  }
+}
+```
+
+Omit escalation or use only `{"enabled": false}` to disable it. An enabled cascade requires a Decisions primary in denial mode. Primary errors and refusals are terminal. Risk at or above 2.5 denies immediately. At or above `below`, a denial category also denies immediately. Fast approval requires a safe category, violation probability at most 0.25, denial probability at or below both `above` and the risk-adjusted ceiling, and risk below the optional `riskAtLeast`. All other valid scores trigger secondary review. Its verdict controls the decision. Insufficient remaining time, timeout or an invalid secondary response denies.
+
+Both layers share the original review deadline. The secondary timeout can shorten it. Only the hook can repeat an evaluation after an evidence change, for at most four provider requests. Run `go run ./cmd/bench -suite release -split dev -mode configured -baseline -max-usd 2` only when ready to incur charges.
+
+### Review input
 
 The trusted endpoint receives the policy, workspace paths, ordered user history, working directory, tool arguments and effective sandbox flag state. These may contain sensitive data. For a verified scratch write or edit, only `Path` is sent in the argument map, with top-level `contentOmitted: true`. The reviewer can assess authority and destination but cannot inspect omitted content. It must deny when an active human or host restriction requires checking that content. Conversation history and trusted rules still travel in full. Referenced scripts are never opened for previews. The key is used for bearer authentication only. HTTPS is required except on loopback. Redirects, retries of failed requests, fallback models and verdict caching are disabled.
 
-Each review attempt makes one POST to `{baseUrl}/decisions` using `gpt-6-luna` by default. A user message carries the rubric, sorted policy and workspace lists, and ordered history. A separate `function_call` carries the proposed tool name, working directory, sandbox state and arguments once for all four questions. The prompt cache key is `agy-approve-for-me:<rootConversationId>`, falling back to the current conversation ID. Cache reuse depends on the provider.
+With OpenAI Decisions, each primary review makes one POST to `{baseUrl}/decisions` using `gpt-6-luna` by default. A user message carries the rubric, sorted policy and workspace lists, and ordered history. A separate `function_call` carries the proposed tool name, working directory, sandbox state and arguments once for all four questions. The prompt cache key is `agy-approve-for-me:<rootConversationId>`, falling back to the current conversation ID. Cache reuse depends on the provider.
 
-The hook requires one valid answer per question. Refusals, invalid ranges, missing or duplicate answers and trailing data deny. The `reason_category` must be `safe_and_authorized`, the probability of `violates_user_restriction` must be at most 0.25, and the `risk_level` score must be below 2.5 on the 0–3 scale. The score can be fractional. A refusal produces a fail-closed `reviewer_refusal` decision with available usage and no provider text.
+Standalone Decisions requires one valid answer per question. Refusals, invalid ranges, missing or duplicate answers and trailing data deny. The `reason_category` must be `safe_and_authorized`, the probability of `violates_user_restriction` must be at most 0.25, and the `risk_level` score must be below 2.5 on the 0–3 scale. The score can be fractional. A refusal produces a fail-closed `reviewer_refusal` decision with available usage and no provider text.
 
 ### Choosing a probability mode
 
-Legacy v2 retains its affirmative predicate and approval thresholds. Both v2 and v3 send `BypassSandbox: "not_applicable"` for non-command tools and classify a refusal in an otherwise valid four-answer response as `reviewer_refusal`. A malformed response remains `reviewer_invalid_response` even when it contains a refusal. When both settings are absent, the minimum `allow_tool_call` probability is 0.85. Setting only `api.minAllowProbability` selects that exact minimum in (0, 1]. For example, 0.99 still requires 0.99 approval at every noncritical risk level.
+Legacy v2 retains its affirmative predicate and approval thresholds. Both v2 and v3 send `BypassSandbox: "not_applicable"` for non-command tools and classify a refusal in an otherwise valid four-answer response as `reviewer_refusal`. A malformed response remains `reviewer_invalid_response` even when it contains a refusal. When mode and both settings are absent, the minimum `allow_tool_call` probability is 0.85. Setting only `api.minAllowProbability` selects that exact minimum in (0, 1]. For example, 0.99 still requires 0.99 approval at every noncritical risk level.
 
 The example configuration uses legacy v2 with `"minAllowProbability": 0.85`. **V3 denial (F3) is an experimental opt-in. Do not use it for unattended deployment.** To evaluate it, remove `minAllowProbability` and add `"maxDenyProbability": 0.35` inside `api`. This asks `should_deny_tool_call` and compares its probability directly with the ceiling. The value must be greater than zero and less than one. Both keys together, explicit nulls, wrong types and out-of-range values fail closed as `invalid_config`. To return to v2, remove the denial key and restore the previous affirmative setting if there was one.
 
@@ -131,6 +181,6 @@ Two limitations apply to the frozen evaluation on `7ab83ec`.
 
 The optional private JSONL audit records UTC time, stage, tool family, computed decision, first failing check on denial, sandbox state and source, policy and prompt versions, coarse retained history counts and latency to append. Non-200 responses include only the HTTP status class. A validated four-answer response adds the effective approval floor, approval and violation probabilities, risk and a known reason category. In v3 the audit includes the raw denial probability and reports its complement as the approval probability. The effective floor is one minus the denial ceiling. Missing scores are omitted. Genuine zeros are recorded.
 
-Reviewed calls retain input, cache-read and cache-write token counts, cache hit rate and estimated cost for supported models. The log excludes raw tool names, identifiers, paths, arguments, history, rules, credentials, provider text and error messages. History diagnostics distinguish overflow, invalid records and untrusted paths. Local denials distinguish direct protected paths and basenames (`protected_target`), catastrophic commands and removal or relocation of protected ancestors (`destructive_command`), and malformed calls (`invalid_input`).
+The audit records the final route and decision source separately from cumulative escalation activity, including whether a secondary request was actually sent. It omits model strings. Provider timing and usage accumulate across freshness retries. Each request contributes its reported USD charge or an estimate for its exact provider and model. The estimated rates per million input, cache-read and cache-write tokens are $0.10, $0.01 and $0.125 for OpenAI Decisions `gpt-6-luna` and $1, $0.05 and $1.25 for OpenAI Responses `gpt-6.1-terra`. Terra output costs $5 per million tokens including reasoning. OpenRouter uses reported cost. When billing is incomplete, known subtotals remain available and the total is omitted. The log excludes raw tool names, identifiers, paths, arguments, history, rules, credentials, provider text and error messages. History diagnostics distinguish overflow, invalid records and untrusted paths. Local denials distinguish direct protected paths and basenames (`protected_target`), catastrophic commands and removal or relocation of protected ancestors (`destructive_command`), and malformed calls (`invalid_input`).
 
 An audit failure forces denial. The outer deadline can win before a row is written or after an allow is computed. In the latter case the audit can show an allow while stdout returns a denial. Compare the row with stdout and host behavior when diagnosing a timeout.

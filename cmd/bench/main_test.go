@@ -167,9 +167,9 @@ func TestSchedule(t *testing.T) {
 	}
 }
 
-func mockAPI(url string) config.API {
+func mockAPI(url string) config.Projection {
 	floor := .85
-	return config.API{BaseURL: url, APIKey: "MOCK_KEY", Model: "gpt-6-luna", MinAllowProbability: &floor, TimeoutMs: 4000}
+	return config.Projection{API: config.API{BaseURL: url, APIKey: "MOCK_KEY", Model: "gpt-6-luna", MinAllowProbability: &floor, TimeoutMs: 4000}}
 }
 
 func respond(w http.ResponseWriter, allow bool) {
@@ -428,11 +428,11 @@ func TestReleaseExitAndSentinelIsolation(t *testing.T) {
 
 func TestBenchmarkModes(t *testing.T) {
 	floor, ceiling := .99, .04
-	legacy := config.API{MinAllowProbability: &floor}
-	denial := config.API{MaxDenyProbability: &ceiling}
+	legacy := config.Projection{API: config.API{MinAllowProbability: &floor}}
+	denial := config.Projection{API: config.API{MaxDenyProbability: &ceiling}}
 	for _, tc := range []struct {
 		mode             string
-		api              config.API
+		api              config.Projection
 		wantMin, wantMax float64
 	}{
 		{"configured", legacy, .99, 0},
