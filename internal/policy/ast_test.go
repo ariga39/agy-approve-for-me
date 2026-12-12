@@ -106,6 +106,8 @@ func TestShellDispatchers(t *testing.T) {
 		"sudo strace -f -e trace=file busybox sh -c 'rm -rf work'",
 		"script -qc 'rm -rf work' /dev/null", "runuser --command='rm -rf work' guest",
 		"script /dev/null -c 'rm -rf work'", "script -q /dev/null rm -rf work",
+		"script -- /dev/null rm -rf work", "script -- /dev/null sh -c 'rm -rf work'",
+		"su -- guest -c 'rm -rf work'", "runuser -- guest -c 'rm -rf work'",
 	} {
 		if got := shellOutcome(home, src); got.Result != DestructiveCommand {
 			t.Errorf("%q: %+v", src, got)

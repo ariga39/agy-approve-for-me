@@ -376,7 +376,10 @@ func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, 
 			arg := args[0]
 			if arg == "--" {
 				args = args[1:]
-				break
+				if direct {
+					break
+				}
+				continue
 			}
 			if !strings.HasPrefix(arg, "-") {
 				if direct {
