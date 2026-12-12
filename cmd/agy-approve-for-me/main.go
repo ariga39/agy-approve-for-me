@@ -12,7 +12,6 @@ import (
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
-	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
 const budget = 12 * time.Second
@@ -34,30 +33,32 @@ type decision struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-func deny(reason string) decision { return decision{"deny", reason} }
+func deny(f reviewer.FailureClass, reason string) reviewer.Result {
+	return reviewer.Result{}.Deny(f, reason)
+}
 
 func run(start time.Time, limit time.Duration, home func() string) {
 	deadline := start.Add(limit)
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	done := make(chan decision, 1)
+	done := make(chan reviewer.Result, 1)
 	go func() {
-		d := deny("Internal approval error.")
+		d := deny(reviewer.InternalPanic, "Internal approval error.")
 		defer func() {
 			if recover() != nil {
-				d = deny("Internal approval error.")
+				d = deny(reviewer.InternalPanic, "Internal approval error.")
 			}
 			done <- d
 		}()
 		var in policy.Input
 		dec := json.NewDecoder(os.Stdin)
 		if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF {
-			d = deny("Invalid hook input.")
+			d = deny(reviewer.InvalidInput, "Invalid hook input.")
 			return
 		}
 		d = evaluate(start, deadline, home(), in)
 	}()
-	d := deny("Approval deadline exceeded.")
+	d := deny(reviewer.OuterDeadline, "Approval deadline exceeded.")
 	select {
 	case result := <-done:
 		if time.Now().Before(deadline) {
@@ -65,56 +66,26 @@ func run(start time.Time, limit time.Duration, home func() string) {
 		}
 	case <-timer.C:
 	}
-	json.NewEncoder(os.Stdout).Encode(d)
+	json.NewEncoder(os.Stdout).Encode(decision{d.Decision(), d.Reason})
 }
 
-func evaluate(start, deadline time.Time, home string, in policy.Input) decision {
+func evaluate(start, deadline time.Time, home string, in policy.Input) reviewer.Result {
 	if home == "" {
-		return deny("Missing home directory.")
+		return deny(reviewer.InvalidConfig, "Missing home directory.")
 	}
 	c, e := config.Load(home)
 	if e != nil {
-		return deny("Missing or unsafe host configuration.")
+		return deny(reviewer.InvalidConfig, "Missing or unsafe host configuration.")
 	}
 	exe, e := os.Executable()
 	if e != nil {
-		return deny("Cannot identify hook executable.")
+		return deny(reviewer.InvalidConfig, "Cannot identify hook executable.")
 	}
-	var usage *audit.Usage
-	stage := "policy"
-	d := deny("Protected target or invalid tool call.")
-	switch policy.Check(home, exe, c, in) {
-	case policy.Allow:
-		d = decision{Decision: "allow"}
-	case policy.Review:
-		stage = "history"
-		d = deny("Incomplete conversation history.")
-		turns, e := transcript.Read(home, in.Session, c.Policy)
-		if e == nil {
-			stage = "review"
-			if c.API.TimeoutMs < budget.Milliseconds() {
-				deadline = minTime(deadline, start.Add(time.Duration(c.API.TimeoutMs)*time.Millisecond))
-			}
-			ctx, cancel := context.WithDeadline(context.Background(), deadline)
-			defer cancel()
-			usage = new(audit.Usage)
-			reason := reviewer.Review(ctx, home, c, in, turns, usage, nil)
-			if reason == "" {
-				d = decision{Decision: "allow"}
-			} else {
-				d = deny(reason)
-			}
-		}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	r := reviewer.Evaluate(ctx, start, home, home, exe, c, in)
+	if c.Audit.Enabled && audit.Append(c.Audit.Path, start, c.API.Model, r) != nil {
+		return r.Deny(reviewer.AuditFailure, "Audit append failed.")
 	}
-	if c.Audit.Enabled && audit.Append(c.Audit.Path, stage, d.Decision, start, c.API.Model, usage) != nil {
-		return deny("Audit append failed.")
-	}
-	return d
-}
-
-func minTime(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return a
-	}
-	return b
+	return r
 }

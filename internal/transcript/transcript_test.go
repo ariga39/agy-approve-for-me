@@ -79,3 +79,43 @@ func TestRootHistory(t *testing.T) {
 	must(os.Symlink(home+"/other", Log(brain, root)))
 	reject()
 }
+
+func TestHistoryErrors(t *testing.T) {
+	home := t.TempDir()
+	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
+	id := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	s := Session{ConversationID: id, TranscriptPath: Log(brain, id)}
+	p := config.Policy{MaxUserHistoryBytes: 3}
+	must := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	check := func(session Session, want error) {
+		t.Helper()
+		turns, err := Read(home, session, p)
+		if err != want || len(turns) != 0 {
+			t.Fatalf("got %v want %v", err, want)
+		}
+	}
+	check(Session{ConversationID: "bad"}, ErrUntrusted)
+	check(Session{ConversationID: id, TranscriptPath: "wrong"}, ErrUntrusted)
+	check(s, ErrInvalid)
+	must(os.MkdirAll(filepath.Dir(s.TranscriptPath), 0700))
+	for _, line := range []string{"{", "{}", `{"type":"USER_INPUT","content":"ok"}`, `{"type":"SYSTEM_MESSAGE","source":"SYSTEM"}`} {
+		must(os.WriteFile(s.TranscriptPath, []byte(line), 0600))
+		check(s, ErrInvalid)
+	}
+	must(os.WriteFile(s.TranscriptPath, []byte(`{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"long"}`), 0600))
+	check(s, ErrOverBudget)
+	check(Session{ConversationID: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", RootConversationID: id, TranscriptPath: Log(brain, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")}, ErrOverBudget)
+	must(os.Rename(s.TranscriptPath, s.TranscriptPath+".real"))
+	must(os.Symlink(s.TranscriptPath+".real", s.TranscriptPath))
+	check(s, ErrUntrusted)
+	must(os.Remove(s.TranscriptPath))
+	must(os.Rename(s.TranscriptPath+".real", s.TranscriptPath))
+	must(os.Rename(brain, brain+".real"))
+	must(os.Symlink(brain+".real", brain))
+	check(s, ErrUntrusted)
+}

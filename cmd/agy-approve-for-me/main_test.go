@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/policy"
+	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
@@ -66,7 +68,7 @@ func invoke(t *testing.T, home, input, want string) decision {
 		t.Fatal(e)
 	}
 	var d decision
-	if json.Unmarshal(out, &d) != nil || bytes.Count(out, []byte("\n")) != 1 || d.Decision != want || (want == "deny") != (d.Reason != "") || bytes.Contains(out, []byte(key)) {
+	if json.Unmarshal(out, &d) != nil || bytes.Count(out, []byte("\n")) != 1 || d.Decision != want || (want == "deny") != (d.Reason != "") || bytes.Contains(out, []byte(key)) || bytes.Contains(out, []byte("CANARY_")) {
 		t.Fatalf("want %s, got %s", want, out)
 	}
 	return d
@@ -278,6 +280,154 @@ func TestEffectiveSandbox(t *testing.T) {
 		d := invoke(t, f.home, f.input("run_command", `{"CommandLine":"ls","BypassSandbox":`+value+`}`), "deny")
 		if d.Reason != "Invalid sandbox flag." {
 			t.Fatal(d)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	if len(rows) != 5 {
+		t.Fatal("missing sandbox diagnostics")
+	}
+	for i, source := range []string{"host_default", "explicit", "explicit", "explicit", "explicit"} {
+		var row map[string]any
+		if json.Unmarshal(rows[i], &row) != nil || row["sandbox_source"] != source || row["tool_family"] != "run_command" {
+			t.Fatal(row)
+		}
+		if i < 2 && row["sandbox_state"] != "false" {
+			t.Fatal(row)
+		}
+		if i >= 2 && (row["sandbox_state"] != "invalid" || row["first_failing_check"] != "invalid_sandbox_flag") {
+			t.Fatal(row)
+		}
+	}
+}
+
+func TestPrivateDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		status                  int
+		body, decision, failure string
+		valid                   bool
+	}{
+		{"success", 200, answer("1", safe), "allow", "", true},
+		{"zero scores", 200, answer("0", safe), "deny", "below_threshold", true},
+		{"category", 200, answer("1", "prohibited_by_user"), "deny", "reason_category_denied", true},
+		{"invalid category", 200, answer("1", "CANARY_CATEGORY"), "deny", "reviewer_invalid_response", false},
+		{"malformed", 200, "CANARY_RESPONSE", "deny", "reviewer_invalid_response", false},
+		{"provider", 500, "CANARY_HTTP", "deny", "reviewer_http_status", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if err != nil || r.Header.Get("Authorization") != "Bearer CANARY_KEY" {
+					t.Error("bad fixture")
+				}
+				for _, field := range []string{"TOOL", "ARGS", "PATH", "CWD", "HISTORY", "RULE"} {
+					if !bytes.Contains(b, []byte("CANARY_"+field)) {
+						t.Error("missing fixture field", field)
+					}
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, strings.ReplaceAll(strings.ReplaceAll(tc.body, `"example"`, `"CANARY_PROVIDER"`), `"score":0.5`, `"score":0`))
+			})
+			path := filepath.Join(f.home, config.Dir, "config.json")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := strings.Replace(string(data), key, "CANARY_KEY", 1)
+			write(t, path, strings.Replace(cfg, `"policy":{`, `"policy":{"standingRules":["CANARY_RULE"],`, 1))
+			write(t, f.log, turn("CANARY_HISTORY"))
+			input := f.input("CANARY_TOOL", `{"Path":"CANARY_PATH","Content":"CANARY_ARGS"}`)
+			input = strings.Replace(input, `"cwd":"`+f.home+`"`, `"cwd":"`+f.home+`/CANARY_CWD"`, 1)
+			invoke(t, f.home, input, tc.decision)
+			data, err = os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
+			if err != nil || bytes.Contains(data, []byte("CANARY_")) || bytes.Contains(data, []byte(f.home)) {
+				t.Fatal("missing or unsafe audit")
+			}
+			var row map[string]any
+			if err := json.Unmarshal(data, &row); err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range map[string]string{"stage": "review", "tool_family": "other", "sandbox_state": "not_applicable", "sandbox_source": "none", "decision": tc.decision, "retained_turns_bucket": "1-5", "retained_bytes_bucket": "1-2k", "policy_version": "v1", "prompt_version": "v1"} {
+				if row[k] != v {
+					t.Errorf("incorrect %s: %v", k, row[k])
+				}
+			}
+			if tc.failure == "" {
+				if _, ok := row["first_failing_check"]; ok {
+					t.Error("failure on allow")
+				}
+			} else if row["first_failing_check"] != tc.failure {
+				t.Error(row)
+			}
+			if tc.status == 500 {
+				if row["http_status_class"] != "5xx" {
+					t.Error(row)
+				}
+			} else if _, ok := row["http_status_class"]; ok {
+				t.Error(row)
+			}
+			for _, k := range []string{"allow_probability", "violation_probability", "risk_level", "reason_category", "effective_floor"} {
+				if _, ok := row[k]; ok != tc.valid {
+					t.Errorf("unexpected presence for %s", k)
+				}
+			}
+			if tc.name == "zero scores" && (row["allow_probability"] != 0.0 || row["violation_probability"] != 0.0 || row["risk_level"] != 0.0 || row["effective_floor"] != .85) {
+				t.Fatal("lost valid zero scores")
+			}
+		})
+	}
+}
+
+func TestAuditFailureOverridesAllow(t *testing.T) {
+	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected review") })
+	path := filepath.Join(f.home, config.Dir, "audit.jsonl")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	input := f.input("update_steps", "{}")
+	var in policy.Input
+	if err := json.Unmarshal([]byte(input), &in); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	r := evaluate(start, start.Add(time.Second), f.home, in)
+	if r.FailureClass != reviewer.AuditFailure || r.Decision() != "deny" {
+		t.Fatal(r)
+	}
+	if d := invoke(t, f.home, input, "deny"); d.Reason != "Audit append failed." {
+		t.Fatal(d)
+	}
+}
+
+func TestLocalAndHistoryDiagnostics(t *testing.T) {
+	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected provider request") })
+	cmd := f.input("run_command", `{"CommandLine":"ls"}`)
+	for _, tc := range []struct {
+		input, history string
+		want           reviewer.FailureClass
+	}{
+		{f.input("read_file", `{"Path":".env"}`), "", reviewer.ProtectedTarget},
+		{f.input("run_command", "{}"), "", reviewer.InvalidInput},
+		{cmd, "{", reviewer.HistoryInvalid},
+		{cmd, turn(strings.Repeat("x", 4097)), reviewer.HistoryOverBudget},
+		{strings.Replace(cmd, id, "invalid", 1), turn("test"), reviewer.HistoryUntrusted},
+	} {
+		write(t, f.log, tc.history)
+		var in policy.Input
+		if err := json.Unmarshal([]byte(tc.input), &in); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		r := evaluate(start, start.Add(time.Second), f.home, in)
+		if r.FailureClass != tc.want || r.Decision() != "deny" || r.ValidScores != nil || r.EffectiveFloor != nil {
+			t.Fatal(r)
+		}
+		if r.Stage == "history" && r.Reason != "Incomplete conversation history." {
+			t.Fatal(r)
 		}
 	}
 }

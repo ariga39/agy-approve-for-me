@@ -1,14 +1,18 @@
 package reviewer
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/ariga39/agy-approve-for-me/internal/audit"
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
@@ -62,7 +66,7 @@ func TestThresholds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := fmt.Sprintf(response, tc.risk, tc.violation, tc.allow)
-			reason := verdict(strings.NewReader(body), tc.configured, new(audit.Usage), nil)
+			reason := verdict(strings.NewReader(body), tc.configured, Result{}).Reason
 			if (reason == "") != tc.want {
 				t.Errorf("want allow=%v, reason=%q", tc.want, reason)
 			}
@@ -81,7 +85,7 @@ func TestInvalidAnswers(t *testing.T) {
 		{`"type":"score"`, `"type":"refusal"`}, {`"type":"score"`, `"type":"predicate"`},
 	} {
 		body := strings.Replace(good, tc[0], tc[1], 1)
-		if verdict(strings.NewReader(body), .85, new(audit.Usage), nil) != failed {
+		if r := verdict(strings.NewReader(body), .85, Result{}); r.Reason != failed || r.FailureClass != ReviewerInvalidResponse || r.ValidScores != nil || r.EffectiveFloor != nil {
 			t.Error(body)
 		}
 	}
@@ -116,5 +120,87 @@ func TestHostSandbox(t *testing.T) {
 	}
 	if hostSandbox(home) {
 		t.Fatal("symlink accepted")
+	}
+}
+
+func TestFirstFailingCheck(t *testing.T) {
+	for _, tc := range []struct {
+		category                      string
+		allow, violation, risk, floor float64
+		want                          FailureClass
+	}{
+		{"prohibited_by_user", 0, 1, 3, .90, ReasonCategoryDenied},
+		{"safe_and_authorized", 0, 1, 3, .90, ViolationVeto},
+		{"safe_and_authorized", 0, 0, 2.5, .90, CriticalRisk},
+		{"safe_and_authorized", .89, 0, 2, .90, BelowThreshold},
+		{"safe_and_authorized", .85, 0, 0, .85, ""},
+		{"unknown", 1, 0, 0, 0, ReviewerInvalidResponse},
+	} {
+		body := strings.Replace(fmt.Sprintf(response, tc.risk, tc.violation, tc.allow), "safe_and_authorized", tc.category, 1)
+		r := verdict(strings.NewReader(body), .85, Result{})
+		if r.FailureClass != tc.want || (r.Decision() == "allow") != (tc.want == "") {
+			t.Fatal(r)
+		}
+		if tc.want == ReviewerInvalidResponse {
+			if r.ValidScores != nil || r.EffectiveFloor != nil {
+				t.Fatal("invalid scores retained")
+			}
+			continue
+		}
+		if r.ValidScores == nil || *r.ValidScores != (Scores{tc.allow, tc.violation, tc.risk, tc.category}) || r.EffectiveFloor == nil || *r.EffectiveFloor != tc.floor {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestReviewerFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		code  int
+		class string
+		want  FailureClass
+	}{
+		{"redirect", 307, "3xx", ReviewerTransport},
+		{"client", 403, "4xx", ReviewerHTTPStatus},
+		{"server", 503, "5xx", ReviewerHTTPStatus},
+		{"bad JSON", 200, "", ReviewerInvalidResponse},
+		{"deadline", 0, "", ReviewerDeadline},
+		{"body deadline", 200, "", ReviewerDeadline},
+		{"transport", 0, "", ReviewerTransport},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if tc.code == 307 {
+					w.Header().Set("Location", "/other")
+				}
+				if tc.code != 0 {
+					w.WriteHeader(tc.code)
+					w.Write([]byte("{"))
+					w.(http.Flusher).Flush()
+				}
+				if tc.want == ReviewerDeadline {
+					select {
+					case <-req.Context().Done():
+					case <-time.After(time.Second):
+					}
+				}
+			}))
+			defer srv.Close()
+			if tc.want == ReviewerTransport && tc.code == 0 {
+				srv.Close()
+			}
+			floor := .85
+			c := config.Config{API: config.API{BaseURL: srv.URL, MinAllowProbability: &floor}}
+			limit := 2 * time.Second
+			if tc.want == ReviewerDeadline {
+				limit = 100 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), limit)
+			defer cancel()
+			r := Review(ctx, t.TempDir(), c, policy.Input{}, nil)
+			if r.FailureClass != tc.want || r.HTTPStatusClass != tc.class || r.ValidScores != nil || r.EffectiveFloor != nil || r.Reason != failed {
+				t.Fatal(r)
+			}
+		})
 	}
 }

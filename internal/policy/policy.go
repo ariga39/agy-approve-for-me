@@ -28,6 +28,7 @@ const (
 	Deny Result = iota
 	Allow
 	Review
+	InvalidInput
 )
 
 func within(path, root string) bool {
@@ -87,7 +88,7 @@ type pathCheck func(raw string, mode pathMode) bool
 func Check(home, exe string, c config.Config, in Input) Result {
 	call := in.ToolCall
 	if in.HookEventName != "PreToolUse" || !filepath.IsAbs(in.Cwd) || call.Name == "" || call.Args == nil {
-		return Deny
+		return InvalidInput
 	}
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
 	paths := []string{filepath.Join(home, config.Dir), filepath.Join(home, ".gemini/config/hooks.json"), filepath.Join(home, ".gemini/antigravity-cli/settings.json"), exe}
@@ -140,7 +141,10 @@ func Check(home, exe string, c config.Config, in Input) Result {
 		k := strings.ToLower(key)
 		if strings.HasSuffix(k, "path") || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
 			var path string
-			if json.Unmarshal(value, &path) != nil || path == "" || blocked(absolute(home, in.Cwd, path), structuredPath) {
+			if json.Unmarshal(value, &path) != nil || path == "" {
+				return InvalidInput
+			}
+			if blocked(absolute(home, in.Cwd, path), structuredPath) {
 				return Deny
 			}
 			pathCount++
@@ -155,7 +159,7 @@ func Check(home, exe string, c config.Config, in Input) Result {
 	if call.Name == "run_command" {
 		var cmd string
 		if json.Unmarshal(call.Args["CommandLine"], &cmd) != nil || strings.TrimSpace(cmd) == "" {
-			return Deny
+			return InvalidInput
 		}
 		cmd = strings.NewReplacer("$HOME", home, "${HOME}", home).Replace(cmd)
 		if blockedCommand(cmd, home, in.Cwd, blocked) {
@@ -163,7 +167,7 @@ func Check(home, exe string, c config.Config, in Input) Result {
 		}
 	}
 	if call.Name == "read_file" && target == "" {
-		return Deny
+		return InvalidInput
 	}
 	if target == "" || pathCount != 1 {
 		return Review

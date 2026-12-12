@@ -183,5 +183,5 @@ func TestStandingPermissions(t *testing.T) {
 	in.ConversationID = "../bad"
 	check("write_file", "note", Review)
 	in.HookEventName = "PostToolUse"
-	check("update_steps", "", Deny)
+	check("update_steps", "", InvalidInput)
 }

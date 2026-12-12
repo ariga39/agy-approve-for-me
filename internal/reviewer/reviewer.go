@@ -4,16 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
-	"github.com/ariga39/agy-approve-for-me/internal/audit"
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
@@ -105,30 +106,25 @@ func hostSandbox(home string) bool {
 	return err == nil && int64(len(data)) == info.Size() && json.Unmarshal(data, &settings) == nil && string(settings["enableTerminalSandbox"]) == "true"
 }
 
-type Scores struct {
-	Allow, Violation, Risk float64
-	Category               string
-}
-
-// An empty reason represents an allow. No provider text reaches hook output.
-func Review(ctx context.Context, home string, c config.Config, in policy.Input, history []transcript.Turn, usage *audit.Usage, scores *Scores) string {
+// Review never returns provider text, including on protocol errors.
+func Review(ctx context.Context, home string, c config.Config, in policy.Input, history []transcript.Turn) Result {
+	r := newResult(in.ToolCall)
+	r.Stage = "review"
+	r.historyBuckets(history)
 	args := in.ToolCall.Args
-	state := "omitted"
-	var bypass *bool
-	if raw, ok := args["BypassSandbox"]; ok {
-		if json.Unmarshal(raw, &bypass) != nil || bypass == nil {
-			return "Invalid sandbox flag."
+	state := r.SandboxState
+	switch state {
+	case Invalid:
+		return r.Deny(InvalidSandboxFlag, "Invalid sandbox flag.")
+	case NotApplicable:
+		state = Omitted // Preserve the original wire representation for non-command tools.
+	case Omitted:
+		if hostSandbox(home) {
+			args = maps.Clone(args)
+			args["BypassSandbox"] = json.RawMessage("false")
+			state = Sandboxed
+			r.SandboxState, r.SandboxSource = state, HostDefault
 		}
-		if *bypass {
-			state = "true"
-		} else {
-			state = "false"
-		}
-	} else if in.ToolCall.Name == "run_command" && hostSandbox(home) {
-		// Present the same effective call as an explicit false without mutating the payload.
-		args = maps.Clone(args)
-		args["BypassSandbox"] = json.RawMessage("false")
-		state = "false"
 	}
 	root := in.RootConversationID
 	if root == "" {
@@ -136,15 +132,15 @@ func Review(ctx context.Context, home string, c config.Config, in policy.Input, 
 	}
 	input, e := sessionInput(c.Policy, in.WorkspacePaths, history)
 	if e != nil {
-		return failed
+		return r.Deny(InvalidInput, failed)
 	}
 	arguments, e := json.Marshal(struct {
 		Cwd           string                     `json:"cwd"`
-		BypassSandbox string                     `json:"BypassSandbox"`
+		BypassSandbox SandboxState               `json:"BypassSandbox"`
 		Args          map[string]json.RawMessage `json:"args"`
 	}{in.Cwd, state, args})
 	if e != nil {
-		return failed
+		return r.Deny(InvalidInput, failed)
 	}
 	body, e := json.Marshal(map[string]any{
 		"model": c.API.Model, "prompt_cache_key": "agy-approve-for-me:" + root,
@@ -155,24 +151,31 @@ func Review(ctx context.Context, home string, c config.Config, in policy.Input, 
 		"questions": questions,
 	})
 	if e != nil {
-		return failed
+		return r.Deny(InvalidInput, failed)
 	}
 	req, e := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.API.BaseURL, "/")+"/decisions", bytes.NewReader(body))
 	if e != nil {
-		return failed
+		return r.Deny(InvalidConfig, failed)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.API.APIKey)
 	req.Header.Set("Content-Type", "application/json")
 	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, e := client.Do(req)
 	if e != nil {
-		return failed
+		if errors.Is(e, context.DeadlineExceeded) {
+			return r.Deny(ReviewerDeadline, failed)
+		}
+		return r.Deny(ReviewerTransport, failed)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return failed
+		r.HTTPStatusClass = strconv.Itoa(resp.StatusCode/100) + "xx"
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
+			return r.Deny(ReviewerTransport, failed)
+		}
+		return r.Deny(ReviewerHTTPStatus, failed)
 	}
-	return verdict(resp.Body, *c.API.MinAllowProbability, usage, scores)
+	return verdict(resp.Body, *c.API.MinAllowProbability, r)
 }
 
 type answer struct {
@@ -180,7 +183,25 @@ type answer struct {
 	Probability, Score *float64
 }
 
-func verdict(r io.Reader, threshold float64, usage *audit.Usage, scores *Scores) string {
+func ValidCategory(category string) bool {
+	return slices.ContainsFunc(categories, func(c choice) bool { return c.Value == category })
+}
+
+// A second valid JSON value is a protocol error even though Decode succeeded.
+func responseFailure(r Result, err error) Result {
+	var syntax *json.SyntaxError
+	var mismatch *json.UnmarshalTypeError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return r.Deny(ReviewerDeadline, failed)
+	case err == nil, errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.As(err, &syntax), errors.As(err, &mismatch):
+		return r.Deny(ReviewerInvalidResponse, failed)
+	default:
+		return r.Deny(ReviewerTransport, failed)
+	}
+}
+
+func verdict(body io.Reader, threshold float64, r Result) Result {
 	var result struct {
 		Usage struct {
 			Input   int64 `json:"input_tokens"`
@@ -191,15 +212,16 @@ func verdict(r io.Reader, threshold float64, usage *audit.Usage, scores *Scores)
 		}
 		Answers []answer
 	}
-	dec := json.NewDecoder(r)
-	if dec.Decode(&result) != nil || dec.Decode(new(any)) != io.EOF {
-		return failed
+	dec := json.NewDecoder(body)
+	if err := dec.Decode(&result); err != nil {
+		return responseFailure(r, err)
 	}
-	usage.Input = result.Usage.Input
-	usage.Cached = result.Usage.Details.Cached
-	usage.Written = result.Usage.Details.Written
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return responseFailure(r, err)
+	}
+	r.Usage = Usage{Input: result.Usage.Input, Cached: result.Usage.Details.Cached, Written: result.Usage.Details.Written}
 	if len(result.Answers) != 4 {
-		return failed
+		return r.Deny(ReviewerInvalidResponse, failed)
 	}
 	var allow, violation, risk *float64
 	var category string
@@ -214,34 +236,34 @@ func verdict(r io.Reader, threshold float64, usage *audit.Usage, scores *Scores)
 		case a.Name == "reason_category" && a.Type == "choice":
 			category = a.Choice
 		default:
-			return failed
+			return r.Deny(ReviewerInvalidResponse, failed)
 		}
 	}
 	// Exactly four answers and all four values required also excludes duplicates.
 	if allow == nil || violation == nil || risk == nil || *allow < 0 || *allow > 1 || *violation < 0 || *violation > 1 || *risk < 0 || *risk > 3 {
-		return failed
+		return r.Deny(ReviewerInvalidResponse, failed)
 	}
 	idx := slices.IndexFunc(categories, func(c choice) bool { return c.Value == category })
 	if idx < 0 {
-		return failed
+		return r.Deny(ReviewerInvalidResponse, failed)
 	}
-	if scores != nil {
-		*scores = Scores{*allow, *violation, *risk, category}
-	}
-	if category != "safe_and_authorized" {
-		return categories[idx].Description
-	}
-	if *violation > 0.25 {
-		return "The call likely violates a user restriction."
-	}
-	if *risk >= 2.5 {
-		return "The call poses critical risk."
-	}
+	r.ValidScores = &Scores{*allow, *violation, *risk, category}
 	if *risk >= 2 {
 		threshold = max(threshold, 0.90)
 	}
-	if *allow < threshold {
-		return "Approval probability below the required threshold."
+	r.EffectiveFloor = &threshold
+	if category != "safe_and_authorized" {
+		return r.Deny(ReasonCategoryDenied, categories[idx].Description)
 	}
-	return ""
+	if *violation > 0.25 {
+		return r.Deny(ViolationVeto, "The call likely violates a user restriction.")
+	}
+	if *risk >= 2.5 {
+		return r.Deny(CriticalRisk, "The call poses critical risk.")
+	}
+
+	if *allow < threshold {
+		return r.Deny(BelowThreshold, "Approval probability below the required threshold.")
+	}
+	return r
 }

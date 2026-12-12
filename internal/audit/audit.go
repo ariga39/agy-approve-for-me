@@ -4,28 +4,20 @@ import (
 	"encoding/json"
 	"math"
 	"os"
-	"strings"
 	"syscall"
 	"time"
+
+	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
 )
 
-type Usage struct {
-	Input   int64 `json:"input_tokens"`
-	Cached  int64 `json:"cached_tokens"`
-	Written int64 `json:"cache_write_tokens"`
-}
-
 type metrics struct {
-	Usage
+	reviewer.Usage
 	HitRate float64  `json:"cache_hit_rate"`
 	Cost    *float64 `json:"estimated_cost_usd,omitempty"`
 }
 
-func (u *Usage) metrics(model string) *metrics {
-	if u == nil {
-		return nil
-	}
-	m := &metrics{Usage: *u}
+func usageMetrics(u reviewer.Usage, model string) *metrics {
+	m := &metrics{Usage: u}
 	if u.Input > 0 {
 		m.HitRate = math.Round(float64(u.Cached)*10000/float64(u.Input)) / 10000
 	}
@@ -33,18 +25,15 @@ func (u *Usage) metrics(model string) *metrics {
 	return m
 }
 
-// EstimatedCostUSD returns nil for models without a known rate.
-func (u Usage) EstimatedCostUSD(model string) *float64 {
-	if model == "gpt-6-luna" || strings.HasPrefix(model, "gpt-6-luna-") {
-		uncached := max(0, u.Input-u.Cached-u.Written)
-		cost := (float64(uncached)*0.10 + float64(u.Cached)*0.01 + float64(u.Written)*0.125) / 1_000_000
-		return &cost
-	}
-	return nil
-}
-
 // Never record arguments, response text or reasons.
-func Append(path, stage, decision string, start time.Time, model string, usage *Usage) error {
+func Append(path string, start time.Time, model string, r reviewer.Result) error {
+	if r.ValidScores != nil && !reviewer.ValidCategory(r.ValidScores.Category) {
+		return os.ErrInvalid
+	}
+	var m *metrics
+	if r.Stage == "review" {
+		m = usageMetrics(r.Usage, model)
+	}
 	f, e := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if e != nil {
 		return e
@@ -56,10 +45,28 @@ func Append(path, stage, decision string, start time.Time, model string, usage *
 	}
 	now := time.Now()
 	return json.NewEncoder(f).Encode(struct {
-		Time     time.Time `json:"time"`
-		Stage    string    `json:"stage"`
-		Decision string    `json:"decision"`
-		Latency  int64     `json:"latency_ms"`
+		Time     time.Time              `json:"time"`
+		Stage    string                 `json:"stage"`
+		Tool     reviewer.ToolFamily    `json:"tool_family"`
+		Decision string                 `json:"decision"`
+		Failure  reviewer.FailureClass  `json:"first_failing_check,omitempty"`
+		HTTP     string                 `json:"http_status_class,omitempty"`
+		Sandbox  reviewer.SandboxState  `json:"sandbox_state"`
+		Source   reviewer.SandboxSource `json:"sandbox_source"`
+		Floor    *float64               `json:"effective_floor,omitempty"`
+		*reviewer.Scores
+		Policy  string `json:"policy_version"`
+		Prompt  string `json:"prompt_version"`
+		Turns   string `json:"retained_turns_bucket"`
+		Bytes   string `json:"retained_bytes_bucket"`
+		Latency int64  `json:"latency_ms"`
 		*metrics
-	}{now.UTC(), stage, decision, now.Sub(start).Milliseconds(), usage.metrics(model)})
+	}{
+		Time: now.UTC(), Latency: now.Sub(start).Milliseconds(),
+		Stage: r.Stage, Tool: r.ToolFamily, Decision: r.Decision(),
+		Failure: r.FailureClass, HTTP: r.HTTPStatusClass,
+		Sandbox: r.SandboxState, Source: r.SandboxSource, Floor: r.EffectiveFloor, Scores: r.ValidScores,
+		Policy: reviewer.PolicyVersion, Prompt: reviewer.PromptVersion,
+		Turns: r.RetainedTurnBucket, Bytes: r.RetainedByteBucket, metrics: m,
+	})
 }
