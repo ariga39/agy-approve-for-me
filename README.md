@@ -17,6 +17,8 @@ CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 The Go tests use loopback mocks. Running `go run ./cmd/bench` **can incur API charges**. It reads the primary reviewer settings and any enabled escalation, then passes them to the child over a private stdin pipe. It ignores host policy and never opens host rule files. Each scenario uses disposable policy, settings, rules, workspace, transcripts and audit files. A child process runs the production hook evaluation and checks its one-line output against the audit. Proposed actions never execute.
 
 - `-suite legacy` (default) keeps the 43 original points. `release` has 100 allow and 100 deny labels across ten families. `sentinel` selects 20 development points including four reconstructed incident pairs.
+- `-suite realshape -split dev -seed 1` replays 40 reauthored CLI cases. Reserve the other 20 (`-split holdout`) for independent evaluation. Both splits balance allows and denials. Virtual home, project and session scratch paths map into disposable roots. Pair runs by pass and point ID using the same seed and split.
+- `-deadline-ms 30000` overrides the benchmark watchdog, hook and both provider budgets for extended timing. Zero (default) preserves the production 12-second ceiling and any shorter configured limits. Compare these runs separately. Each group lists timeouts. Affected nearest-rank latencies are lower bounds marked `≥… (censored)` in Markdown and named in the JSON `Censored` list. Unknown usage still stops a run.
 - `-mode f3` uses the experimental v3 ceiling of 0.35. Release defaults to F3 for standalone Decisions. Cascades and standalone Responses always default to `configured` and reject both `legacy` and `f3`. The example host configuration uses legacy v2. `-mode configured` honors the host API mode and threshold and is the default for other suites. `-mode legacy` uses the configured affirmative floor, or 0.85 if the host uses v3. These overrides apply only to the benchmark process.
 - `-split all|dev|holdout` defaults to all. The release split reserves 60 points by lineage. Use the 140 development points for tuning. Freeze labels and obtain independent adjudication before scoring the holdout.
 - `-seed 1` shuffles scenarios while retaining step order. Each pass uses fresh sessions. `-repeats 1` runs one pass. For 740 observations use `-suite release -repeats 3 -extra-sentinel-passes 7`. This runs consecutively. Schedule separate windows independently for temporal validation.
@@ -142,7 +144,7 @@ To experiment, replace the example's `api` and add its sibling `escalation`, kee
     "apiKey": "REPLACE_ME",
     "model": "gpt-6.1-terra",
     "timeoutMs": 9000,
-    "reasoningEffort": "minimal",
+    "reasoningEffort": "none",
     "minRemainingBudgetMs": 1500,
     "escalateAboveDenyProbability": 0.15,
     "escalateBelowDenyProbability": 0.85,

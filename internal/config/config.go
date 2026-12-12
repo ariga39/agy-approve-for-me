@@ -32,12 +32,22 @@ type Audit struct {
 	Enabled bool
 	Path    string
 }
+
+// ReviewerCapMS cannot be raised by host JSON.
+func (c Config) ReviewerCapMS() int64 {
+	if c.BenchmarkDeadlineMS > 0 {
+		return c.BenchmarkDeadlineMS
+	}
+	return 12000
+}
+
 type Config struct {
-	Files      []evidence.FileEvidence `json:"-"`
-	API        API
-	Escalation *Escalation `json:"escalation,omitempty"`
-	Policy     Policy
-	Audit      Audit
+	BenchmarkDeadlineMS int64                   `json:"-"`
+	Files               []evidence.FileEvidence `json:"-"`
+	API                 API
+	Escalation          *Escalation `json:"escalation,omitempty"`
+	Policy              Policy
+	Audit               Audit
 }
 
 func Expand(home, path string) string {
