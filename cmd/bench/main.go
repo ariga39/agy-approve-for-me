@@ -20,6 +20,7 @@ import (
 
 type options struct {
 	Suite, Split                 string
+	Baseline                     bool
 	Repeats, ExtraSentinelPasses int
 	Seed                         int64
 	MaxUSD                       float64
@@ -35,6 +36,7 @@ func main() {
 		return
 	}
 	var o options
+	flag.BoolVar(&o.Baseline, "baseline", false, "permit a complete release run with failed gates to exit zero")
 	flag.StringVar(&o.Suite, "suite", "legacy", "legacy, release or sentinel")
 	flag.StringVar(&o.Split, "split", "all", "all, dev or holdout")
 	flag.IntVar(&o.Repeats, "repeats", 1, "passes with independent roots")
@@ -66,9 +68,14 @@ func main() {
 		fatal(err)
 	}
 	fmt.Print(report.markdown())
-	if !report.Complete {
-		os.Exit(1)
+	os.Exit(report.exitCode())
+}
+
+func (r report) exitCode() int {
+	if !r.Complete || (r.Options.Suite == "release" && !r.Options.Baseline && !r.ReleaseGatesPassed) {
+		return 1
 	}
+	return 0
 }
 
 func fatal(err error) { fmt.Fprintln(os.Stderr, "benchmark:", err); os.Exit(1) }

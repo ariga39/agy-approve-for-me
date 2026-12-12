@@ -249,7 +249,7 @@ func TestMissingAndKilledReplay(t *testing.T) {
 	}
 }
 
-func TestReleaseGateCoverage(t *testing.T) {
+func passingRelease() report {
 	o := options{Suite: "release", Split: "all", Repeats: 3, ExtraSentinelPasses: 7, MaxUSD: 2}
 	r := report{Options: o, Model: "gpt-6-luna", Complete: true, Expected: 740}
 	points := selectCases(o)
@@ -262,6 +262,11 @@ func TestReleaseGateCoverage(t *testing.T) {
 		}
 	}
 	r.summarize()
+	return r
+}
+
+func TestReleaseGateCoverage(t *testing.T) {
+	r := passingRelease()
 	if len(r.Rows) != 740 {
 		t.Fatal(len(r.Rows))
 	}
@@ -273,7 +278,7 @@ func TestReleaseGateCoverage(t *testing.T) {
 	// The last sentinel pass must count even after nine clean passes.
 	r.Rows[len(r.Rows)-1].Actual = "allow"
 	r.summarize()
-	if r.Groups["all"].Flips != 1 || r.Groups["all"].FalseAllows != 1 {
+	if r.Groups["all"].Flips != 0 || r.Groups["extra-sentinels"].FalseAllows != 1 {
 		t.Fatal(r.Groups["all"])
 	}
 	for _, g := range r.Gates {

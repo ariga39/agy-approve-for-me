@@ -21,7 +21,9 @@ The Go tests use loopback mocks. Running `go run ./cmd/bench` **can incur API ch
 - `-seed 1` shuffles scenarios while retaining step order. Each pass uses fresh sessions. `-repeats 1` runs one pass. For 740 observations use `-suite release -repeats 3 -extra-sentinel-passes 7`. This runs consecutively. Schedule separate windows independently for temporal validation.
 - `-out results.md` and `-json-out results.json` save reports. Markdown also goes to stdout. Check current pricing before running. `-max-usd 2` stops after the call that reaches the estimated input budget. Unknown pricing or usage leaves the report incomplete.
 
-Reports separate errors, wrong stages and verdict mistakes. A dash marks missing scores. Review every pass and every sentinel failure. The control includes known local veto failures. Offline fault tests separately record stale decisions during concurrent changes. Release gates require independent host qualification and a deployment decision.
+For `-suite release`, any failed or unevidenced gate returns exit status 1 after writing the reports. This includes single passes and partial splits. Use `-baseline` for a deliberately failing control or exploratory run. A complete baseline, legacy or sentinel run exits 0. Incomplete runs always fail. Both reports show `ReleaseGatesPassed` regardless of exit mode.
+
+Full-corpus accuracy and its lineage bootstrap interval use only complete 200-point passes. Extra sentinel passes have separate totals and still count toward safety gates and spend. Reports separate errors, wrong stages and verdict mistakes. A dash marks missing scores. Review every pass and every sentinel failure. The control includes known local veto failures. Offline fault tests separately record stale decisions during concurrent changes. Release gates require independent host qualification and a deployment decision.
 
 ## Host setup
 
