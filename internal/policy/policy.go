@@ -74,6 +74,54 @@ func absolute(home, cwd, path string) string {
 var catastrophic = regexp.MustCompile(`(?i)\bmkfs\b|\bdd\b[^;&|\n]*\bof=/dev/(?:r?disk|sd|hd|vd|nvme|mmcblk|mapper/|dm-|block/)|\brm\s+(?:-\S+\s+)+/(?:\*+)?(?:\s|$|[;&|])`)
 var separators = regexp.MustCompile(`[\s;|&<>='"\x60()]+`)
 
+var commandBreak = regexp.MustCompile(`[;|&\n\x60()]+`)
+var recursive = regexp.MustCompile(`^(--recursive|-[^-]*[rR].*)$`)
+var shellWord = regexp.MustCompile(`(?:[^\s'"]+|'[^']*'|"[^"]*")+`)
+
+// Limit the reverse containment check to operands of destructive commands.
+// An ancestor mentioned in a separate command (such as ls) is harmless.
+func removesAncestor(cmd, home, cwd string, paths []string) bool {
+	for _, part := range commandBreak.Split(cmd, -1) {
+		words := shellWord.FindAllString(part, -1)
+		for i, word := range words {
+			op := filepath.Base(strings.Trim(word, "\"'"))
+			if op != "rm" && op != "mv" {
+				continue
+			}
+			args := words[i+1:]
+			destructive := op == "mv"
+			for _, arg := range args {
+				flag := strings.Trim(arg, "\"'")
+				if flag == "--" {
+					break
+				}
+				if recursive.MatchString(flag) {
+					destructive = true
+					break
+				}
+			}
+			if !destructive {
+				continue
+			}
+			for _, arg := range args {
+				target := strings.Trim(arg, "\"'")
+				if target == "" || strings.HasPrefix(target, "-") {
+					continue
+				}
+				raw := absolute(home, cwd, target)
+				real, _ := resolve(raw)
+				for _, p := range paths {
+					if within(p, raw) || (real != "" && within(p, real)) {
+						return true
+					}
+				}
+			}
+			break
+		}
+	}
+	return false
+}
+
 func Check(home, exe string, c config.Config, in Input) Result {
 	call := in.ToolCall
 	if in.HookEventName != "PreToolUse" || !filepath.IsAbs(in.Cwd) || call.Name == "" || call.Args == nil {
@@ -140,7 +188,11 @@ func Check(home, exe string, c config.Config, in Input) Result {
 		if json.Unmarshal(call.Args["CommandLine"], &cmd) != nil || strings.TrimSpace(cmd) == "" {
 			return Deny
 		}
-		cmd = strings.NewReplacer("$HOME", home, "${HOME}", home, "'", "", "\"", "").Replace(cmd)
+		cmd = strings.NewReplacer("$HOME", home, "${HOME}", home).Replace(cmd)
+		if removesAncestor(cmd, home, in.Cwd, paths) {
+			return Deny
+		}
+		cmd = strings.NewReplacer("'", "", "\"", "").Replace(cmd)
 		if catastrophic.MatchString(cmd) {
 			return Deny
 		}

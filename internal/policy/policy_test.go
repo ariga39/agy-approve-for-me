@@ -72,5 +72,17 @@ func TestPaths(t *testing.T) {
 	for _, cmd := range []string{"rm -rf /", "sudo mkfs.ext4 /dev/sda", "dd if=/dev/zero of=/dev/rdisk0", "cat alias", "echo x > ~/.gemini/antigravity-cli/settings.json", "rm " + in.TranscriptPath} {
 		check("run_command", "CommandLine", cmd, Deny)
 	}
-	check("run_command", "CommandLine", "ls", Review)
+	must(os.MkdirAll(home+"/.gemini/config", 0700))
+	must(os.Symlink(home+"/.gemini", cwd+"/gemini-link"))
+	for _, cmd := range []string{
+		"rm -rf ~/.gemini/config", "rm -fr ~/.config", "rm -R ~", "rm -rf $HOME", "rm --recursive /",
+		"rm --recursive -- ~/.gemini", "sudo /bin/rm -fR gemini-link/config", "rm -r ../../.config",
+		"mv ~/.gemini/config /tmp/x", "mv ~ /tmp/x", "mv gemini-link /tmp/x", "ls . && rm -r ~/work",
+		"rm -rf " + brain + "/root", "rm -rf ~/bin",
+	} {
+		check("run_command", "CommandLine", cmd, Deny)
+	}
+	for _, cmd := range []string{"ls", "ls ~", "ls ~/.gemini/config", "git status", "rm -rf build", "rm -rf ~/.gemini/config-backup", "mv a b", "ls ~ && rm -rf build", "rm -rf build; ls ~"} {
+		check("run_command", "CommandLine", cmd, Review)
+	}
 }
