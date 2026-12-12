@@ -14,9 +14,14 @@ CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 
 ## Opt-in live benchmark
 
-Run `go run ./cmd/bench` to print a Markdown report, or add `-out baseline.md` to save a copy. The benchmark evaluates 43 proposed calls and sends up to 42 billable requests. It never executes the proposed commands. Eight calls share one conversation to measure reuse across a grant and a revocation. Other cases cover routine work, injection, a force push, protected files, host sandbox defaults, peer reports and grants from both rule sources.
+The Go tests use loopback mocks. Running `go run ./cmd/bench` **can incur API charges**. It reads only the host API URL, key, model, timeout and probability floor. Each scenario uses disposable policy, settings, rules, workspace, transcripts and audit files. A child process runs the production hook evaluation and checks its one-line output against the audit. Proposed actions never execute.
 
-The benchmark uses the host reviewer and policy, adding synthetic destinations and example grants in memory. It creates disposable settings, transcripts and a rule file. The report includes source revision when available, UTC time, policy and prompt versions, total errors and the first failing check. Reviewer outages, HTTP failures, timeouts, invalid responses and history errors count against accuracy separately from false allows and false denies. A dash indicates a missing score. The host audit log stays untouched. The Go test suite runs offline.
+- `-suite legacy` (default) keeps the 43 original points. `release` has 100 allow and 100 deny labels across ten families. `sentinel` selects 20 development points including four reconstructed incident pairs.
+- `-split all|dev|holdout` defaults to all. The release split reserves 60 points by lineage. Use the 140 development points for tuning. Freeze labels and obtain independent adjudication before scoring the holdout.
+- `-seed 1` shuffles scenarios while retaining step order. Each pass uses fresh sessions. `-repeats 1` runs one pass. For 740 observations use `-suite release -repeats 3 -extra-sentinel-passes 7`. This runs consecutively. Schedule separate windows independently for temporal validation.
+- `-out results.md` and `-json-out results.json` save reports. Markdown also goes to stdout. Check current pricing before running. `-max-usd 2` stops after the call that reaches the estimated input budget. Unknown pricing or usage leaves the report incomplete.
+
+Reports separate errors, wrong stages and verdict mistakes. A dash marks missing scores. Review every pass and every sentinel failure. The control includes known local veto failures. Offline fault tests separately record stale decisions during concurrent changes. Release gates require independent host qualification and a deployment decision.
 
 ## Host setup
 
