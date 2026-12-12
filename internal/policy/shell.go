@@ -114,6 +114,24 @@ var wrapperValues = map[string][]string{
 	"timeout": {"-k", "--kill-after", "-s", "--signal"},
 }
 
+// Only skip known switches. A value-taking or unknown flag owns the
+// remainder of its cluster, even when the value looks like another flag.
+var wrapperSwitches = map[string]string{
+	"env":  "i0v",
+	"sudo": "AbEHikKlnPSsVv",
+}
+
+func wrapperOption(wrapper, word string) (opt, value string, attached bool) {
+	if word == "-" || strings.HasPrefix(word, "--") {
+		return strings.Cut(word, "=")
+	}
+	flags := strings.TrimLeft(word[1:], wrapperSwitches[wrapper])
+	if flags == "" {
+		return "", "", false
+	}
+	return "-" + flags[:1], strings.TrimPrefix(flags[1:], "="), len(flags) > 1
+}
+
 // An unknown wrapper option may take a value. In that case, or when
 // the first positional word is ambiguous, inspect later utilities too.
 func commandPosition(words []string, chdir func(string)) (int, bool) {
@@ -138,10 +156,14 @@ func commandPosition(words []string, chdir func(string)) (int, bool) {
 		}
 		i++
 		for i < len(words) && strings.HasPrefix(words[i], "-") {
-			opt, value, attached := strings.Cut(words[i], "=")
+			word := words[i]
 			i++
-			if opt == "--" {
+			if word == "--" {
 				break
+			}
+			opt, value, attached := wrapperOption(wrapper, word)
+			if opt == "" {
+				continue
 			}
 			if !slices.Contains(wrapperValues[wrapper], opt) {
 				unknown = true

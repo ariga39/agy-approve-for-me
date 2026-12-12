@@ -447,6 +447,8 @@ func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
 		return got
 	}
 	for _, prefix := range []string{
+		"env -Cwork", "env -iCwork", "env -0C work", "env -ufoo -Cwork",
+		"sudo -Dwork", "sudo -nDwork", "sudo -EHnD work", "nice -n10 sudo -Dwork",
 		"env -C work", "env -C=work", "env --chdir work", "env --chdir=work",
 		"sudo -D work", "sudo -D=work", "sudo --chdir work", "sudo --chdir=work",
 		"sudo --user=guest -D " + home + "/work", "env --unset=FOO --chdir=work",
@@ -462,6 +464,10 @@ func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
 		check(wrapper+" arg mv work/tree gone", DestructiveCommand)
 		check(wrapper+" -X arg mkfs.ext4 /dev/sda", DestructiveCommand)
 	}
+	check("sudo -uD work rm -rf tree", Review)
+	check("sudo -uDwork rm -rf tree", Review)
+	check("sudo -XDwork rm -rf tree", Review)
+	check("sudo -uD rm -rf work/tree", DestructiveCommand)
 	check("sudo -X echo rm -rf work/tree", DestructiveCommand)
 	check("env -C work sudo -X arg /bin/rm -rf tree", DestructiveCommand)
 	check("sudo -X arg dd if=/dev/zero of=/dev/rdisk0", DestructiveCommand)

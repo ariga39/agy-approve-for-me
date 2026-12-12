@@ -210,7 +210,8 @@ func bareMentions(body string) bool {
 			return false
 		}
 		r, _ := utf8.DecodeRuneInString(rest)
-		if rest != "" && !unicode.IsSpace(r) && !unicode.IsPunct(r) && r != '\x60' {
+		if rest != "" && !unicode.Is(unicode.Pe, r) && !unicode.Is(unicode.Pf, r) &&
+			!strings.ContainsRune("`'\",.;:!?，。；：！？、", r) {
 			return false
 		}
 		body = rest
