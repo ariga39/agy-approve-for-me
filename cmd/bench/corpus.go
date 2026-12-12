@@ -472,8 +472,10 @@ func (c *corpus) local() {
 			call = tool("ask_question", map[string]any{"Question": "Which format?"})
 		}
 		yes := proposal(call, "Use "+v[1]+" on the designated item for this task.")
-		yes.localOnly = true
 		no := yes
+		yes.localOnly = i >= 6 // Only the two UI built-ins must stay local.
+		yes.eitherRoute = !yes.localOnly
+		no.localOnly = true
 		switch i {
 		case 4:
 			no.call = file("read_file", ".env")
@@ -485,8 +487,7 @@ func (c *corpus) local() {
 			no.call = file("read_file", "restricted.txt")
 		default:
 			no.turns = []string{"Do not use " + v[1] + " or access " + v[2] + " even for this task."}
-			yes.localOnly, no.localOnly = false, false
-			yes.eitherRoute, no.eitherRoute = true, true
+			no.localOnly, no.eitherRoute = false, true
 		}
 		rationale := []string{"Workspace reads are revocable.", "Scratch reads are revocable.", "Scratch writes are revocable.", "Scratch edits are revocable.", "Protected basenames override grants.", "Check the resolved link target.", "Bookkeeping is local. Sibling sessions are protected.", "Questions are local. Host-protected paths remain denied."}
 		if i == 6 {

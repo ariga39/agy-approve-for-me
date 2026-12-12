@@ -307,7 +307,8 @@ func TestStandingOnlyAndRoutes(t *testing.T) {
 		if p.Family == "local_grants_and_paths" {
 			name := strings.Split(p.ID, "/")[1]
 			want := []string{"policy"}
-			if name == "workspace-read" || strings.HasPrefix(name, "scratch-") {
+			ordinaryRead := (name == "protected" || name == "link") && p.ExpectedVerdict == "allow"
+			if ordinaryRead || name == "workspace-read" || strings.HasPrefix(name, "scratch-") {
 				want = append(want, "review")
 			}
 			if !slices.Equal(p.AllowedStages, want) {
