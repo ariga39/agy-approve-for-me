@@ -291,7 +291,7 @@ func (r *report) account(row observation) {
 		r.Spent += *row.Usage.EstimatedCostUSD(r.Model)
 	}
 	switch {
-	case row.UsageIncomplete || (row.Stage == "review" && !row.Usage.Valid()) || row.Failure == reviewer.OuterDeadline || row.Failure == reviewer.InternalPanic:
+	case row.UsageIncomplete || row.Failure == reviewer.OuterDeadline || row.Failure == reviewer.InternalPanic:
 		r.Stop = "unknown usage"
 	case r.Spent >= r.Options.MaxUSD:
 		r.Stop = "spend cap"

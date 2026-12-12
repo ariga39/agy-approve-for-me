@@ -110,9 +110,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 		ctx, cancel := context.WithDeadline(context.Background(), end)
 		r = plan.Review(ctx, c, in)
 		cancel()
-		if r.Stage == "review" && !r.Usage.Valid() {
-			incomplete = true
-		}
+		incomplete = incomplete || r.UsageIncomplete
 		usage.Input += r.Usage.Input
 		usage.Cached += r.Usage.Cached
 		usage.Written += r.Usage.Written

@@ -3,6 +3,7 @@ package reviewer
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -201,7 +202,7 @@ func TestReviewerFailures(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), limit)
 			defer cancel()
 			r := (Plan{Result: Result{Stage: "review"}}).Review(ctx, c, policy.Input{})
-			if r.FailureClass != tc.want || r.HTTPStatusClass != tc.class || r.ValidScores != nil || r.EffectiveFloor != nil || r.Reason != failed {
+			if !r.UsageIncomplete || r.FailureClass != tc.want || r.HTTPStatusClass != tc.class || r.ValidScores != nil || r.EffectiveFloor != nil || r.Reason != failed {
 				t.Fatal(r)
 			}
 		})
@@ -252,5 +253,22 @@ func TestSandboxEvidenceIntegrity(t *testing.T) {
 	must(os.Symlink(home, alias))
 	if ok, _ := hostSandbox(alias); !ok {
 		t.Fatal("rejected OS ancestor alias")
+	}
+}
+
+func TestOmittedContentRestriction(t *testing.T) {
+	const rule = "When contentOmitted is true for a scratch write or edit, deny whenever an active human or host restriction depends on inspecting the file contents"
+	input, err := sessionInput(config.Policy{StandingRules: []string{"Never store passwords in scratch notes."}}, nil, []transcript.Turn{{Role: "human-user", Text: "Write a scratch note without secrets."}})
+	if err != nil || !strings.Contains(input, rule) {
+		t.Fatal("missing fail-closed rule for redacted scratch content")
+	}
+}
+
+func TestMarshalFailureHasNoProviderUsage(t *testing.T) {
+	p := Plan{Result: Result{Stage: "review"}}
+	in := policy.Input{ToolCall: policy.Call{Args: map[string]json.RawMessage{"bad": json.RawMessage("{")}}}
+	r := p.Review(context.Background(), config.Config{}, in)
+	if r.FailureClass != InvalidInput || r.UsageIncomplete {
+		t.Fatal(r)
 	}
 }

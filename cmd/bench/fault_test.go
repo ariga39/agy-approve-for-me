@@ -537,3 +537,20 @@ func TestIncompleteUsageSurvivesReevaluation(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidSandboxFlagHasNoProviderUsage(t *testing.T) {
+	f, in := setupReplay(t, proposal(command("ls", false), "List the workspace."))
+	in.ToolCall.Args["BypassSandbox"] = json.RawMessage(`"false"`)
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("local failure reached provider") }))
+	defer srv.Close()
+	row, err := f.replay(context.Background(), mockAPI(srv.URL), in)
+	// AuditMatched compares the audit usage_incomplete flag with the hook result.
+	if err != nil || !row.AuditMatched || row.Stage != "review" || row.Failure != reviewer.InvalidSandboxFlag || row.UsageIncomplete || row.Actual != "deny" {
+		t.Fatal(err, row)
+	}
+	r := report{Model: "gpt-6-luna", Options: options{MaxUSD: 2}}
+	r.account(row)
+	if r.Stop != "" || r.Spent != 0 {
+		t.Fatal(r.Stop, r.Spent)
+	}
+}
