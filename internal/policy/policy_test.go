@@ -486,6 +486,8 @@ func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
 		"find work/missing -execdir rm -rf tree {} +",
 		`watch --interval=1 -- 'rm -rf work/tree'`, `parallel -j 2 'rm -rf work/tree' ::: a`,
 		"watch -X echo rm -rf work/tree",
+		`parallel --timeout 5 'rm -rf work/tree' ::: a`, `watch -X 5 'rm -rf work/tree'`,
+		`find work -execdir watch -X 5 'rm -rf tree' {} +`,
 		`find . -exec sh -c 'rm -rf ~' \;`, `find . -exec bash -c 'rm -rf work/tree' \;`,
 		`sudo -X arg eval 'rm -rf work/tree'`, `xargs sh -c 'rm -rf work/tree'`,
 		`watch 'rm -rf work/tree'`, `watch -n 1 'mkfs.ext4 /dev/sda'`,

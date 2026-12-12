@@ -283,14 +283,14 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 				}
 			}
 		}
-		consumed := cmd == "eval"
-		if cmd == "watch" || cmd == "parallel" {
-			n, unknown := wrapperOptions(cmd, operands, nil)
+		payloadWrapper := cmd == "watch" || cmd == "parallel"
+		unknown := false
+		if payloadWrapper {
+			var n int
+			n, unknown = wrapperOptions(cmd, operands, nil)
 			operands = operands[n:]
-			// An unknown option may consume the apparent command name.
-			consumed = !unknown
 		}
-		if result := a.blockedUtility(cmd, operands, home, cwd, blocked); result != Review {
+		if result := a.blockedUtility(cmd, operands, unknown, home, cwd, blocked); result != Review {
 			return result
 		}
 		for _, root := range roots {
@@ -304,11 +304,11 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 				}
 				return blocked(path, mode)
 			}
-			if result := a.blockedUtility(cmd, operands, home, root, check); result != Review {
+			if result := a.blockedUtility(cmd, operands, unknown, home, root, check); result != Review {
 				return result
 			}
 		}
-		if consumed {
+		if cmd == "eval" || payloadWrapper && !unknown {
 			return Review
 		}
 	}
@@ -336,7 +336,7 @@ func findRoots(args []string, home, cwd string) []string {
 	return roots
 }
 
-func (a *PolicyOutcome) blockedUtility(cmd string, args []string, home, cwd string, blocked pathCheck) Result {
+func (a *PolicyOutcome) blockedUtility(cmd string, args []string, unknown bool, home, cwd string, blocked pathCheck) Result {
 	switch cmd {
 	case "rm":
 		return blockedRemoval(args, home, cwd, blocked)
@@ -350,6 +350,15 @@ func (a *PolicyOutcome) blockedUtility(cmd string, args []string, home, cwd stri
 			return a.blockedCommand(args[0], home, cwd, blocked)
 		}
 		if len(args) > 1 {
+			// An unknown option may consume the apparent command name,
+			// leaving a later word as the entire command string.
+			if unknown {
+				for _, arg := range args {
+					if result := a.blockedCommand(arg, home, cwd, blocked); result != Review {
+						return result
+					}
+				}
+			}
 			return a.blockedSegment(args, home, cwd, blocked)
 		}
 	case "sh", "bash", "dash", "zsh", "ksh", "fish":
