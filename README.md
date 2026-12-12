@@ -144,7 +144,7 @@ To experiment, replace the example's `api` and add its sibling `escalation`, kee
     "apiKey": "REPLACE_ME",
     "model": "gpt-6.1-terra",
     "timeoutMs": 9000,
-    "reasoningEffort": "minimal",
+    "reasoningEffort": "none",
     "minRemainingBudgetMs": 1500,
     "escalateAboveDenyProbability": 0.15,
     "escalateBelowDenyProbability": 0.85,
