@@ -4,21 +4,31 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // Keep the proof language smaller than shell syntax. Only a single complete
 // literal command is eligible. Never strip an unrecognized suffix or operator.
 var literalLine = regexp.MustCompile(`^[ \t]*[a-z]+(?:[ \t]+(?:[a-zA-Z0-9_./%:+,-]+|'[a-zA-Z0-9_./%:+, -]*'|"[a-zA-Z0-9_./%:+, -]*"|'%s\\n'))*[ \t]*$`)
 
-func inspectionOperands(line string) ([]string, bool) {
-	if !literalLine.MatchString(line) {
+func inspectionOperands(line string, file *syntax.File) ([]string, bool) {
+	if len(file.Stmts) != 1 || !literalLine.MatchString(line) {
 		return nil, false
 	}
-	words := shellToken.FindAllString(line, -1)
-	args := words[1:]
-	for i, arg := range args {
-		args[i] = unquote.Replace(arg)
+	stmt := file.Stmts[0]
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || stmt.Background || stmt.Negated || len(stmt.Redirs) != 0 || len(call.Assigns) != 0 || len(call.Args) == 0 {
+		return nil, false
 	}
+	words := make([]string, len(call.Args))
+	for i, arg := range call.Args {
+		words[i], ok = shellWord(arg, "")
+		if !ok {
+			return nil, false
+		}
+	}
+	args := words[1:]
 	switch words[0] {
 	case "echo", "printf":
 		for _, arg := range args {

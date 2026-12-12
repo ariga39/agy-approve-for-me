@@ -8,76 +8,10 @@ import (
 	"strings"
 )
 
-// Recognize literal words and command boundaries without evaluating shell code.
-var shellToken = regexp.MustCompile(`&&|\|\||[0-9]*[<>]+&?|[;|&\n\x60()]|(?:[^\s;|&<>\x60()'"]+|'[^']*'|"[^"]*")+`)
-var redirect = regexp.MustCompile(`^[0-9]*[<>]+&?$`)
-var unquote = strings.NewReplacer("'", "", "\"", "")
-
 // Capture even a cwd with no literal operands (for example, pwd).
 func (a *PolicyOutcome) trackDir(dir string) {
 	real, _ := resolve(dir)
 	a.Targets = append(a.Targets, real)
-}
-
-func (a *PolicyOutcome) blockedCommand(cmd, home, cwd string, blocked pathCheck) Result {
-	a.trackDir(cwd)
-	var stack, words []string
-	comment, redirected := false, false
-	for _, token := range shellToken.FindAllString(cmd+"\n", -1) {
-		switch token {
-		case "&&", "||", ";", "\n", "&", "|", "(", ")", "`":
-		default:
-			if strings.HasPrefix(token, "#") {
-				comment = true
-			}
-			if comment {
-				continue
-			}
-			if redirect.MatchString(token) {
-				redirected = true
-				continue
-			}
-			if strings.Contains(token, "\"") && (strings.Contains(token, "$(") || strings.Contains(token, "\x60")) {
-				if result := a.blockedCommand(unquote.Replace(token), home, cwd, blocked); result != Review {
-					return result
-				}
-			}
-			word := unquote.Replace(token)
-			if redirected {
-				redirected = false
-				if blocked(absolute(home, cwd, word), literalWord) != Review {
-					return Deny
-				}
-				continue
-			}
-			words = append(words, word)
-			continue
-		}
-		if comment && token != "\n" {
-			continue
-		}
-		comment, redirected = false, false
-		if len(words) > 0 {
-			if result := a.blockedSegment(words, home, cwd, blocked); result != Review {
-				return result
-			}
-			if words[0] == "cd" && token != "|" && token != "&" && token != "||" {
-				cwd = changeDir(home, cwd, words[1:])
-				a.trackDir(cwd)
-			}
-			words = words[:0]
-		}
-		switch token {
-		case "(":
-			stack = append(stack, cwd)
-		case ")":
-			if n := len(stack); n > 0 {
-				cwd = stack[n-1]
-				stack = stack[:n-1]
-			}
-		}
-	}
-	return Review
 }
 
 func changeDir(home, cwd string, args []string) string {
@@ -169,7 +103,7 @@ func wrapperOptions(wrapper string, words []string, chdir func(string)) (int, bo
 // An unknown wrapper option may take a value. In that case, or when
 // the first positional word is ambiguous, inspect later utilities too.
 func commandPosition(words []string, chdir func(string)) (int, bool) {
-	unknown := false
+	unknown, wrapped := false, false
 	i := 0
 	for i < len(words) {
 		if assignment.MatchString(words[i]) {
@@ -181,13 +115,14 @@ func commandPosition(words []string, chdir func(string)) (int, bool) {
 			wrapper = "timeout"
 		}
 		switch wrapper {
-		case "{", "timeout", "sudo", "env", "command", "exec", "nohup", "time", "doas", "nice", "xargs", "builtin",
-			"setsid", "chrt", "ionice", "taskset", "stdbuf", "if", "then", "else", "elif", "do", "while", "until", "coproc", "!":
-		case "rg", "grep", "egrep", "fgrep", "git", "echo", "printf":
+		case "timeout", "sudo", "env", "command", "exec", "nohup", "time", "doas", "nice", "xargs", "builtin",
+			"setsid", "chrt", "ionice", "taskset", "stdbuf":
+		case "rg", "grep", "egrep", "fgrep", "git", "echo", "printf", "ls", "cat", "head", "tail", "wc", "sort", "uniq", "test", "find", "rm", "mv", "dd", "sh", "bash", "dash", "fish", "ksh", "zsh":
 			return i, unknown
 		default:
-			return i, true
+			return i, unknown || wrapped
 		}
+		wrapped = true
 		i++
 		n, ambiguous := wrapperOptions(wrapper, words[i:], chdir)
 		i += n
@@ -199,11 +134,21 @@ func commandPosition(words []string, chdir func(string)) (int, bool) {
 	return i, false
 }
 
-func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked pathCheck) Result {
+func (a *shellAnalysis) blockedSegment(words []string, home, cwd string, blocked pathCheck) Result {
+	a.work += len(words)
+	if a.work > maxShellWork || a.depth >= maxShellDepth {
+		return Deny
+	}
+	a.depth++
+	defer func() { a.depth-- }()
 	// Wrapper chdir affects only this command, never the enclosing shell.
 	original := cwd
 	denied := false
 	start, scan := commandPosition(words, func(dir string) {
+		if strings.HasPrefix(dir, dynamicWord) {
+			denied = true
+			return
+		}
 		cwd = absolute(home, cwd, dir)
 		a.trackDir(cwd)
 		if blocked(cwd, literalWord) != Review {
@@ -233,6 +178,7 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 		if i < start {
 			dir = original
 		}
+		word = strings.TrimPrefix(word, dynamicWord)
 		parts := separators.Split(word, -1)
 		if len(parts) > 1 {
 			parts = append(parts, word)
@@ -249,26 +195,27 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 			}
 		}
 	}
-	if !scan {
-		return Review
-	}
-	var roots []string
-	for i := start; i < len(words); i++ {
-		if name == "find" {
-			switch words[i] {
-			case "-execdir", "-okdir":
-				roots = findRoots(args, home, cwd)
-			case "+":
-				if words[i-1] == "{}" {
-					roots = nil
-				}
-			}
+	if name == "find" {
+		if r := a.find(args, home, cwd, blocked); r != Review {
+			return r
 		}
+	}
+	for i := start; i < len(words) && (i == start || scan); i++ {
 		cmd := filepath.Base(words[i])
 		operands := words[i+1:]
+		if strings.HasPrefix(words[i], dynamicWord) {
+			return Deny
+		}
 		// Avoid rebuilding a long command tail for every ordinary argument.
 		lower := strings.ToLower(cmd)
-		if strings.HasPrefix(lower, "mkfs") || strings.HasPrefix(lower, "dd") || strings.HasPrefix(lower, "rm") {
+		if strings.HasPrefix(lower, "mkfs") {
+			return DestructiveCommand
+		}
+		if lower == "dd" || lower == "rm" {
+			a.work += len(operands)
+			if a.work > maxShellWork {
+				return Deny
+			}
 			if catastrophic.MatchString(cmd + " " + strings.Join(operands, " ")) {
 				return DestructiveCommand
 			}
@@ -289,27 +236,64 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 			var n int
 			n, unknown = wrapperOptions(cmd, operands, nil)
 			operands = operands[n:]
+			scan = scan || unknown
+		}
+		if cmd == "mv" || cmd == "rm" || cmd == "dd" {
+			for _, arg := range operands {
+				if strings.HasPrefix(arg, dynamicWord) && !(cmd == "rm" && strings.TrimRight(arg, "*") == dynamicWord+"/") {
+					return Deny
+				}
+			}
 		}
 		if result := a.blockedUtility(cmd, operands, unknown, home, cwd, blocked); result != Review {
 			return result
 		}
-		for _, root := range roots {
-			// The match may be anywhere below the root. Check the whole
-			// subtree only for operations that can destroy an ancestor.
-			check := func(path string, mode pathMode) Result {
-				if mode == destructiveTarget {
-					if result := blocked(root, mode); result != Review {
-						return result
-					}
-				}
-				return blocked(path, mode)
-			}
-			if result := a.blockedUtility(cmd, operands, unknown, home, root, check); result != Review {
-				return result
-			}
-		}
 		if cmd == "eval" || payloadWrapper && !unknown {
 			return Review
+		}
+	}
+	return Review
+}
+
+// find passes an argv, not shell source. With -execdir each matching
+// directory may be the child cwd, including a file start's parent.
+func (a *shellAnalysis) find(args []string, home, cwd string, blocked pathCheck) Result {
+	var roots []string
+	for i, arg := range args {
+		switch arg {
+		case "-exec", "-ok", "-execdir", "-okdir":
+			child := args[i+1:]
+			a.work += len(child)
+			if a.work > maxShellWork {
+				return Deny
+			}
+			for j, w := range child {
+				if w == ";" || w == "+" && j > 0 && child[j-1] == "{}" {
+					child = child[:j]
+					break
+				}
+			}
+			if r := a.blockedSegment(child, home, cwd, blocked); r != Review {
+				return r
+			}
+			if strings.HasSuffix(arg, "dir") {
+				if roots == nil {
+					roots = findRoots(args, home, cwd)
+				}
+				for _, root := range roots {
+					check := func(path string, mode pathMode) Result {
+						if mode == destructiveTarget {
+							if r := blocked(root, mode); r != Review {
+								return r
+							}
+						}
+						return blocked(path, mode)
+					}
+					if r := a.blockedSegment(child, home, root, check); r != Review {
+						return r
+					}
+				}
+			}
 		}
 	}
 	return Review
@@ -336,39 +320,47 @@ func findRoots(args []string, home, cwd string) []string {
 	return roots
 }
 
-func (a *PolicyOutcome) blockedUtility(cmd string, args []string, unknown bool, home, cwd string, blocked pathCheck) Result {
+func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, home, cwd string, blocked pathCheck) Result {
 	switch cmd {
 	case "rm":
 		return blockedRemoval(args, home, cwd, blocked)
 	case "mv":
 		return blockedMove(args, home, cwd, blocked)
 	case "eval":
-		return a.blockedCommand(strings.Join(args, " "), home, cwd, blocked)
+		return a.script(strings.Join(args, " "), cwd, blocked)
 	case "watch", "parallel":
 		// Re-tokenize a command string, but preserve word boundaries for argv.
 		if len(args) == 1 {
-			return a.blockedCommand(args[0], home, cwd, blocked)
+			return a.script(args[0], cwd, blocked)
 		}
 		if len(args) > 1 {
 			// An unknown option may consume the apparent command name,
 			// leaving a later word as the entire command string.
 			if unknown {
 				for _, arg := range args {
-					if result := a.blockedCommand(arg, home, cwd, blocked); result != Review {
+					if result := a.script(arg, cwd, blocked); result != Review {
 						return result
 					}
 				}
 			}
-			return a.blockedSegment(args, home, cwd, blocked)
+			if !unknown {
+				return a.blockedSegment(args, home, cwd, blocked)
+			}
 		}
 	case "sh", "bash", "dash", "zsh", "ksh", "fish":
 		for i, arg := range args {
+			if strings.HasPrefix(arg, dynamicWord) {
+				return Deny
+			}
+			if strings.HasPrefix(arg, "--command=") {
+				return a.script(strings.TrimPrefix(arg, "--command="), cwd, blocked)
+			}
 			if arg == "--" {
 				break
 			}
 			short := strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--")
 			if (arg == "--command" || short && strings.Contains(arg, "c")) && i+1 < len(args) {
-				return a.blockedCommand(args[i+1], home, cwd, blocked)
+				return a.script(args[i+1], cwd, blocked)
 			}
 		}
 	}
@@ -396,7 +388,7 @@ func blockedRemoval(args []string, home, cwd string, blocked pathCheck) Result {
 		mode = destructiveTarget
 	}
 	for _, operand := range operands {
-		if recursive && strings.TrimRight(operand, "*") == "/" {
+		if recursive && strings.TrimRight(strings.TrimPrefix(operand, dynamicWord), "*") == "/" {
 			return DestructiveCommand
 		}
 		if result := blocked(absolute(home, cwd, operand), mode); result != Review {
