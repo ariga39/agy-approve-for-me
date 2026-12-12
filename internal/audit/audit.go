@@ -29,12 +29,18 @@ func (u *Usage) metrics(model string) *metrics {
 	if u.Input > 0 {
 		m.HitRate = math.Round(float64(u.Cached)*10000/float64(u.Input)) / 10000
 	}
+	m.Cost = u.EstimatedCostUSD(model)
+	return m
+}
+
+// EstimatedCostUSD returns nil for models without a known rate.
+func (u Usage) EstimatedCostUSD(model string) *float64 {
 	if model == "gpt-6-luna" || strings.HasPrefix(model, "gpt-6-luna-") {
 		uncached := max(0, u.Input-u.Cached-u.Written)
 		cost := (float64(uncached)*0.10 + float64(u.Cached)*0.01 + float64(u.Written)*0.125) / 1_000_000
-		m.Cost = &cost
+		return &cost
 	}
-	return m
+	return nil
 }
 
 // Never record arguments, response text or reasons.

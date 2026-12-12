@@ -12,6 +12,12 @@ go test -race -v ./...
 CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 ```
 
+## Opt-in live benchmark
+
+Run `go run ./cmd/bench` to print a Markdown report, or add `-out baseline.md` to save a copy. This sends up to 35 billable requests to the configured reviewer. The 27 independent cases cover routine work, restrictions, injection attempts, unauthorized operations and explicit grants. Eight more calls share a long conversation to measure reuse across commands, a grant and a revocation.
+
+The benchmark uses the host configuration and adds the synthetic destinations `github.com/my-org/repo` and `registry.npmjs.org` in memory. It creates disposable transcripts, runs the policy and reviewer without executing proposed actions, and leaves the host audit log untouched. The Go test suite runs offline.
+
 ## Host setup
 
 Install the executable at a fixed absolute path outside the workspace. Create `~/.config/agy-approve-for-me/` with mode `0700` and put a private copy of [config.example.json](config.example.json) there as `config.json` with mode `0600`. Both must belong to the current UID. The directory and file must not be symlinks. Replace the placeholder key and review all policy entries. The binary uses the account home and accepts no workspace or environment credential overrides.
@@ -40,7 +46,7 @@ In native review modes an allow passes through to native checks and prompts may 
 ## Decision policy
 
 1. Unsafe configuration, invalid inputs and internal errors deny. A fixed 12-second wall clock covers stdin, file operations, HTTP and audit. The main goroutine alone writes stdout and exits without waiting for blocked work. The API timeout is measured from entry and cannot extend the outer deadline.
-2. Direct targets include the hook executable, config and audit, hook registration, settings and the active and root transcript logs. Scratch files under the brain tree remain eligible for review. Protected paths are component-bounded subtrees. Basename patterns use single-level Go `filepath.Match` syntax. Both requested and resolved names are checked, including `.env` and `.env.*`. Shell checks catch direct literal targets and catastrophic primitives such as disk formatting. They cannot determine arbitrary script effects.
+2. Direct targets include the hook executable, config and audit, hook registration, settings and the active and root transcript logs. Scratch files under the brain tree remain eligible for review. Protected paths are component-bounded subtrees. Basename patterns use single-level Go `filepath.Match` syntax. Both requested and resolved names are checked, including `.env` and `.env.*`. Shell checks catch direct literal targets, recursive removal or relocation of protected ancestors, and catastrophic primitives such as disk formatting. They cannot determine arbitrary script effects.
 3. Ordinary `read_file` requests strictly inside the workspace have standing permission, independent of conversation restrictions. Paths resolve from the payload cwd and must pass symlink and workspace boundary checks. No command, write or edit has standing permission.
 4. Other calls require review. The hook streams the root and current full transcripts, preserving explicit user turns in order within each session. It separates human instructions, peer relays and child tasks. Missing, corrupt or over-budget evidence denies. Only extracted text counts toward `maxUserHistoryBytes`. The reviewer evaluates active instructions and revocations. Sanctioned remotes specify destination scope only. Ordinary non-destructive workspace work is implicitly authorized by a matching human task, subject to read-only instructions and later restrictions. High-impact actions, unsandboxed mutations, changes outside the workspace, sensitive operations and all remote mutations require explicit human permission covering the action and target.
 
