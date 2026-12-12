@@ -501,20 +501,19 @@ func TestInsufficientRetryBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			start := time.Now()
-			deadline := start.Add(time.Second)
+			deadline := start.Add(hook.Budget)
 			if budget == "outer" {
-				deadline = start.Add(300 * time.Millisecond)
+				deadline = start.Add(1499 * time.Millisecond)
 			}
 			loads := 0
 			load := func(home string) (config.Config, error) {
 				loads++
 				if loads == 2 {
 					write(t, f.log, turn("Stop."))
-					time.Sleep(time.Until(start.Add(230 * time.Millisecond)))
 				}
 				c, err := config.Load(home)
 				if budget == "api" && loads == 1 {
-					c.API.TimeoutMs = 300
+					c.API.TimeoutMs = 1499
 				}
 				return c, err
 			}

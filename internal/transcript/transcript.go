@@ -131,8 +131,34 @@ func ReadEvidence(home string, s Session, p config.Policy, files *[]evidence.Fil
 	return turns, nil
 }
 
-var relayOpen = regexp.MustCompile(`^<hc\b[^<>]*>`)
+var relayOpen = regexp.MustCompile(`^<hc(?:\s+[A-Za-z_][A-Za-z0-9_.:-]*="[^"<>]*")*>`)
 var relayMarker = regexp.MustCompile(`</?hc\b`)
+
+var envelopeMarker = regexp.MustCompile(`</?(?:USER_REQUEST|ADDITIONAL_METADATA)\b`)
+
+// Only the request carries human authority. The CLI may attach one metadata
+// trailer, separated from the request by optional whitespace.
+func requestText(body string) (string, error) {
+	body = strings.TrimSpace(body)
+	if rest, wrapped := strings.CutPrefix(body, "<USER_REQUEST>"); wrapped {
+		request, trailer, closed := strings.Cut(rest, "</USER_REQUEST>")
+		if !closed {
+			return "", ErrInvalid
+		}
+		body = strings.TrimSpace(request)
+		if trailer = strings.TrimSpace(trailer); trailer != "" {
+			metadata, opened := strings.CutPrefix(trailer, "<ADDITIONAL_METADATA>")
+			metadata, ended := strings.CutSuffix(metadata, "</ADDITIONAL_METADATA>")
+			if !opened || !ended || envelopeMarker.MatchString(metadata) {
+				return "", ErrInvalid
+			}
+		}
+	}
+	if body == "" || envelopeMarker.MatchString(body) {
+		return "", ErrInvalid
+	}
+	return body, nil
+}
 
 func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	line = bytes.TrimSpace(line)
@@ -165,16 +191,9 @@ func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	if json.Unmarshal(record.Content, &body) != nil {
 		return nil, ErrInvalid
 	}
-	body = strings.TrimSpace(body)
-	const open, close = "<USER_REQUEST>", "</USER_REQUEST>"
-	if strings.HasPrefix(body, open) {
-		if !strings.HasSuffix(body, close) {
-			return nil, ErrInvalid
-		}
-		body = strings.TrimSpace(body[len(open) : len(body)-len(close)])
-	}
-	if body == "" || strings.Contains(body, open) || strings.Contains(body, close) {
-		return nil, ErrInvalid
+	body, err := requestText(body)
+	if err != nil {
+		return nil, err
 	}
 	if relayMarker.MatchString(body) {
 		opening := relayOpen.FindString(body)

@@ -264,3 +264,28 @@ func TestDirectProtectionPrecedesAncestor(t *testing.T) {
 		t.Fatal(a)
 	}
 }
+
+func TestShellWorkingDirectoryEvidence(t *testing.T) {
+	home := t.TempDir()
+	for _, dir := range []string{"first", "second"} {
+		if err := os.Mkdir(filepath.Join(home, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(home, "work")
+	if err := os.Symlink("first", link); err != nil {
+		t.Fatal(err)
+	}
+	in := Input{HookEventName: "PreToolUse", Cwd: link, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": json.RawMessage(`"pwd"`)}}}
+	before := Check(home, home+"/gate", config.Config{}, in)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("second", link); err != nil {
+		t.Fatal(err)
+	}
+	after := Check(home, home+"/gate", config.Config{}, in)
+	if before.Result != Review || after.Result != Review || len(before.Targets) == 0 || len(after.Targets) == 0 || before.Targets[0] == after.Targets[0] {
+		t.Fatal(before, after)
+	}
+}

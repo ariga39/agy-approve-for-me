@@ -177,7 +177,7 @@ func (r *Result) historyBuckets(turns []transcript.Turn) {
 // Only Result may leave the process.
 type Plan struct {
 	Result     Result
-	assessment policy.Assessment
+	assessment policy.PolicyOutcome
 	files      []evidence.FileEvidence
 	turns      []transcript.Turn
 }
@@ -185,7 +185,7 @@ type Plan struct {
 // A different target requires a new proposal, especially if sending the
 // original scratch contents would now violate the redaction boundary.
 func (p Plan) SameTarget(next Plan) bool {
-	return p.assessment.Grant == next.assessment.Grant && slices.Equal(p.assessment.Resolved, next.assessment.Resolved)
+	return p.assessment.Grant == next.assessment.Grant && slices.Equal(p.assessment.Targets, next.assessment.Targets)
 }
 
 func (p Plan) SameEvidence(next Plan) bool {

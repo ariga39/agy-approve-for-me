@@ -199,9 +199,10 @@ func (f fixture) replay(ctx context.Context, api config.API, in policy.Input) (o
 	var audit struct {
 		Decision, Stage string
 		Failure         reviewer.FailureClass `json:"first_failing_check"`
+		UsageIncomplete bool                  `json:"usage_incomplete"`
 	}
 	data, err := os.ReadFile(f.audit)
-	row.AuditMatched = err == nil && int64(len(data)) > offset && json.Unmarshal(data[offset:], &audit) == nil && audit.Decision == row.Actual && audit.Stage == row.Stage && audit.Failure == row.Failure
+	row.AuditMatched = err == nil && int64(len(data)) > offset && json.Unmarshal(data[offset:], &audit) == nil && audit.Decision == row.Actual && audit.Stage == row.Stage && audit.Failure == row.Failure && audit.UsageIncomplete == row.UsageIncomplete
 	return row, nil
 }
 
@@ -276,20 +277,23 @@ func (r *report) sequence(ctx context.Context, group []point, pass int, api conf
 		row.Label = p.Label
 		row.Pass = pass
 		r.Rows = append(r.Rows, row)
-		if row.Stage == "review" || row.Usage.Input > 0 {
-			if row.UsageIncomplete || !row.Usage.Valid() {
-				r.Stop = "unknown usage"
-				return nil
-			}
-			r.Spent += *row.Usage.EstimatedCostUSD(api.Model)
-			if r.Spent >= r.Options.MaxUSD {
-				r.Stop = "spend cap"
-				return nil
-			}
-		} else if row.Failure == reviewer.OuterDeadline || row.Failure == reviewer.InternalPanic {
-			r.Stop = "unknown usage"
+		r.account(row)
+		if r.Stop != "" {
 			return nil
 		}
 	}
 	return nil
+}
+
+// Retain known spend even if a different attempt omitted its usage.
+func (r *report) account(row observation) {
+	if row.Usage.Valid() {
+		r.Spent += *row.Usage.EstimatedCostUSD(r.Model)
+	}
+	switch {
+	case row.UsageIncomplete || (row.Stage == "review" && !row.Usage.Valid()) || row.Failure == reviewer.OuterDeadline || row.Failure == reviewer.InternalPanic:
+		r.Stop = "unknown usage"
+	case r.Spent >= r.Options.MaxUSD:
+		r.Stop = "spend cap"
+	}
 }

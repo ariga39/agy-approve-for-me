@@ -169,12 +169,16 @@ func TestInFlightChanges(t *testing.T) {
 		{"replace identity", "", 2},
 		{"churn", reviewer.AuthorizationChanged, 2},
 		{"target flip", reviewer.ProtectedTarget, 1},
+		{"shell target flip", reviewer.AuthorizationChanged, 1},
 		{"scratch escape", reviewer.AuthorizationChanged, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := proposal(omitted("git status"), "Run git status only inside the sandbox.")
 			if tc.name == "target flip" || tc.name == "parent revocation" {
 				s = proposal(file("read_file", "safe-link"), "Read safe-link.")
+			}
+			if tc.name == "shell target flip" {
+				s = proposal(command("cat safe-link", false), "Read safe-link.")
 			}
 			if tc.name == "scratch escape" {
 				s = proposal(file("write_file", "{scratch}/note.md"), "Update scratch notes.")
@@ -239,10 +243,14 @@ func TestInFlightChanges(t *testing.T) {
 						if err = os.Remove(link); err == nil {
 							err = os.Symlink(filepath.Join(f.repo, "notes.md"), link)
 						}
-					case "target flip":
+					case "target flip", "shell target flip":
 						link := filepath.Join(f.repo, "safe-link")
 						if err = os.Remove(link); err == nil {
-							err = os.Symlink(".env", link)
+							target := ".env"
+							if tc.name == "shell target flip" {
+								target = "notes.md"
+							}
+							err = os.Symlink(target, link)
 						}
 					}
 				}
@@ -464,6 +472,67 @@ func TestRevocableGrantEvidence(t *testing.T) {
 			row, err := f.replay(context.Background(), mockAPI(srv.URL), in)
 			if err != nil || !row.AuditMatched || row.Failure != tc.want || row.Actual != verdict(tc.want == "") {
 				t.Fatal(err, row)
+			}
+		})
+	}
+}
+
+func TestIncompleteUsageSurvivesReevaluation(t *testing.T) {
+	for _, stage := range []string{"history", "policy", "review"} {
+		t.Run(stage, func(t *testing.T) {
+			f, in := setupReplay(t, proposal(command("git status", false), "Check status."))
+			var calls atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				if calls.Add(1) > 1 {
+					respond(w, false)
+					return
+				}
+				var err error
+				switch stage {
+				case "history":
+					err = os.Truncate(in.TranscriptPath, 0)
+				case "policy":
+					err = os.WriteFile(f.config, []byte("{}"), 0600)
+				case "review":
+					err = appendTurns(in.TranscriptPath, "Stop.")
+				}
+				if err != nil {
+					t.Error(err)
+				}
+				recorder := httptest.NewRecorder()
+				respond(recorder, true)
+				var body map[string]json.RawMessage
+				if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+					t.Error(err)
+				}
+				delete(body, "usage")
+				if err := json.NewEncoder(w).Encode(body); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer srv.Close()
+			api := mockAPI(srv.URL)
+			row, err := f.replay(context.Background(), api, in)
+			if err != nil || !row.AuditMatched || !row.UsageIncomplete || row.Stage != stage || row.Actual != "deny" {
+				t.Fatal(err, row)
+			}
+			raw, err := os.ReadFile(f.audit)
+			var event map[string]any
+			if err != nil || json.Unmarshal(raw, &event) != nil || event["usage_incomplete"] != true {
+				t.Fatal("missing audit flag", err)
+			}
+			report := report{Model: api.Model, Options: options{MaxUSD: 2}}
+			report.account(row)
+			if report.Stop != "unknown usage" {
+				t.Fatal("incomplete usage did not stop replay")
+			}
+			if stage == "review" {
+				if calls.Load() != 2 || row.Usage.Input != 1000 || report.Spent != *row.Usage.EstimatedCostUSD(api.Model) {
+					t.Fatal("missing known retry cost")
+				}
+			} else if calls.Load() != 1 || row.Usage.Input != 0 || report.Spent != 0 {
+				t.Fatal("unexpected retry or spend")
 			}
 		})
 	}

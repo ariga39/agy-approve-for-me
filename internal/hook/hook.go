@@ -14,7 +14,21 @@ import (
 )
 
 const Budget = 12 * time.Second
-const minimumRetryTime = 100 * time.Millisecond
+const minimumRetryTime = 1500 * time.Millisecond
+const auditReserve = 50 * time.Millisecond
+
+type Options struct {
+	// Zero uses the production threshold. Tests may use a shorter budget.
+	MinimumRetryTime time.Duration
+}
+
+func (o Options) canRetry(remaining time.Duration) bool {
+	minimum := o.MinimumRetryTime
+	if minimum <= 0 {
+		minimum = minimumRetryTime
+	}
+	return remaining >= minimum
+}
 
 type Decision struct {
 	Decision string `json:"decision"`
@@ -61,6 +75,10 @@ func Run(start time.Time, limit time.Duration, input io.Reader, load Loader, hom
 }
 
 func Evaluate(start, deadline time.Time, home string, in policy.Input, load Loader) reviewer.Result {
+	return (Options{}).Evaluate(start, deadline, home, in, load)
+}
+
+func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Input, load Loader) reviewer.Result {
 	if home == "" {
 		return deny(reviewer.InvalidConfig, "Missing home directory.")
 	}
@@ -87,7 +105,7 @@ func Evaluate(start, deadline time.Time, home string, in policy.Input, load Load
 		end := deadline
 		if attempt > 0 {
 			// Leave time for the final audit and denial before the outer timer.
-			end = end.Add(-minimumRetryTime / 2)
+			end = end.Add(-auditReserve)
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), end)
 		r = plan.Review(ctx, c, in)
@@ -135,7 +153,7 @@ func Evaluate(start, deadline time.Time, home string, in policy.Input, load Load
 		if end := apiDeadline(next); end.Before(deadline) {
 			deadline = end
 		}
-		if !plan.SameTarget(fresh) || time.Until(deadline) < minimumRetryTime {
+		if !plan.SameTarget(fresh) || !o.canRetry(time.Until(deadline)) {
 			r = changed(r)
 			break
 		}

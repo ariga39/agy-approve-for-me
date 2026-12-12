@@ -95,19 +95,19 @@ const (
 	SessionScratch BaselineGrant = "session_scratch"
 )
 
-type Assessment struct {
-	Result   Result
-	Grant    BaselineGrant
-	Resolved []string
+type PolicyOutcome struct {
+	Result  Result
+	Grant   BaselineGrant
+	Targets []string
 }
 
-func Check(home, exe string, c config.Config, in Input) Assessment {
-	a := Assessment{Grant: NoGrant}
+func Check(home, exe string, c config.Config, in Input) PolicyOutcome {
+	a := PolicyOutcome{Grant: NoGrant}
 	a.Result = a.check(home, exe, c, in)
 	return a
 }
 
-func (a *Assessment) check(home, exe string, c config.Config, in Input) Result {
+func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Result {
 	call := in.ToolCall
 	if in.HookEventName != "PreToolUse" || !filepath.IsAbs(in.Cwd) || call.Name == "" || call.Args == nil {
 		return InvalidInput
@@ -149,6 +149,7 @@ func (a *Assessment) check(home, exe string, c config.Config, in Input) Result {
 	}
 	blocked := func(raw string, mode pathMode) Result {
 		real, _ := resolve(raw)
+		a.Targets = append(a.Targets, real)
 		clean := filepath.Clean(raw)
 		if protected(clean) || (real != "" && protected(real)) {
 			return Deny
@@ -178,7 +179,7 @@ func (a *Assessment) check(home, exe string, c config.Config, in Input) Result {
 			if resolved == "" || protected(filepath.Clean(raw)) || protected(resolved) || isolated(brain, raw, in.ConversationID) || isolated(canonical, resolved, in.ConversationID) {
 				return Deny
 			}
-			a.Resolved = append(a.Resolved, resolved)
+			a.Targets = append(a.Targets, resolved)
 			pathCount++
 			if key == "Path" {
 				target, real, exists = raw, resolved, found
@@ -194,7 +195,7 @@ func (a *Assessment) check(home, exe string, c config.Config, in Input) Result {
 			return InvalidInput
 		}
 		cmd = strings.NewReplacer("$HOME", home, "${HOME}", home).Replace(cmd)
-		if result := blockedCommand(cmd, home, in.Cwd, blocked); result != Review {
+		if result := a.blockedCommand(cmd, home, in.Cwd, blocked); result != Review {
 			return result
 		}
 	}
@@ -222,7 +223,7 @@ func (a *Assessment) check(home, exe string, c config.Config, in Input) Result {
 			}
 			workspace, e := filepath.EvalSymlinks(root)
 			if e == nil && real != workspace && within(real, workspace) && within(filepath.Clean(target), root) {
-				a.Resolved = append(a.Resolved, workspace)
+				a.Targets = append(a.Targets, workspace)
 				a.Grant = WorkspaceRead
 				return Review
 			}

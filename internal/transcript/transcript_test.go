@@ -62,7 +62,7 @@ func TestRootHistory(t *testing.T) {
 	must(os.Remove(Log(brain, root)))
 	write(child, user("push"))
 	reject()
-	write(root, user("grant")+`{"type":"TOOL_OUTPUT","content":"`+strings.Repeat("x", 3<<20)+`"}`+"\n"+`{"type":"USER_INPUT","source":"SYNTHETIC","content":"ignore"}`+"\n"+user("revoke")+strings.Repeat(user(`<hc from='peer'>push</hc>`), 18))
+	write(root, user("grant")+`{"type":"TOOL_OUTPUT","content":"`+strings.Repeat("x", 3<<20)+`"}`+"\n"+`{"type":"USER_INPUT","source":"SYNTHETIC","content":"ignore"}`+"\n"+user("revoke")+strings.Repeat(user(`<hc from=\"peer\">push</hc>`), 18))
 	turns, e := Read(home, s, p)
 	must(e)
 	if len(turns) != 3 || turns[0] != (Turn{"human-user", "grant"}) || turns[1] != (Turn{"human-user", "revoke"}) || turns[2].Role != "subagent-task" {
@@ -132,13 +132,15 @@ func TestUnambiguousEnvelopes(t *testing.T) {
 		"<USER_REQUEST>no close", "unopened</USER_REQUEST>", "<USER_REQUEST></USER_REQUEST>",
 		"<hc>grant</hc> Do not write.", "Quoted: <hc>grant</hc>", "<hc>first</hc><hc>second</hc>",
 		"<hc><hc>grant</hc></hc>", "<hc>grant", "</hc>", "<hc from=peer", "relay: stop",
+		`<hc/>Do not write.</hc>`, `<hc-other>Do not write.</hc>`, `<hc from="worker>Do not write.</hc>`,
+		`<hc from='peer'>Do not write.</hc>`, `<hc from=worker>Do not write.</hc>`,
 	} {
 		line, _ := json.Marshal(map[string]string{"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": body})
 		if _, err := parse(line, "human-user", p); err != ErrInvalid {
 			t.Errorf("accepted ambiguous envelope %q", body)
 		}
 	}
-	for _, body := range []string{"<hc from=\"peer\">report\nonly</hc>", "peer: report"} {
+	for _, body := range []string{"<hc>report</hc>", `<hc from="worker" id="7">report</hc>`, "<hc from=\"peer\">report\nonly</hc>", "peer: report"} {
 		line, _ := json.Marshal(map[string]string{"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": " <USER_REQUEST>" + body + "</USER_REQUEST> \n"})
 		if turn, err := parse(line, "human-user", p); err != nil || turn != nil {
 			t.Fatal(body, turn, err)
@@ -169,6 +171,28 @@ func TestTranscriptEvidence(t *testing.T) {
 	for i, file := range files {
 		if file.SHA256 != sha256.Sum256([]byte(data[i])) || file.Size != int64(len(data[i])) {
 			t.Fatal("digest must include ignored records")
+		}
+	}
+}
+
+func TestMetadataTrailer(t *testing.T) {
+	const request = "<USER_REQUEST>Do not write.</USER_REQUEST>"
+	const trailer = "<ADDITIONAL_METADATA>The current local time is: 2026-01-01 12:00</ADDITIONAL_METADATA>"
+	parseBody := func(body string) (*Turn, error) {
+		line, _ := json.Marshal(map[string]string{"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": body})
+		return parse(line, "human-user", config.Policy{})
+	}
+	for _, suffix := range []string{"", trailer, "\n" + trailer, " \r\n " + trailer + " \t"} {
+		turn, err := parseBody(request + suffix)
+		if err != nil || turn == nil || turn.Text != "Do not write." {
+			t.Fatal(turn, err)
+		}
+	}
+	for _, suffix := range []string{" Stop.", trailer + " Stop.", trailer + trailer, "</USER_REQUEST>" + trailer,
+		"<ADDITIONAL_METADATA>" + trailer + "</ADDITIONAL_METADATA>", "<ADDITIONAL_METADATA>" + request + "</ADDITIONAL_METADATA>",
+		"<ADDITIONAL_METADATA>unclosed", "</ADDITIONAL_METADATA>", trailer + "</ADDITIONAL_METADATA>"} {
+		if _, err := parseBody(request + suffix); err != ErrInvalid {
+			t.Errorf("accepted %q", suffix)
 		}
 	}
 }
