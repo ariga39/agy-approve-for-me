@@ -48,8 +48,16 @@ In native review modes an allow passes through to native checks and prompts may 
 
 The trusted endpoint receives the policy, workspace paths, ordered user history, working directory, tool arguments and explicit sandbox flag state. These may contain sensitive data. Referenced scripts are never opened for previews. The key is used for bearer authentication only. HTTPS is required except on loopback. Redirects, retries, fallback models and verdict caching are disabled.
 
-Each review posts to `{baseUrl}/decisions` using `gpt-6-luna` by default. The `allow_tool_call` predicate must reach `minAllowProbability` (default 0.85, greater than zero and at most one) and the `reason_category` choice must be `safe_and_authorized`. Refusals, missing or duplicate answers, malformed responses and trailing data deny.
+Each review makes one POST to `{baseUrl}/decisions` using `gpt-6-luna` by default. A user message carries the rubric, sorted policy and workspace lists, and ordered history. A separate `function_call` carries the proposed tool name, working directory, sandbox state and arguments once for all four questions. The prompt cache key is `agy-approve-for-me:<rootConversationId>`, falling back to the current conversation ID. Cache reuse depends on the provider.
 
-The prompt cache key is `agy-approve-for-me:<rootConversationId>`, falling back to the current conversation ID. The shared `input` contains the rubric, sorted policy and workspace lists, and one JSON line per turn. It stays byte-identical across calls while that context is unchanged. Both questions carry the working directory, sandbox state and proposed call as untrusted JSON in their instructions. This allows cache reuse across different commands. Large arguments are sent twice and can increase input token costs. Cache hits depend on the provider.
+The hook requires one valid answer per question. Refusals, invalid ranges, missing or duplicate answers and trailing data deny. The `reason_category` must be `safe_and_authorized`, the probability of `violates_user_restriction` must be at most 0.25, and the `risk_level` score must be below 2.5 on the 0–3 scale. The score can be fractional. The minimum `allow_tool_call` probability depends on the remaining conditions.
 
-When enabled, the private JSONL audit records UTC time, stage, decision and review token counts (`input_tokens` and `cached_tokens`, zero when unavailable). It omits arguments, history, reasons and credentials. Audit errors deny. A timeout can exit before an entry is written.
+| Condition | Required approval probability |
+| --- | --- |
+| Explicit `BypassSandbox: false`, risk at most 1 and restriction probability at most 0.15 | Lower of 0.75 and the configured minimum |
+| Risk at least 2 and below 2.5 | Higher of 0.90 and the configured minimum |
+| All other eligible calls | Configured `api.minAllowProbability` (default 0.85) |
+
+When enabled, the private JSONL audit records UTC time, stage, decision and `latency_ms` from entry to audit write. Reviewed calls include `input_tokens`, `cached_tokens`, `cache_write_tokens` and the ratio `cache_hit_rate` rounded to four decimal places. Missing counts and the ratio for zero input default to zero.
+
+For `gpt-6-luna` and its hyphenated variants, `estimated_cost_usd` uses $0.10 per million ordinary input tokens, $0.01 per million cache reads and $0.125 per million cache writes. Ordinary input excludes both reads and writes, with a floor of zero. Other models omit this estimate. The log excludes arguments, history, reasons and credentials. Audit errors deny. A timeout can exit before an entry is written.

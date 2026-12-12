@@ -106,7 +106,7 @@ func evaluate(start, deadline time.Time, home string, in policy.Input) decision 
 			}
 		}
 	}
-	if c.Audit.Enabled && audit.Append(c.Audit.Path, stage, d.Decision, usage) != nil {
+	if c.Audit.Enabled && audit.Append(c.Audit.Path, stage, d.Decision, start, c.API.Model, usage) != nil {
 		return deny("Audit append failed.")
 	}
 	return d
