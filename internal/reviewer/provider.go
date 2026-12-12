@@ -68,7 +68,7 @@ func providerFor(name string) Provider {
 	return nil
 }
 
-var client = http.Client{Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+var client = http.Client{Transport: &http.Transport{IdleConnTimeout: 90 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func canDispatch(ctx context.Context, now, latestStart time.Time) bool {
 	end, ok := ctx.Deadline()
@@ -116,7 +116,9 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 		out.Failure = transportFailure(ctx, err)
 		return out
 	}
-	if len(data) > MaxResponseBytes || strictjson.CheckKeys(data, canonicalField) != nil {
+	// Snapshot timeliness at EOF. Decoding and accounting may finish later.
+	timely := canDispatch(ctx, time.Now(), time.Time{})
+	if len(data) > MaxResponseBytes || strictjson.CheckFields(data, envelopeFields(api.ProviderName())) != nil {
 		out.Failure = ReviewerInvalidResponse
 		return out
 	}
@@ -128,28 +130,45 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 		out.Failure = ReviewerInvalidResponse
 		return out
 	}
-	a, valid := price(api, envelope.Usage)
-	out.Accounting = a
-	if !valid || envelope.Error != nil && string(envelope.Error) != "null" {
+	if strictjson.CheckFields(data, strictjson.Fields{"usage": usageFields}) == nil {
+		out.Accounting = price(api, envelope.Usage)
+	}
+	if !timely {
+		out.Failure = ReviewerDeadline
+		return out
+	}
+	if envelope.Error != nil && string(envelope.Error) != "null" {
 		out.Failure = ReviewerInvalidResponse
 		return out
 	}
-	out = provider.decode(api, data)
-	out.Accounting = a
-	out.Sent = true
-	return out
+	decoded := provider.decode(api, data)
+	decoded.Accounting = out.Accounting
+	decoded.Sent = true
+	return decoded
 }
 
-// Unknown provider metadata may use its own naming convention. Fields
-// consumed by the adapters must use the exact wire spelling.
-func canonicalField(key, folded string) bool {
-	switch folded {
-	case "usage", "error", "answers", "name", "type", "choice", "score", "probability", "noul", "refusal",
-		"status", "incomplete_details", "output", "role", "content", "text", "decision", "reason_category", "risk_level", "evidence", "source", "fact", "rationale",
-		"input_tokens", "output_tokens", "input_tokens_details", "output_tokens_details", "cached_tokens", "cache_write_tokens", "reasoning_tokens", "cost":
-		return key == folded
+// Ambiguous billing data leaves accounting unknown without invalidating a verdict.
+var usageFields = strictjson.Fields{
+	"cost": {}, "input_tokens": {}, "output_tokens": {}, "cached_tokens": {}, "cache_write_tokens": {},
+	"input_tokens_details":  {"cached_tokens": {}, "cache_write_tokens": {}},
+	"output_tokens_details": {"reasoning_tokens": {}},
+}
+
+// Only fields actually read by the selected adapter have wire semantics.
+func envelopeFields(provider string) strictjson.Fields {
+	fields := strictjson.Fields{"error": {}}
+	switch provider {
+	case config.OpenAIResponses:
+		part := strictjson.Fields{"type": {}, "text": {}, "refusal": {}}
+		fields["status"] = strictjson.Fields{}
+		fields["incomplete_details"] = strictjson.Fields{}
+		fields["output"] = strictjson.Fields{"type": {}, "role": {}, "status": {}, "content": part, "summary": part}
+	case config.OpenRouterDecisions:
+		fields["answers"] = strictjson.Fields{"*": {"type": {}, "noul": {}, "score": {}, "choice": {}, "refusal": {}, "probability": {}}}
+	default:
+		fields["answers"] = strictjson.Fields{"name": {}, "type": {}, "choice": {}, "score": {}, "probability": {}}
 	}
-	return true
+	return fields
 }
 
 func transportFailure(ctx context.Context, err error) FailureClass {

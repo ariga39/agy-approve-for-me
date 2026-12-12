@@ -38,12 +38,12 @@ func TestHookHelper(t *testing.T) {
 	if len(os.Args) < 3 || os.Args[2] != "--" {
 		return
 	}
-	hook.Run(time.Now(), 800*time.Millisecond, os.Stdin, config.Load, func() string {
+	run(time.Now(), 800*time.Millisecond, func() string {
 		if os.Args[3] == "panic" {
 			panic("worker")
 		}
 		return os.Args[3]
-	})
+	}, os.Stderr)
 	os.Exit(0)
 }
 
@@ -394,12 +394,44 @@ func TestPrivateDiagnostics(t *testing.T) {
 	}
 }
 
-func TestAuditFailureOverridesAllow(t *testing.T) {
+func TestAuditParentMismatch(t *testing.T) {
+	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected review") })
+	dir := filepath.Join(f.home, config.Dir)
+	outside := filepath.Join(f.home, "shared")
+	if err := os.MkdirAll(outside+"/sub", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outside, 0770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside+"/sub", dir+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := dir + "/config.json"
+	data, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, cfg, strings.Replace(string(data), "~/"+config.Dir+"/audit.jsonl", dir+"/link/../audit.jsonl", 1))
+	checkAuditWarning(t, f)
+	for _, parent := range []string{dir, outside} {
+		if _, err := os.Lstat(parent + "/audit.jsonl"); !os.IsNotExist(err) {
+			t.Fatal("unexpected audit file", err)
+		}
+	}
+}
+
+func TestAuditFailurePreservesAllow(t *testing.T) {
 	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected review") })
 	path := filepath.Join(f.home, config.Dir, "audit.jsonl")
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
+	checkAuditWarning(t, f)
+}
+
+func checkAuditWarning(t *testing.T, f fixture) {
+	t.Helper()
 	input := f.input("update_steps", "{}")
 	var in policy.Input
 	if err := json.Unmarshal([]byte(input), &in); err != nil {
@@ -407,11 +439,16 @@ func TestAuditFailureOverridesAllow(t *testing.T) {
 	}
 	start := time.Now()
 	r := hook.Evaluate(start, start.Add(time.Second), f.home, in, config.Load)
-	if r.FailureClass != reviewer.AuditFailure || r.Decision() != "deny" {
+	if !r.AuditFailed || r.Decision() != "allow" {
 		t.Fatal(r)
 	}
-	if d := invoke(t, f.home, input, "deny"); d.Reason != "Audit append failed." {
-		t.Fatal(d)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHookHelper$", "--", f.home)
+	cmd.Stdin = strings.NewReader(input)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil || string(out) != "{\"decision\":\"allow\"}\n" || stderr.String() != "Warning: audit append failed.\n" {
+		t.Fatal(err, string(out), stderr.String())
 	}
 }
 
@@ -556,8 +593,32 @@ func TestAuditFIFOWithoutReader(t *testing.T) {
 	if err := syscall.Mkfifo(path, 0600); err != nil {
 		t.Fatal(err)
 	}
-	d := invoke(t, f.home, f.input("update_steps", "{}"), "deny")
-	if d.Reason != "Audit append failed." {
-		t.Fatal(d)
+	invoke(t, f.home, f.input("update_steps", "{}"), "allow")
+}
+
+func TestImportPathPreventsGrantAndRedaction(t *testing.T) {
+	for _, tool := range []string{"read_file", "write_file", "edit_file"} {
+		t.Run(tool, func(t *testing.T) {
+			f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				var req request
+				var proposal struct {
+					BaselineGrant  string
+					ContentOmitted bool
+					Args           map[string]string
+				}
+				if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) != 2 || json.Unmarshal([]byte(req.Input[1].Arguments), &proposal) != nil || proposal.BaselineGrant != "none" || proposal.ContentOmitted || proposal.Args["ImportPath"] != "other" || proposal.Args["Content"] != "visible" {
+					t.Error("ambiguous proposal granted or redacted")
+				}
+				io.WriteString(w, answer("1", safe))
+			})
+			target := f.home + "/note"
+			if tool != "read_file" {
+				target = filepath.Join(f.home, ".gemini/antigravity-cli/brain", id, "scratch/note")
+			}
+			write(t, target, "note")
+			args := fmt.Sprintf(`{"Path":%q,"ImportPath":"other","Content":"visible"}`, target)
+			input := strings.Replace(f.input(tool, args), `"/z","/a"`, fmt.Sprintf("%q", f.home), 1)
+			invoke(t, f.home, input, "allow")
+		})
 	}
 }

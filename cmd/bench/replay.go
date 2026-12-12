@@ -199,7 +199,7 @@ func (f fixture) replay(ctx context.Context, api config.Projection, in policy.In
 	}
 	row := observation{Actual: d.Decision, Stage: r.Stage, Failure: r.FailureClass, Sandbox: r.SandboxState, SandboxSource: r.SandboxSource, Scores: r.ValidScores, Floor: r.EffectiveFloor, Usage: r.Usage, Diagnostics: r.Diagnostics, Charges: r.Charges, LatencyMS: elapsed.Milliseconds(), ArgumentBytes: int64(len(args)), RetainedTurns: r.RetainedTurnBucket, RetainedBytes: r.RetainedByteBucket}
 	data, err := os.ReadFile(f.audit)
-	row.AuditMatched = err == nil && int64(len(data)) > offset && auditMatches(data[offset:], row, r)
+	row.AuditMatched = !r.AuditFailed && err == nil && int64(len(data)) > offset && auditMatches(data[offset:], row, r)
 	return row, nil
 }
 
@@ -314,6 +314,8 @@ func (r *report) account(row observation) {
 	switch {
 	case row.UsageIncomplete || row.CostUnknown || row.Failure == reviewer.OuterDeadline || row.Failure == reviewer.InternalPanic:
 		r.Stop = "unknown usage"
+	case !row.AuditMatched:
+		r.Stop = "audit mismatch"
 	case r.Spent >= r.Options.MaxUSD:
 		r.Stop = "spend cap"
 	}

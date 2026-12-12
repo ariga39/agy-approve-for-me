@@ -37,10 +37,22 @@ func TestHostConfig(t *testing.T) {
 	if c.API.APIKey != "test-only" || c.API.MinAllowProbability == nil || *c.API.MinAllowProbability != .85 || c.API.MaxDenyProbability != nil {
 		t.Fatal("incorrect config")
 	}
+	for _, dm := range []os.FileMode{0500, os.ModeSetgid | 0700, 0700} {
+		must(os.Chmod(dir, dm))
+		for _, fm := range []os.FileMode{0400, 0700, 0640, 0600} {
+			must(os.Chmod(path, fm))
+			_, err := Load(home)
+			_, apiErr := LoadAPI(home)
+			want := fm == 0400 || fm == 0600
+			if (err == nil) != want || (apiErr == nil) != want {
+				t.Fatal(dm, fm, err, apiErr)
+			}
+		}
+	}
 	info, e := os.Stat(path)
 	must(e)
 	info.Sys().(*syscall.Stat_t).Uid++
-	if secure(info, 0600) {
+	if owned(info) {
 		t.Fatal("wrong owner accepted")
 	}
 	for _, bad := range []string{"null", "0", "-1", "1.1"} {
@@ -99,9 +111,9 @@ func TestTrustedRules(t *testing.T) {
 	for _, bad := range []string{`"standingRules":["  "]`, `"standingRules":["ab"],"maxTrustedRuleBytes":1`, `"trustedRuleFiles":["relative"]`, `"trustedRuleFiles":["~/missing"]`, `"trustedRuleFiles":["~/link"]`, `"trustedRuleFiles":["~/"]`} {
 		load(bad, false)
 	}
-	for _, mode := range []os.FileMode{0620, 0602} {
+	for _, mode := range []os.FileMode{0664, 0666} {
 		must(os.Chmod(file, mode))
-		load(rules, false)
+		load(rules, mode == 0664)
 	}
 	must(os.Chmod(file, 0644))
 	load(rules, true)

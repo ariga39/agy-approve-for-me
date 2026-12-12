@@ -60,6 +60,20 @@ func inspectionOperands(line string) ([]string, bool) {
 	return args, len(args) > 0
 }
 
+// Only a root alias may change spelling. An external link to an
+// individual file inside the workspace does not transfer permission.
+func workspaceName(raw, root, resolved string) bool {
+	if within(raw, root) || within(raw, resolved) {
+		return true
+	}
+	for parent := filepath.Dir(raw); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+		if alias, err := filepath.EvalSymlinks(parent); err == nil && alias == resolved {
+			return true
+		}
+	}
+	return false
+}
+
 func workspaceScope(raw, real string, roots []string) string {
 	if real == "" || len(roots) == 0 {
 		return "unknown"
@@ -71,8 +85,8 @@ func workspaceScope(raw, real string, roots []string) string {
 			scope = "unknown"
 			continue
 		}
-		if within(real, resolved) {
-			if within(filepath.Clean(raw), root) {
+		if real != resolved && within(real, resolved) {
+			if workspaceName(raw, root, resolved) {
 				return "workspace"
 			}
 			scope = "unknown"

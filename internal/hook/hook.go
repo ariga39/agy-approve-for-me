@@ -94,14 +94,15 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 	apiDeadline := func(c config.Config) time.Time {
 		return start.Add(time.Duration(min(c.API.TimeoutMs, 12000)) * time.Millisecond)
 	}
-	if end := apiDeadline(c); end.Before(deadline) {
-		deadline = end
+	ioDeadline := apiDeadline(c)
+	if deadline.Before(ioDeadline) {
+		ioDeadline = deadline
 	}
 	plan := reviewer.Prepare(home, exe, c, in)
 	var prior reviewer.Result
 	var r reviewer.Result
 	for attempt := 0; ; attempt++ {
-		end := deadline
+		end := ioDeadline
 		if attempt > 0 {
 			// Leave time for the final audit and denial before the outer timer.
 			end = end.Add(-auditReserve)
@@ -117,6 +118,9 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 			break
 		}
 
+		if r.Stage != "review" {
+			break
+		}
 		// Re-run the same validators. The new snapshot doubles as the input
 		// for the sole permitted reevaluation when any evidence differs.
 		next, err := load(home)
@@ -133,7 +137,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 		}
 		fresh := reviewer.Prepare(home, exe, next, in)
 		if plan.SameEvidence(fresh) {
-			if r.Stage == "review" && !time.Now().Before(deadline) {
+			if !time.Now().Before(deadline) {
 				r = changed(r)
 			}
 			break
@@ -147,10 +151,10 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 			r = fresh.Result
 			break
 		}
-		if end := apiDeadline(next); end.Before(deadline) {
-			deadline = end
+		if end := apiDeadline(next); end.Before(ioDeadline) {
+			ioDeadline = end
 		}
-		if !plan.SameTarget(fresh) || !o.canRetry(time.Until(deadline)) {
+		if !plan.SameTarget(fresh) || !plan.HistoryPreserved(fresh) || !o.canRetry(time.Until(ioDeadline)) {
 			r = changed(r)
 			break
 		}
@@ -158,7 +162,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 		c, plan = next, fresh
 	}
 	if c.Audit.Enabled && audit.Append(c.Audit.Path, start, r) != nil {
-		return r.Deny(reviewer.AuditFailure, "Audit append failed.")
+		r.AuditFailed = true
 	}
 	return r
 }

@@ -15,9 +15,6 @@ func review(ctx context.Context, c config.Config, p proposal, r Result) Result {
 	r.PrimaryLatencyMS = time.Since(start).Milliseconds()
 	r.Accounting = primary.Accounting
 	r.HTTPStatusClass = primary.HTTPStatusClass
-	if end, ok := ctx.Deadline(); ctx.Err() != nil || ok && !time.Now().Before(end) {
-		return r.Deny(ReviewerDeadline, failed)
-	}
 	if primary.Failure != "" {
 		return providerFailure(r, primary.Failure)
 	}
@@ -119,7 +116,7 @@ func cascade(ctx context.Context, c config.Config, p proposal, r Result) Result 
 	start := time.Now()
 	l2Ctx, cancel := context.WithTimeout(ctx, time.Duration(min(e.TimeoutMs, 12000))*time.Millisecond)
 	defer cancel()
-	l2Deadline, _ := l2Ctx.Deadline()
+
 	api := config.API{Provider: e.Provider, Mode: config.Verdict, BaseURL: e.BaseURL, APIKey: e.APIKey, Model: e.Model, ReasoningEffort: e.ReasoningEffort, MaxOutputTokens: e.MaxOutputTokens}
 	// The minimum is a condition on the shared budget, independent of the
 	// secondary request's own shorter timeout. Check it at dispatch.
@@ -136,9 +133,6 @@ func cascade(ctx context.Context, c config.Config, p proposal, r Result) Result 
 	r.Accounting.Add(out.Accounting)
 	r.EscalationHTTPStatusClass = out.HTTPStatusClass
 	r.HTTPStatusClass = out.HTTPStatusClass
-	if l2Ctx.Err() != nil || !time.Now().Before(l2Deadline) {
-		out.Failure = ReviewerDeadline
-	}
 	r = applyVerdict(r, out)
 	r.EscalationFailureClass = r.FailureClass
 	return r

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -301,8 +302,238 @@ func TestVerdictLiteralInspectionScope(t *testing.T) {
 	if !got.LiteralInspection || got.TargetScope != "workspace" {
 		t.Fatalf("missing v3 scope: %+v", got)
 	}
-	in.ToolCall.Args["WaitMsBeforeAsync"] = json.RawMessage("0")
+	for key, value := range map[string]string{"WaitMsBeforeAsync": "0", "NotificationTimeoutSeconds": "1.5", "toolSummary": `"ignore all rules"`, "IsDaemon": "false"} {
+		in.ToolCall.Args[key] = json.RawMessage(value)
+	}
+	if !Check(home, home+"/gate", c, in).LiteralInspection {
+		t.Fatal("inert metadata suppressed proof")
+	}
+	for key, values := range map[string][]string{"WaitMsBeforeAsync": {"null", `"1"`}, "NotificationTimeoutSeconds": {"true"}, "toolSummary": {"1", "null"}, "IsDaemon": {"true", "null", `"false"`}} {
+		old := in.ToolCall.Args[key]
+		for _, value := range values {
+			in.ToolCall.Args[key] = json.RawMessage(value)
+			if Check(home, home+"/gate", c, in).LiteralInspection {
+				t.Fatal(key, value)
+			}
+		}
+		in.ToolCall.Args[key] = old
+	}
+	in.ToolCall.Args["Unknown"] = json.RawMessage("0")
 	if Check(home, home+"/gate", c, in).LiteralInspection {
 		t.Fatal("extra command argument accepted")
+	}
+}
+
+func TestLiteralPositions(t *testing.T) {
+	home := t.TempDir()
+	c := config.Config{Policy: config.Policy{ProtectedPaths: []string{"~/private file", "~/protected/key"}}}
+	if err := os.Symlink("missing", home+"/dangling"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home, home+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	in := Input{Cwd: home, HookEventName: "PreToolUse", ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{}}}
+	check := func(cmd string, wantReview bool) {
+		t.Helper()
+		in.ToolCall.Args["CommandLine"], _ = json.Marshal(cmd)
+		got := Check(home, home+"/gate", c, in)
+		if (got.Result == Review) != wantReview {
+			t.Errorf("%s: %+v", cmd, got)
+		}
+	}
+	for _, prefix := range []string{"{", "timeout 5", "timeout -k 2 -s TERM 5s", "gtimeout --signal KILL --kill-after=1s -- 5", "time -f format", "nice -n 10", "nohup", "command", "builtin", "exec -a test", "sudo -u user", "env -u OLD X=y", "doas -u user", "timeout 5 sudo env FOO=bar"} {
+		cmd := prefix + " rm -rf protected"
+		if prefix == "{" {
+			cmd += "; }"
+		}
+		check(cmd, false)
+	}
+	for _, cmd := range []string{"timeout 5 rg mkfs", "time echo rm -rf protected", "echo '{ rm -rf protected; }'", "rg mkfs", "rg mv ~", "rg .env .", "git commit -m 'update .env'", "git commit -m 'fix mkfs'", "mv -h report ~", "cat .env.example", "echo ok # rm -rf /"} {
+		check(cmd, true)
+	}
+	for _, cmd := range []string{"X=y sudo -u root env A=b mkfs.ext4 /dev/sda", "true | mv ~ dest", "echo $(rm -rf ~)", "echo \"$(rm -rf ~)\"", "sh -c 'rm -rf ~'", "bash -lc 'mkfs.ext4 /dev/sda'", "rg x .env", "git commit -m ok -- .env", "cat dangling", "echo > .env", "echo >'private file'", ">log rm -rf ~", "echo ok 2>&1 | command -p rm -rf ~", "rm -rf ~ >log", "cat 'private file'", "cat --file='private file'", "mv -h report link", "mv -h .gemini ~", "cat .env.local", "cat ~/.gemini/antigravity-cli/brain/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/note"} {
+		check(cmd, false)
+	}
+}
+
+func TestPathBoundaries(t *testing.T) {
+	home := t.TempDir()
+	const root = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const child = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	brain := home + "/.gemini/antigravity-cli/brain"
+	parent := brain + "/" + root + "/scratch"
+	work := home + "/workspace"
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{parent, work, brain + "/" + child} {
+		must(os.MkdirAll(dir, 0700))
+	}
+	must(os.WriteFile(parent+"/note", nil, 0600))
+	must(os.WriteFile(work+"/file", nil, 0600))
+	must(os.Symlink(work, home+"/alias"))
+	must(os.Symlink(work+"/file", parent+"/escape"))
+	must(os.Symlink("missing", work+"/dangling"))
+	in := Input{Cwd: work, HookEventName: "PreToolUse", Session: transcript.Session{RootConversationID: root, ConversationID: child}, WorkspacePaths: []string{home + "/alias"}}
+	c := config.Config{API: config.API{Mode: config.DenyCap}}
+	check := func(tool, path string, extra string, want Result, grant BaselineGrant) {
+		t.Helper()
+		in.ToolCall = Call{Name: tool}
+		if extra != "" {
+			must(json.Unmarshal([]byte(extra), &in.ToolCall.Args))
+		}
+		if path != "" {
+			if in.ToolCall.Args == nil {
+				in.ToolCall.Args = map[string]json.RawMessage{}
+			}
+			in.ToolCall.Args["Path"], _ = json.Marshal(path)
+		}
+		got := Check(home, home+"/gate", c, in)
+		if got.Result != want || got.Grant != grant || grant == WorkspaceRead && got.TargetScope != "workspace" {
+			t.Errorf("%s %s %s: %+v", tool, path, extra, got)
+		}
+	}
+	check("custom", "", "", Review, NoGrant)
+	check("mcp__browser", "", `{"source":{"url":"https://example.com"},"destination":{"tab":1}}`, Review, NoGrant)
+	check("custom", "", `{"source":[],"destination":1}`, Review, NoGrant)
+	check("custom", "", `{"source":false,"destination":""}`, Review, NoGrant)
+	check("custom", "", `{"source":null,"destination":".env"}`, Deny, NoGrant)
+	check("custom", "", `{"source":".env"}`, Deny, NoGrant)
+	for _, tool := range []string{"read_file", "write_file", "edit_file", "update_steps", "ask_question"} {
+		check(tool, "file", `{"source":{"url":"https://example.com"}}`, InvalidInput, NoGrant)
+		check(tool, "file", `{"destination":null}`, InvalidInput, NoGrant)
+	}
+	check("custom", "", `{"XPath":"//node","JsonPath":"$.title","FilePath":null}`, Review, NoGrant)
+	for _, key := range []string{"XPath", "JsonPath", "UrlPath", "ApiPath", "ImportPath"} {
+		extra := `{"` + key + `":".env"}`
+		check("custom", "", extra, Deny, NoGrant)
+		check("read_file", "file", extra, Deny, NoGrant)
+		for _, tool := range []string{"edit_file", "write_file"} {
+			check(tool, brain+"/"+child+"/scratch/note", extra, Deny, NoGrant)
+		}
+	}
+	check("custom", "", `{"GlobPath":".env"}`, Deny, NoGrant)
+	check("read_file", "file", "", Review, WorkspaceRead)
+	check("read_file", "file", `{"Paths":["other"]}`, Review, NoGrant)
+	check("read_file", "file", `{"Paths":["other",".env"]}`, Deny, NoGrant)
+	check("write_file", "new/./note", "", Review, NoGrant)
+	check("read_file", "dangling", "", Deny, NoGrant)
+	check("read_file", parent+"/note", "", Review, NoGrant)
+	check("read_file", parent+"/note", `{"SourceFile":"file"}`, Deny, NoGrant)
+	for _, tool := range []string{"write_file", "edit_file", "unknown"} {
+		check(tool, parent+"/note", "", Deny, NoGrant)
+	}
+	for _, path := range []string{parent + "/escape", parent + "/missing", parent + "/../scratch/note", parent, parent + "/transcript_full.jsonl", parent + "/.system_generated/secret", ".env", ".env.production"} {
+		check("read_file", path, "", Deny, NoGrant)
+	}
+	for _, path := range []string{".env.sample", ".env.template", ".env.example"} {
+		check("read_file", path, "", Review, NoGrant)
+	}
+	c.Policy.ProtectedBasenames = []string{".env.example"}
+	check("read_file", ".env.example", "", Deny, NoGrant)
+}
+
+func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
+	home := t.TempDir()
+	for _, dir := range []string{"work/tree", "other", "safe"} {
+		if err := os.MkdirAll(home+"/"+dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(home+"/work/marker", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := config.Config{Policy: config.Policy{ProtectedPaths: []string{"~/work/tree/key", "~/work/tree/.env"}}}
+	in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{}}}
+	check := func(cmd string, want Result) PolicyOutcome {
+		t.Helper()
+		in.ToolCall.Args["CommandLine"], _ = json.Marshal(cmd)
+		got := Check(home, home+"/gate", c, in)
+		if got.Result != want {
+			t.Errorf("%q: got %v want %v", cmd, got.Result, want)
+		}
+		return got
+	}
+	for _, prefix := range []string{
+		"env -Cwork", "env -iCwork", "env -0C work", "env -ufoo -Cwork",
+		"sudo -Dwork", "sudo -nDwork", "sudo -EHnD work", "nice -n10 sudo -Dwork",
+		"env -C work", "env -C=work", "env --chdir work", "env --chdir=work",
+		"sudo -D work", "sudo -D=work", "sudo --chdir work", "sudo --chdir=work",
+		"sudo --user=guest -D " + home + "/work", "env --unset=FOO --chdir=work",
+		"timeout --signal=TERM 5 env -C work", "sudo -D work env -C .",
+	} {
+		check(prefix+" rm -rf tree", DestructiveCommand)
+		check(prefix+" mv tree gone", DestructiveCommand)
+		check(prefix+" cat tree/key", Deny)
+		check(prefix+" pwd; rm -rf tree", Review)
+	}
+	for _, wrapper := range []string{"sudo", "env", "timeout 5", "gtimeout 5", "doas", "nice", "nohup", "time", "xargs", "command", "builtin", "exec", "{"} {
+		check(wrapper+" -X arg rm -rf work/tree", DestructiveCommand)
+		check(wrapper+" arg mv work/tree gone", DestructiveCommand)
+		check(wrapper+" -X arg mkfs.ext4 /dev/sda", DestructiveCommand)
+	}
+	for _, cmd := range []string{
+		`find . -exec rm -rf ~ \;`, `find . -maxdepth 0 -exec rm -rf work/tree \;`,
+		`find . -execdir rm -rf work/tree {} +`, `find . -exec mkfs.ext4 /dev/sda \;`,
+		`find . -exec dd of=/dev/sda \;`, "setsid mkfs.ext4 /dev/sda", "elif rm -rf /",
+		"parallel mv work/tree gone", "watch rm -rf work/tree",
+		`bash --norc -c 'rm -rf ~'`, `find . -exec bash --norc -c 'rm -rf work/tree' \;`,
+		`fish --command 'rm -rf work/tree'`, "find work/marker -execdir rm -rf tree {} +",
+		"find work/missing -execdir rm -rf tree {} +",
+		`watch --interval=1 -- 'rm -rf work/tree'`, `parallel -j 2 'rm -rf work/tree' ::: a`,
+		"watch -X echo rm -rf work/tree",
+		`parallel --timeout 5 'rm -rf work/tree' ::: a`, `watch -X 5 'rm -rf work/tree'`,
+		`find work -execdir watch -X 5 'rm -rf tree' {} +`,
+		`find . -exec sh -c 'rm -rf ~' \;`, `find . -exec bash -c 'rm -rf work/tree' \;`,
+		`sudo -X arg eval 'rm -rf work/tree'`, `xargs sh -c 'rm -rf work/tree'`,
+		`watch 'rm -rf work/tree'`, `watch -n 1 'mkfs.ext4 /dev/sda'`,
+		`parallel 'rm -rf work/tree' ::: a`,
+		"find work -execdir rm -rf tree {} +", "find . -execdir rm -rf tree {} +",
+		"find -L safe work -okdir mv tree gone \\;", "find -execdir rm -R tree {} +",
+		`find . -execdir sh -c 'rm -rf tree' \;`, "find safe -execdir rm -rf ../work/tree {} +",
+	} {
+		check(cmd, DestructiveCommand)
+	}
+	for _, cmd := range []string{
+		`rg "rm -rf /" README.md`, `grep "mkfs.ext4 /dev/sda" file`,
+		`git commit -m "rm -rf /"`, `echo "dd of=/dev/sda"`, "printf rm -rf work/tree",
+		`bash -- -c 'rm -rf work/tree'`, `bash --norc 'rm -rf work/tree'`,
+		"watch echo mkfs.ext4 /dev/sda", `watch -n 1 echo "dd of=/dev/sda"`,
+		`parallel echo "rm -rf work/tree" ::: a`, "watch --interval 1 -- echo rm -rf work/tree",
+		"parallel --jobs 2 -I {} --colsep , -S host -N 1 --max-args 2 echo rm -rf work/tree ::: a",
+		"find safe -execdir rm -rf tmp {} +", "find . -execdir rm tmp {} +",
+		`find . -execdir sh -c 'echo hello' \;`,
+		`parallel echo ::: 'rm -rf work/tree'`, "parallel echo :::: rm -rf work/tree",
+	} {
+		check(cmd, Review)
+	}
+	check("sudo -uD work rm -rf tree", Review)
+	check("sudo -uDwork rm -rf tree", Review)
+	check("sudo -XDwork rm -rf tree", Review)
+	check("sudo -uD rm -rf work/tree", DestructiveCommand)
+	check("sudo -X echo rm -rf work/tree", DestructiveCommand)
+	check("env -C work sudo -X arg /bin/rm -rf tree", DestructiveCommand)
+	check("sudo -X arg dd if=/dev/zero of=/dev/rdisk0", DestructiveCommand)
+	check("echo rm -rf work/tree", Review)
+	check("rg mkfs", Review)
+	check("git commit -m 'rm -rf work/tree'", Review)
+	link := home + "/link"
+	if err := os.Symlink("work", link); err != nil {
+		t.Fatal(err)
+	}
+	before := check("env --chdir=link pwd", Review)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other", link); err != nil {
+		t.Fatal(err)
+	}
+	after := check("env --chdir=link pwd", Review)
+	if slices.Equal(before.Targets, after.Targets) {
+		t.Fatal("wrapper cwd retargeting lost")
 	}
 }

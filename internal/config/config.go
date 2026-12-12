@@ -50,8 +50,8 @@ func Expand(home, path string) string {
 	return path
 }
 
-func secure(info os.FileInfo, mode os.FileMode) bool {
-	return info.Mode() == mode && info.Sys().(*syscall.Stat_t).Uid == uint32(os.Getuid())
+func owned(info os.FileInfo) bool {
+	return info.Sys().(*syscall.Stat_t).Uid == uint32(os.Getuid())
 }
 
 var invalid = errors.New("invalid host configuration")
@@ -71,7 +71,7 @@ func Load(home string) (Config, error) {
 		return c, err
 	}
 	file, e := reader.Finish()
-	if e != nil || file.Mode != 0600 {
+	if e != nil || file.Mode.Perm()&0177 != 0 {
 		return c, invalid
 	}
 	c.Files = []evidence.FileEvidence{file}
@@ -142,7 +142,7 @@ func (c *Config) loadRules(home string) error {
 func openConfig(home string) (*os.File, error) {
 	dir := filepath.Join(home, Dir)
 	d, e := os.Lstat(dir)
-	if e != nil || !secure(d, os.ModeDir|0700) {
+	if e != nil || !d.IsDir() || !owned(d) || d.Mode().Perm()&0077 != 0 {
 		return nil, invalid
 	}
 	f, e := os.OpenFile(filepath.Join(dir, "config.json"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -151,7 +151,7 @@ func openConfig(home string) (*os.File, error) {
 	}
 
 	info, e := f.Stat()
-	if e != nil || !secure(info, 0600) {
+	if e != nil || !info.Mode().IsRegular() || !owned(info) || info.Mode().Perm()&0177 != 0 {
 		f.Close()
 		return nil, invalid
 	}

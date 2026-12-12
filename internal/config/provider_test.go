@@ -35,6 +35,12 @@ func TestProviderResolver(t *testing.T) {
 		return p
 	}
 	good := "{" + primary + "," + secondary + "," + policyFields + "}"
+	for _, dormant := range []string{strings.Replace(secondary, "true", "false", 1), `"escalation":{"enabled":false,"timeoutMs":null,"apiKey":null,"model":null}`} {
+		if load(strings.Replace(good, secondary, dormant, 1), true, true).Escalation != nil {
+			t.Fatal("disabled endpoint retained")
+		}
+	}
+	load(strings.Replace(good, "true", "null", 1), false, false)
 	p := load(good, true, true)
 	if !p.UsesV3Policy() || p.Mode != DenyCap || p.Provider != OpenAIDecisions || p.Escalation.ReasoningEffort != "low" || p.Escalation.MaxOutputTokens != 512 {
 		t.Fatal("unexpected defaults")
@@ -57,7 +63,7 @@ func TestProviderResolver(t *testing.T) {
 		{"low zero", "0.05", "0"}, {"low over cap", "0.05", "0.351"}, {"high equals cap", "0.85", "0.35"}, {"high one", "0.85", "1"}, {"risk zero", "1.5", "0"}, {"risk three", "1.5", "3"}, {"budget short", "1500", "499"}, {"secondary short", "8000", "1499"}, {"primary short", "10000", "1499"},
 		{"duplicate api", primary, primary + "," + primary}, {"case alias", `"apiKey":"mock"`, `"apiKey":"mock","APIKEY":"other"`}, {"escaped duplicate", `"escalateAboveDenyProbability":0.05`, `"escalateAboveDenyProbability":0.05,"escalateA\u0062oveDenyProbability":0.06`},
 		{"duplicate policy", policyFields, `"policy":{"a":1,"a":2}`}, {"unknown primary", `"apiKey":"mock"`, `"apiKey":"mock","extra":1`},
-		{"unknown secondary", `"enabled":true`, `"enabled":true,"other":1`}, {"null", secondary, `"escalation":null`}, {"missing enabled", `"enabled":true,`, ""}, {"disabled fields", `"enabled":true`, `"enabled":false`},
+		{"unknown secondary", `"enabled":true`, `"enabled":true,"other":1`}, {"null", secondary, `"escalation":null`}, {"missing enabled", `"enabled":true,`, ""}, {"disabled unknown", `"enabled":true`, `"enabled":false,"other":null`},
 		{"user info", "primary.test", "user@primary.test"}, {"force query", "primary.test/v1", "primary.test/v1?"}, {"fragment", "second.test/v1", "second.test/v1#"}, {"http", "https://second", "http://second"},
 		{"placeholder", `"mock"`, `" REPLACE_ME "`}, {"blank secondary", `"other"`, `" "`}, {"blank model", `"gpt-6.1-terra"`, `" "`},
 		{"provider null", `"apiKey":"mock"`, `"provider":null,"apiKey":"mock"`}, {"mode null", `"apiKey":"mock"`, `"mode":null,"apiKey":"mock"`},

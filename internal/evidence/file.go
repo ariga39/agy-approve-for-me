@@ -18,10 +18,11 @@ type FileEvidence struct {
 	SHA256   [sha256.Size]byte
 }
 
-// Trusted permits private files and directories readable by others but
-// writable only by their owner.
+// Trusted assumes the primary group has no other writers.
 func Trusted(info os.FileInfo) bool {
-	return info.Sys().(*syscall.Stat_t).Uid == uint32(os.Getuid()) && info.Mode()&0022 == 0
+	st := info.Sys().(*syscall.Stat_t)
+	mode := info.Mode().Perm()
+	return st.Uid == uint32(os.Getuid()) && mode&0002 == 0 && (mode&0020 == 0 || st.Gid == uint32(os.Getgid()))
 }
 
 type Reader struct {

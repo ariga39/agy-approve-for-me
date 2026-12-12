@@ -20,17 +20,12 @@
       "~/.aws",
       "~/.gnupg"
     ],
-    "protectedBasenames": [
-      ".env",
-      ".env.*"
-    ],
-    "peerRelayPatterns": [
-      "^\\s*<hc\\b"
-    ],
+    "protectedBasenames": [],
+    "peerRelayPatterns": [],
     "standingRules": [],
     "trustedRuleFiles": [],
     "maxTrustedRuleBytes": 16384,
-    "maxUserHistoryBytes": 32768
+    "maxUserHistoryBytes": 131072
   },
   "audit": {
     "enabled": true,

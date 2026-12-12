@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"syscall"
 	"time"
@@ -32,14 +33,21 @@ func oneOf[T ~string](value T, allowed ...T) bool {
 
 func validDiagnostics(r reviewer.Result, decision string) bool {
 	policy, prompt := reviewer.Versions(r.PrimaryMode, r.EffectiveRoute == "cascade")
-	return validRoute(r) && validNumbers(r) && r.PolicyVersion == policy && r.PromptVersion == prompt && oneOf(r.Stage, "policy", "history", "review") &&
+	return oneOf(r.PrimaryProvider, config.OpenAIDecisions, config.OpenRouterDecisions, config.OpenAIResponses) &&
+		oneOf(r.PrimaryMode, config.AllowFloor, config.DenyCap, config.Verdict) &&
+		oneOf(r.EffectiveRoute, "single", "cascade") && oneOf(r.DecisionSource, "local", "primary", "escalation") &&
+		oneOf(r.EscalationProvider, "", config.OpenAIResponses) &&
+		oneOf(r.EscalationFailureClass, "", reviewer.ReviewerDeadline, reviewer.ReviewerHTTPStatus, reviewer.ReviewerTransport, reviewer.ReviewerInvalidResponse, reviewer.ReviewerRefusal, reviewer.ReasonCategoryDenied, reviewer.InvalidConfig, reviewer.InvalidInput) &&
+		oneOf(r.EscalationHTTPStatusClass, "", "1xx", "2xx", "3xx", "4xx", "5xx") &&
+		(r.VerdictCategory == "" || reviewer.ValidCategory(r.VerdictCategory)) &&
+		oneOf(r.VerdictRisk, "", "low", "moderate", "high", "critical") && r.PolicyVersion == policy && r.PromptVersion == prompt && oneOf(r.Stage, "policy", "history", "review") &&
 		oneOf(decision, "allow", "deny") &&
 		oneOf(r.ToolFamily, reviewer.ReadFile, reviewer.WriteFile, reviewer.EditFile, reviewer.RunCommand, reviewer.UIBuiltin, reviewer.Other) &&
 		oneOf(r.FailureClass, "", reviewer.InvalidInput, reviewer.InvalidConfig, reviewer.ProtectedTarget, reviewer.DestructiveCommand, reviewer.InvalidSandboxFlag,
 			reviewer.HistoryOverBudget, reviewer.HistoryInvalid, reviewer.HistoryUntrusted, reviewer.AuthorizationChanged,
 			reviewer.ReviewerTransport, reviewer.ReviewerHTTPStatus, reviewer.ReviewerDeadline, reviewer.ReviewerInvalidResponse, reviewer.ReviewerRefusal,
 			reviewer.ReasonCategoryDenied, reviewer.ViolationVeto, reviewer.CriticalRisk, reviewer.BelowThreshold,
-			reviewer.AuditFailure, reviewer.OuterDeadline, reviewer.InternalPanic) &&
+			reviewer.OuterDeadline, reviewer.InternalPanic) &&
 		oneOf(r.HTTPStatusClass, "", "1xx", "2xx", "3xx", "4xx", "5xx") &&
 		oneOf(r.SandboxState, reviewer.Bypass, reviewer.Sandboxed, reviewer.Omitted, reviewer.Invalid, reviewer.NotApplicable) &&
 		oneOf(r.SandboxSource, reviewer.Explicit, reviewer.HostDefault, reviewer.None) &&
@@ -58,13 +66,21 @@ func Append(path string, start time.Time, r reviewer.Result) error {
 	if r.Stage == "review" || r.Usage != (reviewer.Usage{}) || r.EscalationSent {
 		m = usageMetrics(r.Usage)
 	}
+	// Do not validate a lexical parent and then let a symlink followed
+	// by ".." select a different directory at open time.
+	if filepath.Clean(path) != path {
+		return os.ErrInvalid
+	}
+	if err := ensureParent(filepath.Dir(path)); err != nil {
+		return err
+	}
 	f, e := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if e != nil {
 		return e
 	}
 	defer f.Close()
 	info, e := f.Stat()
-	if e != nil || info.Mode() != 0600 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+	if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
 		return os.ErrPermission
 	}
 	now := time.Now()
@@ -97,71 +113,20 @@ func Append(path string, start time.Time, r reviewer.Result) error {
 	})
 }
 
-func validRoute(r reviewer.Result) bool {
-	if !oneOf(r.PrimaryProvider, config.OpenAIDecisions, config.OpenRouterDecisions, config.OpenAIResponses) ||
-		!oneOf(r.PrimaryMode, config.AllowFloor, config.DenyCap, config.Verdict) ||
-		!oneOf(r.EffectiveRoute, "single", "cascade") || !oneOf(r.DecisionSource, "local", "primary", "escalation") {
-		return false
-	}
-	if (r.PrimaryProvider == config.OpenAIResponses) != (r.PrimaryMode == config.Verdict) ||
-		r.EffectiveRoute == "cascade" && r.PrimaryMode != config.DenyCap {
-		return false
-	}
-	if r.FailureClass == reviewer.AuthorizationChanged && r.DecisionSource != "local" {
-		return false
-	}
-	if r.DecisionSource != "local" && r.Stage != "review" || r.DecisionSource == "escalation" && (!r.EscalationTriggered || r.EffectiveRoute != "cascade") {
-		return false
-	}
-	if r.EscalationSendCount < 0 || r.EscalationSendCount > 2 || r.EscalationSent != (r.EscalationSendCount > 0) {
-		return false
-	}
-	if !r.EscalationTriggered {
-		if r.EscalationSent || r.EscalationProvider != "" || r.EscalationFailureClass != "" || r.EscalationHTTPStatusClass != "" || r.EscalationLatencyMS != 0 {
-			return false
+// Require a private writer boundary before creating each missing directory.
+func ensureParent(dir string) error {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		if err := ensureParent(filepath.Dir(dir)); err != nil {
+			return err
 		}
-	} else if r.EscalationProvider != config.OpenAIResponses ||
-		!oneOf(r.EscalationFailureClass, "", reviewer.ReviewerDeadline, reviewer.ReviewerHTTPStatus, reviewer.ReviewerTransport, reviewer.ReviewerInvalidResponse, reviewer.ReviewerRefusal, reviewer.ReasonCategoryDenied, reviewer.InvalidConfig, reviewer.InvalidInput) ||
-		!oneOf(r.EscalationHTTPStatusClass, "", "1xx", "2xx", "3xx", "4xx", "5xx") ||
-		!r.EscalationSent && (r.EscalationHTTPStatusClass != "" || !oneOf(r.EscalationFailureClass, reviewer.ReviewerDeadline, reviewer.InvalidConfig, reviewer.InvalidInput)) {
-		return false
-	}
-	if r.EscalationHTTPStatusClass != "" && !oneOf(r.EscalationFailureClass, reviewer.ReviewerHTTPStatus, reviewer.ReviewerTransport, reviewer.ReviewerDeadline) {
-		return false
-	}
-	if r.DecisionSource == "escalation" && (!r.EscalationSent && r.FailureClass == "" || r.EscalationFailureClass != r.FailureClass) {
-		return false
-	}
-	if r.PrimaryMode == config.Verdict && (r.ValidScores != nil || r.EffectiveFloor != nil) {
-		return false
-	}
-	if r.VerdictCategory != "" || r.VerdictRisk != "" {
-		if r.DecisionSource == "local" || r.DecisionSource != "escalation" && r.PrimaryMode != config.Verdict || !reviewer.ValidCategory(r.VerdictCategory) || !oneOf(r.VerdictRisk, "low", "moderate", "high", "critical") ||
-			r.FailureClass == "" && (r.VerdictCategory != "safe_and_authorized" || r.VerdictRisk == "critical") {
-			return false
+		if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+			return err
 		}
+		info, err = os.Lstat(dir)
 	}
-	return true
-}
-
-func validNumbers(r reviewer.Result) bool {
-	if !r.Usage.Valid() || r.PrimaryLatencyMS < 0 || r.EscalationLatencyMS < 0 || r.UsageIncomplete && !r.CostUnknown ||
-		r.ReportedUSD != nil && *r.ReportedUSD < 0 || r.EstimatedUSD != nil && *r.EstimatedUSD < 0 || math.IsInf(r.KnownUSD(), 0) || math.IsNaN(r.KnownUSD()) {
-		return false
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+		return os.ErrPermission
 	}
-	if r.TotalCostUSD != nil && (r.CostUnknown || *r.TotalCostUSD != r.KnownUSD()) || r.TotalCostUSD == nil && !r.CostUnknown && r.KnownUSD() != 0 {
-		return false
-	}
-	prob := func(x float64) bool { return x >= 0 && x <= 1 }
-	if r.EffectiveFloor != nil && !prob(*r.EffectiveFloor) {
-		return false
-	}
-	s := r.ValidScores
-	if s == nil {
-		return r.EffectiveFloor == nil
-	}
-	if r.EffectiveFloor == nil || (s.Deny != nil) != (r.PrimaryMode == config.DenyCap) {
-		return false
-	}
-	return prob(s.Allow) && prob(s.Violation) && s.Risk >= 0 && s.Risk <= 3 && (s.Deny == nil || prob(*s.Deny) && s.Allow == 1-*s.Deny)
+	return nil
 }

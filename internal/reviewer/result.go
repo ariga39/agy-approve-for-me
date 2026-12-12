@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"encoding/json"
+	"os"
 	"slices"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
@@ -47,7 +48,6 @@ const (
 	ViolationVeto           FailureClass = "violation_veto"
 	CriticalRisk            FailureClass = "critical_risk"
 	BelowThreshold          FailureClass = "below_threshold"
-	AuditFailure            FailureClass = "audit_failure"
 	OuterDeadline           FailureClass = "outer_deadline"
 	InternalPanic           FailureClass = "internal_panic"
 )
@@ -134,6 +134,7 @@ func (r *Result) IncludePrior(prior Result) {
 }
 
 type Result struct {
+	AuditFailed     bool
 	Reason          string
 	FailureClass    FailureClass
 	Stage           string
@@ -181,13 +182,11 @@ func newResult(call policy.Call) Result {
 		r.ToolFamily = RunCommand
 		r.SandboxState = Omitted
 	}
-	if raw, ok := call.Args["BypassSandbox"]; ok {
+	if raw, ok := call.Args["BypassSandbox"]; ok && r.ToolFamily == RunCommand {
 		r.SandboxSource = Explicit
 		var flag *bool
 		if json.Unmarshal(raw, &flag) != nil || flag == nil {
 			r.SandboxState = Invalid
-		} else if r.ToolFamily != RunCommand {
-			r.SandboxSource = None
 		} else if *flag {
 			r.SandboxState = Bypass
 		} else {
@@ -234,6 +233,7 @@ type Plan struct {
 	Result     Result
 	assessment policy.PolicyOutcome
 	files      []evidence.FileEvidence
+	logs       []os.FileInfo
 	turns      []transcript.Turn
 }
 
@@ -248,8 +248,37 @@ func (p Plan) SameTarget(next Plan) bool {
 
 func (p Plan) SameEvidence(next Plan) bool {
 	return next.Result.FailureClass == "" && p.assessment.Result == next.assessment.Result &&
-		p.SameTarget(next) &&
+		p.SameTarget(next) && slices.Equal(p.turns, next.turns) && p.HistoryPreserved(next) &&
 		slices.Equal(p.files, next.files) && p.Result.SandboxState == next.Result.SandboxState && p.Result.SandboxSource == next.Result.SandboxSource
+}
+
+// Root turns precede child turns, so a root append may insert before
+// the first subagent task. Neither role can lose or rewrite its prefix.
+func (p Plan) HistoryPreserved(next Plan) bool {
+	if len(p.logs) != len(next.logs) {
+		return false
+	}
+	for i, log := range p.logs {
+		if !os.SameFile(log, next.logs[i]) || next.logs[i].Size() < log.Size() {
+			return false
+		}
+	}
+	for _, role := range []string{"human-user", "subagent-task"} {
+		j := 0
+		for _, turn := range p.turns {
+			if turn.Role != role {
+				continue
+			}
+			for j < len(next.turns) && next.turns[j].Role != role {
+				j++
+			}
+			if j == len(next.turns) || next.turns[j] != turn {
+				return false
+			}
+			j++
+		}
+	}
+	return true
 }
 
 func Prepare(home, exe string, c config.Config, in policy.Input) Plan {
@@ -279,7 +308,7 @@ func (p *Plan) prepare(home string, c config.Config, in policy.Input) Result {
 	case policy.Deny:
 		return r.Deny(ProtectedTarget, blocked)
 	}
-	turns, err := transcript.ReadEvidence(home, in.Session, c.Policy, &p.files)
+	turns, err := transcript.ReadEvidence(home, in.Session, c.Policy, &p.logs)
 	if err != nil {
 		r.Stage = "history"
 		failure := HistoryInvalid

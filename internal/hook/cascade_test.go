@@ -25,6 +25,7 @@ func TestEscalatedFreshness(t *testing.T) {
 		source, route string
 		failure       reviewer.FailureClass
 	}{
+		{"late postcheck", 2, "escalation", "cascade", ""},
 		{"unchanged", 2, "escalation", "cascade", ""},
 		{"fast first", 3, "escalation", "cascade", ""},
 		{"retry exhausted", 2, "local", "cascade", reviewer.AuthorizationChanged},
@@ -37,6 +38,7 @@ func TestEscalatedFreshness(t *testing.T) {
 		{"second drift", 4, "local", "cascade", reviewer.AuthorizationChanged},
 		{"target", 2, "local", "cascade", reviewer.AuthorizationChanged},
 		{"invalid config", 2, "local", "cascade", reviewer.InvalidConfig},
+		{"malformed last", 4, "escalation", "cascade", ""},
 		{"unknown first", 4, "escalation", "cascade", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,10 +76,13 @@ func TestEscalatedFreshness(t *testing.T) {
 					prob = .01
 				}
 				charge := `,"cost":0.001`
+				if tc.name == "malformed last" && n == 3 {
+					charge = `,"cost":null`
+				}
 				if tc.name == "unknown first" && n == 1 {
 					charge = ""
 				}
-				fmt.Fprintf(w, `{"usage":{"input_tokens":20%s},"answers":{"should_deny_tool_call":{"type":"noul","noul":%g},"violates_user_restriction":{"type":"noul","noul":0},"risk_level":{"type":"score","score":0},"reason_category":{"type":"choice","choice":"safe_and_authorized"}}}`, charge, prob)
+				fmt.Fprintf(w, `{"usage":{"input_tokens":20,"cached_tokens":5,"cache_write_tokens":3%s},"answers":{"should_deny_tool_call":{"type":"noul","noul":%g},"violates_user_restriction":{"type":"noul","noul":0},"risk_level":{"type":"score","score":0},"reason_category":{"type":"choice","choice":"safe_and_authorized"}}}`, charge, prob)
 			}))
 			defer srv.Close()
 			path := filepath.Join(home, config.Dir, "config.json")
@@ -88,7 +93,7 @@ func TestEscalatedFreshness(t *testing.T) {
 				loads++
 				if loads == 2 || tc.name == "second drift" && loads == 3 {
 					switch tc.name {
-					case "fast first", "retry exhausted", "transcript", "second drift", "fast on retry", "unknown first":
+					case "fast first", "retry exhausted", "transcript", "second drift", "fast on retry", "unknown first", "malformed last":
 						write(log, strings.Repeat(turn+"\n", loads))
 					case "rule":
 						write(home+"/rule", "Inspect only.")
@@ -109,7 +114,14 @@ func TestEscalatedFreshness(t *testing.T) {
 						}
 					}
 				}
-				return config.Load(dir)
+				c, err := config.Load(dir)
+				if tc.name == "late postcheck" {
+					c.API.TimeoutMs = 1000
+					if loads == 2 {
+						time.Sleep(time.Second)
+					}
+				}
+				return c, err
 			}
 			start := time.Now()
 			var opts Options
@@ -125,15 +137,25 @@ func TestEscalatedFreshness(t *testing.T) {
 				l2 = 2
 			}
 			l1 := int64(tc.calls) - l2
-			if r.Usage.Input != 20*l1+100*l2 || r.Usage.Output != 10*l2 || r.EstimatedUSD == nil || *r.EstimatedUSD != float64(l2)*.00015 {
+			sends := int(l2)
+			if tc.name == "switch provider" {
+				sends--
+			}
+			if !r.PrimarySent || r.EscalationSendCount != sends || r.PrimaryLatencyMS < 0 || r.EscalationLatencyMS < 0 || r.AuditFailed {
+				t.Fatal(r.Diagnostics)
+			}
+			if !r.Usage.Valid() || r.Usage.Cached != 5*l1 || r.Usage.Written != 3*l1 || r.Usage.Input != 20*l1+100*l2 || r.Usage.Output != 10*l2 || r.EstimatedUSD == nil || *r.EstimatedUSD != float64(l2)*.00015 {
 				t.Fatal(r.Accounting)
 			}
-			if tc.name == "unknown first" {
+			if r.UsageIncomplete {
+				t.Fatal(r.Usage)
+			}
+			if tc.name == "unknown first" || tc.name == "malformed last" {
 				l1--
 				if !r.CostUnknown || r.TotalCostUSD != nil {
 					t.Fatal(r.Accounting)
 				}
-			} else if r.CostUnknown || r.TotalCostUSD == nil {
+			} else if r.CostUnknown || r.TotalCostUSD == nil || *r.TotalCostUSD != r.KnownUSD() {
 				t.Fatal(r.Accounting)
 			}
 			if r.ReportedUSD == nil || *r.ReportedUSD != float64(l1)*.001 {
