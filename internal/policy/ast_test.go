@@ -93,6 +93,10 @@ func TestShellExecutionContexts(t *testing.T) {
 	home := t.TempDir()
 	for want, commands := range map[Result][]string{
 		Deny: {
+			"bash -c 'sh -s' <<'EOF'\ncat work/tree/key\nEOF",
+			"bash -euo pipefail -c \"$(cat x)\"", "bash +euo posix -c \"$(cat x)\"",
+			"cd work; true; cat work/tree/key", "! cd work && cat work/tree/key",
+			"cd work || cat work/tree/key", "cd work && false || cat tree/key",
 			"{ sh -s; } <<'EOF'\ncat work/tree/key\nEOF",
 			"{ true && sh; } <<< 'cat work/tree/key'",
 			"bash +e -c \"$(cat x)\"",
@@ -111,6 +115,8 @@ func TestShellExecutionContexts(t *testing.T) {
 			"echo hi > \"$OUT/.env\"", "cd \"$WORK\"; cat tree/key", "cat $\"work/tree/key\"",
 		},
 		DestructiveCommand: {
+			"bash -euo pipefail -c 'rm -rf work/tree'", "bash +euo posix -c 'rm -rf work/tree'",
+			"bash -euoc pipefail 'rm -rf work/tree'", "bash -ec 'rm -rf work/tree'",
 			"(bash) <<'EOF'\nrm -rf work/tree\nEOF",
 			"bash +e -c 'rm -rf work/tree'", "bash +o posix -c 'rm -rf work/tree'",
 			"bash +u +x -o posix -c 'rm -rf work/tree'",
@@ -123,6 +129,10 @@ func TestShellExecutionContexts(t *testing.T) {
 			"cd \"$WORK\" && rm -rf tree", "cd \"$WORK\" && mv tree other",
 		},
 		Review: {
+			"bash -c 'sh -s </dev/null' <<< 'rm -rf work/tree'",
+			"bash -c 'sh -s' <<< 'sh -s'",
+			"cd work && true && cat work/tree/key", "cd work || cat tree/key",
+			"! cd work || cat work/tree/key", "cd work || cd work && cat work/tree/key",
 			"{ cat; } <<'EOF'\nrm -rf work/tree\nEOF",
 			"{ bash <<< 'echo ok'; } <<< 'rm -rf work/tree'",
 			"(sh </dev/null) <<< 'rm -rf work/tree'",

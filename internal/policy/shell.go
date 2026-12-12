@@ -343,18 +343,18 @@ func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, 
 	case "mv":
 		return blockedMove(args, home, cwd, blocked)
 	case "eval":
-		return a.script(strings.Join(args, " "), cwd, blocked)
+		return a.script(strings.Join(args, " "), cwd, blocked, stdin)
 	case "watch", "parallel":
 		// Re-tokenize a command string, but preserve word boundaries for argv.
 		if len(args) == 1 {
-			return a.script(args[0], cwd, blocked)
+			return a.script(args[0], cwd, blocked, stdin)
 		}
 		if len(args) > 1 {
 			// An unknown option may consume the apparent command name,
 			// leaving a later word as the entire command string.
 			if unknown {
 				for _, arg := range args {
-					if result := a.script(arg, cwd, blocked); result != Review {
+					if result := a.script(arg, cwd, blocked, stdin); result != Review {
 						return result
 					}
 				}
@@ -376,10 +376,10 @@ func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, 
 			if len(child) < 2 {
 				return Deny
 			}
-			return a.script(child[1], cwd, blocked)
+			return a.script(child[1], cwd, blocked, stdin)
 		}
 		if len(child) > 0 && strings.HasPrefix(child[0], "--command=") {
-			return a.script(strings.TrimPrefix(child[0], "--command="), cwd, blocked)
+			return a.script(strings.TrimPrefix(child[0], "--command="), cwd, blocked, stdin)
 		}
 		return a.blockedSegment(child, home, cwd, blocked, stdin)
 	case "sh", "bash", "dash", "zsh", "ksh", "fish":
@@ -401,19 +401,20 @@ func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, 
 				}
 				break
 			}
-			if arg == "-o" || arg == "+o" || arg == "-O" || arg == "+O" || arg == "--rcfile" || arg == "--init-file" {
+			// The option name follows the entire cluster, including -euoc.
+			cluster := !strings.HasPrefix(arg, "--") && !strings.HasPrefix(arg, "++")
+			if arg == "--rcfile" || arg == "--init-file" || cluster && strings.ContainsAny(arg, "oO") {
 				i++
-				continue
 			}
 			if strings.HasPrefix(arg, "--command=") {
-				return a.script(strings.TrimPrefix(arg, "--command="), cwd, blocked)
+				return a.script(strings.TrimPrefix(arg, "--command="), cwd, blocked, stdin)
 			}
-			short := strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--")
+			short := cluster && strings.HasPrefix(arg, "-")
 			if arg == "--command" || short && strings.Contains(arg, "c") {
 				if i+1 >= len(args) {
 					return Deny
 				}
-				return a.script(args[i+1], cwd, blocked)
+				return a.script(args[i+1], cwd, blocked, stdin)
 			}
 			readStdin = readStdin || short && strings.Contains(arg, "s")
 		}
@@ -426,13 +427,14 @@ func (a *shellAnalysis) blockedUtility(cmd string, args []string, unknown bool, 
 
 // Here-document literals are source bytes, not argv. Preserve quotes and
 // backslashes for the nested parser. The outer walk already checked expansions.
+// Pass nil for stdin because this script consumes the redirect itself.
 func (a *shellAnalysis) shellStdin(r *syntax.Redirect, cwd string, blocked pathCheck) Result {
 	if r.Op == syntax.WordHdoc {
 		src, known := shellWord(r.Word, a.home)
 		if !known {
 			return Deny
 		}
-		return a.script(src, cwd, blocked)
+		return a.script(src, cwd, blocked, nil)
 	}
 	if r.Hdoc == nil {
 		return Review
@@ -466,7 +468,7 @@ func (a *shellAnalysis) shellStdin(r *syntax.Redirect, cwd string, blocked pathC
 		}
 		body = strings.Join(lines, "\n")
 	}
-	return a.script(body, cwd, blocked)
+	return a.script(body, cwd, blocked, nil)
 }
 
 func blockedRemoval(args []string, home, cwd string, blocked pathCheck) Result {
