@@ -206,19 +206,6 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 	if start < len(words) {
 		name = filepath.Base(words[start])
 		args = words[start+1:]
-		switch name {
-		case "sh", "bash", "dash", "zsh", "ksh", "fish":
-			for i, arg := range args {
-				if strings.HasPrefix(arg, "-") && strings.Contains(arg, "c") && i+1 < len(args) {
-					if result := a.blockedCommand(args[i+1], home, cwd, blocked); result != Review {
-						return result
-					}
-					break
-				}
-			}
-		case "eval":
-			return a.blockedCommand(strings.Join(args, " "), home, cwd, blocked)
-		}
 	}
 	for i, word := range words {
 		// Only skip unambiguous data positions. Redirects always have effects.
@@ -250,7 +237,21 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 			}
 		}
 	}
+	if !scan {
+		return Review
+	}
+	var roots []string
 	for i := start; i < len(words); i++ {
+		if name == "find" {
+			switch words[i] {
+			case "-execdir", "-okdir":
+				roots = findRoots(args, home, cwd)
+			case "+":
+				if words[i-1] == "{}" {
+					roots = nil
+				}
+			}
+		}
 		cmd := filepath.Base(words[i])
 		operands := words[i+1:]
 		// Avoid rebuilding a long command tail for every ordinary argument.
@@ -260,15 +261,80 @@ func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked
 				return DestructiveCommand
 			}
 		}
-		result := Review
-		switch cmd {
-		case "rm":
-			result = blockedRemoval(operands, home, cwd, blocked)
-		case "mv":
-			result = blockedMove(operands, home, cwd, blocked)
+		if cmd == "parallel" {
+			// GNU parallel treats the remaining words as input, not commands.
+			for j, arg := range operands {
+				if arg == ":::" || arg == "::::" {
+					operands = operands[:j]
+					words = words[:i+1+j]
+					break
+				}
+			}
 		}
-		if result != Review || !scan {
+		if result := a.blockedUtility(cmd, operands, home, cwd, blocked); result != Review {
 			return result
+		}
+		for _, root := range roots {
+			// The match may be anywhere below the root. Check the whole
+			// subtree only for operations that can destroy an ancestor.
+			check := func(path string, mode pathMode) Result {
+				if mode == destructiveTarget {
+					if result := blocked(root, mode); result != Review {
+						return result
+					}
+				}
+				return blocked(path, mode)
+			}
+			if result := a.blockedUtility(cmd, operands, home, root, check); result != Review {
+				return result
+			}
+		}
+		if cmd == "eval" {
+			return Review // eval consumes the entire remaining command.
+		}
+	}
+	return Review
+}
+
+func findRoots(args []string, home, cwd string) []string {
+	for len(args) > 0 && (args[0] == "-H" || args[0] == "-L" || args[0] == "-P") {
+		args = args[1:]
+	}
+	var roots []string
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") || arg == "!" {
+			break
+		}
+		roots = append(roots, absolute(home, cwd, arg))
+	}
+	if len(roots) == 0 {
+		return []string{cwd}
+	}
+	return roots
+}
+
+func (a *PolicyOutcome) blockedUtility(cmd string, args []string, home, cwd string, blocked pathCheck) Result {
+	switch cmd {
+	case "rm":
+		return blockedRemoval(args, home, cwd, blocked)
+	case "mv":
+		return blockedMove(args, home, cwd, blocked)
+	case "eval":
+		return a.blockedCommand(strings.Join(args, " "), home, cwd, blocked)
+	case "watch", "parallel":
+		// Each payload excludes the wrapper itself, so recursion strictly shrinks.
+		for _, arg := range args {
+			if !strings.HasPrefix(arg, "-") {
+				if result := a.blockedCommand(arg, home, cwd, blocked); result != Review {
+					return result
+				}
+			}
+		}
+	case "sh", "bash", "dash", "zsh", "ksh", "fish":
+		for i, arg := range args {
+			if strings.HasPrefix(arg, "-") && strings.Contains(arg, "c") && i+1 < len(args) {
+				return a.blockedCommand(args[i+1], home, cwd, blocked)
+			}
 		}
 	}
 	return Review

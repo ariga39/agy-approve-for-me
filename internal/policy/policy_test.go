@@ -439,12 +439,12 @@ func TestPathBoundaries(t *testing.T) {
 
 func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
 	home := t.TempDir()
-	for _, dir := range []string{"work/tree", "other"} {
+	for _, dir := range []string{"work/tree", "other", "safe"} {
 		if err := os.MkdirAll(home+"/"+dir, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	c := config.Config{Policy: config.Policy{ProtectedPaths: []string{"~/work/tree/key"}}}
+	c := config.Config{Policy: config.Policy{ProtectedPaths: []string{"~/work/tree/key", "~/work/tree/.env"}}}
 	in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{}}}
 	check := func(cmd string, want Result) PolicyOutcome {
 		t.Helper()
@@ -475,15 +475,25 @@ func TestWrapperDirectoryAndUnknownOptions(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		`find . -exec rm -rf ~ \;`, `find . -maxdepth 0 -exec rm -rf work/tree \;`,
-		`find . -execdir rm -rf work/tree +`, `find . -exec mkfs.ext4 /dev/sda \;`,
+		`find . -execdir rm -rf work/tree {} +`, `find . -exec mkfs.ext4 /dev/sda \;`,
 		`find . -exec dd of=/dev/sda \;`, "setsid mkfs.ext4 /dev/sda", "elif rm -rf /",
 		"parallel mv work/tree gone", "watch rm -rf work/tree",
+		`find . -exec sh -c 'rm -rf ~' \;`, `find . -exec bash -c 'rm -rf work/tree' \;`,
+		`sudo -X arg eval 'rm -rf work/tree'`, `xargs sh -c 'rm -rf work/tree'`,
+		`watch 'rm -rf work/tree'`, `watch -n 1 'mkfs.ext4 /dev/sda'`,
+		`parallel 'rm -rf work/tree' ::: a`,
+		"find work -execdir rm -rf tree {} +", "find . -execdir rm -rf tree {} +",
+		"find -L safe work -okdir mv tree gone \\;", "find -execdir rm -R tree {} +",
+		`find . -execdir sh -c 'rm -rf tree' \;`, "find safe -execdir rm -rf ../work/tree {} +",
 	} {
 		check(cmd, DestructiveCommand)
 	}
 	for _, cmd := range []string{
 		`rg "rm -rf /" README.md`, `grep "mkfs.ext4 /dev/sda" file`,
 		`git commit -m "rm -rf /"`, `echo "dd of=/dev/sda"`, "printf rm -rf work/tree",
+		"find safe -execdir rm -rf tmp {} +", "find . -execdir rm tmp {} +",
+		`find . -execdir sh -c 'echo hello' \;`,
+		`parallel echo ::: 'rm -rf work/tree'`, "parallel echo :::: rm -rf work/tree",
 	} {
 		check(cmd, Review)
 	}
