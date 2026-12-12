@@ -317,6 +317,7 @@ func TestPrivateDiagnostics(t *testing.T) {
 		{"invalid category", 200, answer("1", "CANARY_CATEGORY"), "deny", "reviewer_invalid_response", false},
 		{"malformed", 200, "CANARY_RESPONSE", "deny", "reviewer_invalid_response", false},
 		{"provider", 500, "CANARY_HTTP", "deny", "reviewer_http_status", false},
+		{"HTTP 600", 600, "CANARY_HTTP", "deny", "reviewer_http_status", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := setup(t, func(w http.ResponseWriter, r *http.Request) {
@@ -342,7 +343,10 @@ func TestPrivateDiagnostics(t *testing.T) {
 			write(t, f.log, turn("CANARY_HISTORY"))
 			input := f.input("CANARY_TOOL", `{"Path":"CANARY_PATH","Content":"CANARY_ARGS"}`)
 			input = strings.Replace(input, `"cwd":"`+f.home+`"`, `"cwd":"`+f.home+`/CANARY_CWD"`, 1)
-			invoke(t, f.home, input, tc.decision)
+			d := invoke(t, f.home, input, tc.decision)
+			if tc.failure == "reviewer_http_status" && d.Reason != "Reviewer unavailable or invalid response." {
+				t.Fatalf("unexpected HTTP denial reason: %q", d.Reason)
+			}
 			data, err = os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
 			if err != nil || bytes.Contains(data, []byte("CANARY_")) || bytes.Contains(data, []byte(f.home)) {
 				t.Fatal("missing or unsafe audit")

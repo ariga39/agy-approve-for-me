@@ -169,7 +169,9 @@ func Review(ctx context.Context, home string, c config.Config, in policy.Input, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		r.HTTPStatusClass = strconv.Itoa(resp.StatusCode/100) + "xx"
+		if resp.StatusCode >= 100 && resp.StatusCode <= 599 {
+			r.HTTPStatusClass = strconv.Itoa(resp.StatusCode/100) + "xx"
+		}
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 && resp.Header.Get("Location") != "" {
 			return r.Deny(ReviewerTransport, failed)
 		}
