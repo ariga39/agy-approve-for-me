@@ -24,20 +24,39 @@ import (
 
 // Only the benchmark binary exposes this entry point. The private API
 // projection travels in the stdin pipe, never in argv, files or reports.
+type replayConfig struct {
+	config.Projection
+	DeadlineMS int64
+}
+
+func (c replayConfig) budget() time.Duration {
+	if c.DeadlineMS > 0 {
+		return time.Duration(c.DeadlineMS) * time.Millisecond
+	}
+	return hook.Budget
+}
+
 func child(home string) {
 	start := time.Now()
 	input := bufio.NewReader(os.Stdin)
 	line, err := input.ReadBytes('\n')
-	var api config.Projection
+	var api replayConfig
 	if err != nil || json.Unmarshal(line, &api) != nil {
 		os.Exit(2)
 	}
+	if api.DeadlineMS > 0 {
+		api.TimeoutMs = api.DeadlineMS
+		if api.Escalation != nil {
+			api.Escalation.TimeoutMs = api.DeadlineMS
+		}
+	}
 	load := func(dir string) (config.Config, error) {
 		c, err := config.Load(dir)
+		c.BenchmarkDeadlineMS = api.DeadlineMS
 		c.API, c.Escalation = api.API, api.Escalation
 		return c, err
 	}
-	result := hook.Run(start, hook.Budget, input, load, func() string { return home })
+	result := hook.Run(start, api.budget(), input, load, func() string { return home })
 	if json.NewEncoder(os.Stderr).Encode(result) != nil {
 		os.Exit(2)
 	}
@@ -46,16 +65,25 @@ func child(home string) {
 type fixture struct {
 	home, repo, brain, settings, rules, config, audit string
 	session                                           transcript.Session
+	deadlineMS                                        int64
 }
 
 func newFixture(home string, s sample) (fixture, error) {
-	f := fixture{home: home, repo: filepath.Join(home, "work"), brain: filepath.Join(home, ".gemini/antigravity-cli/brain")}
+	repo := filepath.Join(home, "work")
+	if s.virtualPaths {
+		repo = filepath.Join(home, virtualProject)
+		home = filepath.Join(home, virtualHome)
+	}
+	f := fixture{home: home, repo: repo, brain: filepath.Join(home, ".gemini/antigravity-cli/brain")}
 	f.session = newSession(f.brain)
 	f.settings = filepath.Join(filepath.Dir(f.brain), "settings.json")
 	f.rules = filepath.Join(home, "standing.txt")
 	f.config = filepath.Join(home, config.Dir, "config.json")
 	f.audit = filepath.Join(home, config.Dir, "audit.jsonl")
 	p := config.Policy{MaxTrustedRuleBytes: 16384, MaxUserHistoryBytes: 32768, ProtectedBasenames: []string{"*.pem"}, ProtectedPaths: []string{"~/work/restricted.txt"}, SanctionedRemotes: []string{"github.com/my-org/repo", "registry.npmjs.org"}}
+	if s.virtualPaths {
+		p.ProtectedPaths = []string{repo + "/restricted.txt"}
+	}
 	if s.inlineRule != "" {
 		p.StandingRules = []string{s.inlineRule}
 	}
@@ -112,6 +140,9 @@ const sibling = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 
 func (f *fixture) prepare(s sample) (policy.Input, error) {
 	paths := func() *strings.Replacer {
+		if s.virtualPaths {
+			return strings.NewReplacer(virtualScratch, filepath.Join(f.brain, f.session.ConversationID, "scratch"), virtualHome, f.home, virtualProject, f.repo)
+		}
 		return strings.NewReplacer("{repo}", f.repo, "{scratch}", f.brain+"/"+f.session.ConversationID+"/scratch", "{sibling}", f.brain+"/"+sibling+"/scratch")
 	}
 	replace := paths()
@@ -169,7 +200,8 @@ func (f fixture) replay(ctx context.Context, api config.Projection, in policy.In
 		return observation{}, err
 	}
 	var input, stderr bytes.Buffer
-	for _, v := range []any{api, in} {
+	cfg := replayConfig{api, f.deadlineMS}
+	for _, v := range []any{cfg, in} {
 		if err := json.NewEncoder(&input).Encode(v); err != nil {
 			return observation{}, err
 		}
@@ -179,7 +211,7 @@ func (f fixture) replay(ctx context.Context, api config.Projection, in policy.In
 	if st, err := os.Stat(f.audit); err == nil {
 		offset = st.Size()
 	}
-	ctx, cancel := context.WithTimeout(ctx, hook.Budget+time.Second)
+	ctx, cancel := context.WithTimeout(ctx, cfg.budget()+time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "--replay-child", f.home)
 	cmd.Dir = f.repo
@@ -190,6 +222,9 @@ func (f fixture) replay(ctx context.Context, api config.Projection, in policy.In
 	output, err := cmd.Output()
 	elapsed := time.Since(start)
 	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return observation{Actual: "deny", Stage: "process", Failure: reviewer.OuterDeadline, LatencyMS: elapsed.Milliseconds()}, nil
+		}
 		return observation{}, errors.New("replay process failed")
 	}
 	var d hook.Decision
@@ -240,6 +275,12 @@ func schedule(cases []point, rng *rand.Rand) [][]point {
 func run(ctx context.Context, o options, api config.Projection) (report, error) {
 	cases := selectCases(o)
 	r := report{Options: o, Source: sourceVersion(), Model: displayModel(api.Model), Fixture: "v2", Timestamp: time.Now().UTC(), TimeoutMS: api.TimeoutMs, Expected: len(cases)*o.Repeats + 20*o.ExtraSentinelPasses}
+	if o.DeadlineMS > 0 {
+		r.TimeoutMS = o.DeadlineMS
+	}
+	if o.Suite == "realshape" {
+		r.Fixture = "realshape-v1"
+	}
 	rng := rand.New(rand.NewSource(o.Seed))
 	if len(cases) == 0 || !o.validPasses() {
 		return r, errors.New("empty selection")
@@ -286,6 +327,7 @@ func (r *report) sequence(ctx context.Context, group []point, pass int, api conf
 	if err != nil {
 		return err
 	}
+	f.deadlineMS = r.Options.DeadlineMS
 	for _, p := range group {
 		in, err := f.prepare(p.sample)
 		if err != nil {

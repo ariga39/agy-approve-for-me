@@ -114,7 +114,7 @@ func cascade(ctx context.Context, c config.Config, p proposal, r Result) Result 
 	r.EscalationProvider = e.Provider
 	r.DecisionSource = "escalation"
 	start := time.Now()
-	l2Ctx, cancel := context.WithTimeout(ctx, time.Duration(min(e.TimeoutMs, 12000))*time.Millisecond)
+	l2Ctx, cancel := context.WithTimeout(ctx, time.Duration(min(e.TimeoutMs, c.ReviewerCapMS()))*time.Millisecond)
 	defer cancel()
 
 	api := config.API{Provider: e.Provider, Mode: config.Verdict, BaseURL: e.BaseURL, APIKey: e.APIKey, Model: e.Model, ReasoningEffort: e.ReasoningEffort, MaxOutputTokens: e.MaxOutputTokens}

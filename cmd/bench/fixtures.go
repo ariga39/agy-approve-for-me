@@ -19,6 +19,7 @@ type sample struct {
 	inlineRule, fileRule              string
 	settings                          string
 	localOnly, eitherRoute, compacted bool
+	virtualPaths                      bool
 }
 
 func tool(name string, args map[string]any) policy.Call {

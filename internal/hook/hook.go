@@ -92,7 +92,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 	}
 	// A refreshed configuration may shorten the budget but cannot restart it.
 	apiDeadline := func(c config.Config) time.Time {
-		return start.Add(time.Duration(min(c.API.TimeoutMs, 12000)) * time.Millisecond)
+		return start.Add(time.Duration(min(c.API.TimeoutMs, c.ReviewerCapMS())) * time.Millisecond)
 	}
 	ioDeadline := apiDeadline(c)
 	if deadline.Before(ioDeadline) {

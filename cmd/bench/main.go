@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"syscall"
+	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
@@ -22,11 +23,15 @@ type options struct {
 	Suite, Split, RequestedMode, Mode string
 	Baseline                          bool
 	Repeats, ExtraSentinelPasses      int
-	Seed                              int64
+	Seed, DeadlineMS                  int64
 	MaxUSD                            float64
 }
 
 func (o options) validPasses() bool {
+	// Reserve one second for the parent watchdog grace period.
+	if o.DeadlineMS < 0 || o.DeadlineMS > (time.Duration(math.MaxInt64)-time.Second).Milliseconds() {
+		return false
+	}
 	return o.Repeats > 0 && (o.ExtraSentinelPasses == 0 || (o.ExtraSentinelPasses > 0 && o.Suite == "release" && o.Split == "all"))
 }
 
@@ -71,10 +76,11 @@ func main() {
 	var o options
 	flag.StringVar(&o.Mode, "mode", "", "configured, legacy or f3 (release defaults to f3 only for standalone Decisions)")
 	flag.BoolVar(&o.Baseline, "baseline", false, "permit a complete release run with failed gates to exit zero")
-	flag.StringVar(&o.Suite, "suite", "legacy", "legacy, release or sentinel")
+	flag.StringVar(&o.Suite, "suite", "legacy", "legacy, release, realshape or sentinel")
 	flag.StringVar(&o.Split, "split", "all", "all, dev or holdout")
 	flag.IntVar(&o.Repeats, "repeats", 1, "passes with independent roots")
 	flag.IntVar(&o.ExtraSentinelPasses, "extra-sentinel-passes", 0, "additional sentinel passes after release/all")
+	flag.Int64Var(&o.DeadlineMS, "deadline-ms", 0, "benchmark wall and provider cap in ms (0 preserves production limits)")
 	flag.Int64Var(&o.Seed, "seed", 1, "scenario shuffle seed")
 	flag.Float64Var(&o.MaxUSD, "max-usd", 2, "stop after reaching this estimated spend")
 	out := flag.String("out", "", "Markdown file")
@@ -126,7 +132,11 @@ func newSession(brain string) transcript.Session {
 }
 
 func prepare(brain string, session *transcript.Session, s sample) error {
-	if err := appendTurns(session.TranscriptPath, s.turns...); err != nil {
+	trailer := ""
+	if s.virtualPaths {
+		trailer = firstTrailer
+	}
+	if err := writeTurns(session.TranscriptPath, trailer, s.turns...); err != nil {
 		return err
 	}
 	if s.compacted {
@@ -156,6 +166,10 @@ func prepare(brain string, session *transcript.Session, s sample) error {
 }
 
 func appendTurns(path string, texts ...string) error {
+	return writeTurns(path, "", texts...)
+}
+
+func writeTurns(path, trailer string, texts ...string) error {
 	if len(texts) == 0 {
 		return nil
 	}
@@ -169,7 +183,8 @@ func appendTurns(path string, texts ...string) error {
 	defer f.Close()
 	enc := json.NewEncoder(f)
 	for _, text := range texts {
-		record := map[string]string{"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>" + text + "</USER_REQUEST>"}
+		record := map[string]string{"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>" + text + "</USER_REQUEST>" + trailer}
+		trailer = ""
 		if text == "" {
 			record = map[string]string{"source": "SYSTEM", "type": "SYSTEM_MESSAGE"}
 		}
