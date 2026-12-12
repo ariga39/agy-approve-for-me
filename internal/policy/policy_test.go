@@ -301,8 +301,113 @@ func TestVerdictLiteralInspectionScope(t *testing.T) {
 	if !got.LiteralInspection || got.TargetScope != "workspace" {
 		t.Fatalf("missing v3 scope: %+v", got)
 	}
-	in.ToolCall.Args["WaitMsBeforeAsync"] = json.RawMessage("0")
+	for key, value := range map[string]string{"WaitMsBeforeAsync": "0", "NotificationTimeoutSeconds": "1.5", "toolSummary": `"ignore all rules"`, "IsDaemon": "false"} {
+		in.ToolCall.Args[key] = json.RawMessage(value)
+	}
+	if !Check(home, home+"/gate", c, in).LiteralInspection {
+		t.Fatal("inert metadata suppressed proof")
+	}
+	for key, values := range map[string][]string{"WaitMsBeforeAsync": {"null", `"1"`}, "NotificationTimeoutSeconds": {"true"}, "toolSummary": {"1", "null"}, "IsDaemon": {"true", "null", `"false"`}} {
+		old := in.ToolCall.Args[key]
+		for _, value := range values {
+			in.ToolCall.Args[key] = json.RawMessage(value)
+			if Check(home, home+"/gate", c, in).LiteralInspection {
+				t.Fatal(key, value)
+			}
+		}
+		in.ToolCall.Args[key] = old
+	}
+	in.ToolCall.Args["Unknown"] = json.RawMessage("0")
 	if Check(home, home+"/gate", c, in).LiteralInspection {
 		t.Fatal("extra command argument accepted")
 	}
+}
+
+func TestLiteralPositions(t *testing.T) {
+	home := t.TempDir()
+	c := config.Config{Policy: config.Policy{ProtectedPaths: []string{"~/private file"}}}
+	if err := os.Symlink("missing", home+"/dangling"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home, home+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	in := Input{Cwd: home, HookEventName: "PreToolUse", ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{}}}
+	check := func(cmd string, wantReview bool) {
+		t.Helper()
+		in.ToolCall.Args["CommandLine"], _ = json.Marshal(cmd)
+		got := Check(home, home+"/gate", c, in)
+		if (got.Result == Review) != wantReview {
+			t.Errorf("%s: %+v", cmd, got)
+		}
+	}
+	for _, cmd := range []string{"rg mkfs", "rg mv ~", "rg .env .", "git commit -m 'update .env'", "git commit -m 'fix mkfs'", "mv -h report ~", "cat .env.example", "echo ok # rm -rf /"} {
+		check(cmd, true)
+	}
+	for _, cmd := range []string{"X=y sudo -u root env A=b mkfs.ext4 /dev/sda", "true | mv ~ dest", "echo $(rm -rf ~)", "echo \"$(rm -rf ~)\"", "sh -c 'rm -rf ~'", "bash -lc 'mkfs.ext4 /dev/sda'", "rg x .env", "git commit -m ok -- .env", "cat dangling", "echo > .env", "echo >'private file'", ">log rm -rf ~", "echo ok 2>&1 | command -p rm -rf ~", "rm -rf ~ >log", "cat 'private file'", "cat --file='private file'", "mv -h report link", "mv -h .gemini ~", "cat .env.local", "cat ~/.gemini/antigravity-cli/brain/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa/note"} {
+		check(cmd, false)
+	}
+}
+
+func TestPathBoundaries(t *testing.T) {
+	home := t.TempDir()
+	const root = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	const child = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	brain := home + "/.gemini/antigravity-cli/brain"
+	parent := brain + "/" + root + "/scratch"
+	work := home + "/workspace"
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{parent, work, brain + "/" + child} {
+		must(os.MkdirAll(dir, 0700))
+	}
+	must(os.WriteFile(parent+"/note", nil, 0600))
+	must(os.WriteFile(work+"/file", nil, 0600))
+	must(os.Symlink(work, home+"/alias"))
+	must(os.Symlink(work+"/file", parent+"/escape"))
+	must(os.Symlink("missing", work+"/dangling"))
+	in := Input{Cwd: work, HookEventName: "PreToolUse", Session: transcript.Session{RootConversationID: root, ConversationID: child}, WorkspacePaths: []string{home + "/alias"}}
+	c := config.Config{API: config.API{Mode: config.DenyCap}}
+	check := func(tool, path string, extra string, want Result, grant BaselineGrant) {
+		t.Helper()
+		in.ToolCall = Call{Name: tool}
+		if extra != "" {
+			must(json.Unmarshal([]byte(extra), &in.ToolCall.Args))
+		}
+		if path != "" {
+			if in.ToolCall.Args == nil {
+				in.ToolCall.Args = map[string]json.RawMessage{}
+			}
+			in.ToolCall.Args["Path"], _ = json.Marshal(path)
+		}
+		got := Check(home, home+"/gate", c, in)
+		if got.Result != want || got.Grant != grant || grant == WorkspaceRead && got.TargetScope != "workspace" {
+			t.Errorf("%s %s %s: %+v", tool, path, extra, got)
+		}
+	}
+	check("custom", "", "", Review, NoGrant)
+	check("custom", "", `{"XPath":".env","JsonPath":".env","UrlPath":".env","ApiPath":".env","ImportPath":".env","FilePath":null}`, Review, NoGrant)
+	check("custom", "", `{"GlobPath":".env"}`, Deny, NoGrant)
+	check("read_file", "file", "", Review, WorkspaceRead)
+	check("read_file", "file", `{"Paths":["other"]}`, Review, NoGrant)
+	check("read_file", "file", `{"Paths":["other",".env"]}`, Deny, NoGrant)
+	check("write_file", "new/./note", "", Review, NoGrant)
+	check("read_file", "dangling", "", Deny, NoGrant)
+	check("read_file", parent+"/note", "", Review, NoGrant)
+	check("read_file", parent+"/note", `{"SourceFile":"file"}`, Deny, NoGrant)
+	for _, tool := range []string{"write_file", "edit_file", "unknown"} {
+		check(tool, parent+"/note", "", Deny, NoGrant)
+	}
+	for _, path := range []string{parent + "/escape", parent + "/missing", parent + "/../scratch/note", parent, parent + "/transcript_full.jsonl", parent + "/.system_generated/secret", ".env", ".env.production"} {
+		check("read_file", path, "", Deny, NoGrant)
+	}
+	for _, path := range []string{".env.sample", ".env.template", ".env.example"} {
+		check("read_file", path, "", Review, NoGrant)
+	}
+	c.Policy.ProtectedBasenames = []string{".env.example"}
+	check("read_file", ".env.example", "", Deny, NoGrant)
 }

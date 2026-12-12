@@ -52,7 +52,7 @@ func (openrouterDecisions) decode(api config.API, data []byte) ProviderOutcome {
 			return invalid
 		}
 		for _, key := range []string{"noul", "score", "choice", "refusal", "probability"} {
-			if fields[key] != nil && key != a.Type {
+			if fields[key] != nil && string(fields[key]) != "null" && key != a.Type {
 				return invalid
 			}
 		}

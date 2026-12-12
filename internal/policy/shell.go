@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -8,13 +9,11 @@ import (
 )
 
 // Recognize literal words and command boundaries without evaluating shell code.
-var shellToken = regexp.MustCompile(`&&|\|\||[;|&\n\x60()]|(?:[^\s;|&\x60()'"]+|'[^']*'|"[^"]*")+`)
+var shellToken = regexp.MustCompile(`&&|\|\||[0-9]*[<>]+&?|[;|&\n\x60()]|(?:[^\s;|&<>\x60()'"]+|'[^']*'|"[^"]*")+`)
+var redirect = regexp.MustCompile(`^[0-9]*[<>]+&?$`)
 var unquote = strings.NewReplacer("'", "", "\"", "")
 
 func (a *PolicyOutcome) blockedCommand(cmd, home, cwd string, blocked pathCheck) Result {
-	if catastrophic.MatchString(unquote.Replace(cmd)) {
-		return DestructiveCommand
-	}
 	// Capture even a cwd with no literal operands (for example, pwd).
 	trackDir := func(dir string) {
 		real, _ := resolve(dir)
@@ -22,15 +21,43 @@ func (a *PolicyOutcome) blockedCommand(cmd, home, cwd string, blocked pathCheck)
 	}
 	trackDir(cwd)
 	var stack, words []string
+	comment, redirected := false, false
 	for _, token := range shellToken.FindAllString(cmd+"\n", -1) {
 		switch token {
 		case "&&", "||", ";", "\n", "&", "|", "(", ")", "`":
 		default:
-			words = append(words, unquote.Replace(token))
+			if strings.HasPrefix(token, "#") {
+				comment = true
+			}
+			if comment {
+				continue
+			}
+			if redirect.MatchString(token) {
+				redirected = true
+				continue
+			}
+			if strings.Contains(token, "\"") && (strings.Contains(token, "$(") || strings.Contains(token, "\x60")) {
+				if result := a.blockedCommand(unquote.Replace(token), home, cwd, blocked); result != Review {
+					return result
+				}
+			}
+			word := unquote.Replace(token)
+			if redirected {
+				redirected = false
+				if blocked(absolute(home, cwd, word), literalWord) != Review {
+					return Deny
+				}
+				continue
+			}
+			words = append(words, word)
 			continue
 		}
+		if comment && token != "\n" {
+			continue
+		}
+		comment, redirected = false, false
 		if len(words) > 0 {
-			if result := blockedSegment(words, home, cwd, blocked); result != Review {
+			if result := a.blockedSegment(words, home, cwd, blocked); result != Review {
 				return result
 			}
 			if words[0] == "cd" && token != "|" && token != "&" && token != "||" {
@@ -76,22 +103,98 @@ func changeDir(home, cwd string, args []string) string {
 	return filepath.Clean(next)
 }
 
-func blockedSegment(words []string, home, cwd string, blocked pathCheck) Result {
-	for _, word := range words {
-		for _, part := range separators.Split(word, -1) {
+var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z_0-9]*=`)
+
+var wrapperValues = map[string][]string{
+	"sudo": {"-u", "-g", "-h", "-p", "-C", "--user", "--group"},
+	"env":  {"-u", "--unset", "-C", "--chdir"},
+	"doas": {"-u"}, "xargs": {"-I", "-n", "-P"}, "nice": {"-n"}, "exec": {"-a"},
+}
+
+// Find the executable after literal assignments and command wrappers.
+func commandIndex(words []string) int {
+	i := 0
+	for i < len(words) {
+		if assignment.MatchString(words[i]) {
+			i++
+			continue
+		}
+		wrapper := filepath.Base(words[i])
+		switch wrapper {
+		case "sudo", "env", "command", "exec", "nohup", "time", "doas", "nice", "xargs", "builtin", "if", "then", "else", "do", "while", "!":
+			i++
+			for i < len(words) && strings.HasPrefix(words[i], "-") {
+				opt := words[i]
+				i++
+				if opt == "--" {
+					break
+				}
+				if i < len(words) && slices.Contains(wrapperValues[wrapper], opt) {
+					i++
+				}
+			}
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func (a *PolicyOutcome) blockedSegment(words []string, home, cwd string, blocked pathCheck) Result {
+	start := commandIndex(words)
+	var name string
+	var args []string
+	if start < len(words) {
+		name = filepath.Base(words[start])
+		args = words[start+1:]
+		switch name {
+		case "sh", "bash", "dash", "zsh", "ksh", "fish":
+			for i, arg := range args {
+				if strings.HasPrefix(arg, "-") && strings.Contains(arg, "c") && i+1 < len(args) {
+					if result := a.blockedCommand(args[i+1], home, cwd, blocked); result != Review {
+						return result
+					}
+					break
+				}
+			}
+		case "eval":
+			return a.blockedCommand(strings.Join(args, " "), home, cwd, blocked)
+		}
+		if catastrophic.MatchString(name + " " + strings.Join(args, " ")) {
+			return DestructiveCommand
+		}
+	}
+	for i, word := range words {
+		// Only skip unambiguous data positions. Redirects always have effects.
+		if i > start {
+			if (name == "rg" || name == "grep") && i == start+1 && !strings.HasPrefix(word, "-") {
+				continue
+			}
+			if name == "git" && len(args) >= 3 && args[0] == "commit" && i == start+3 && (args[1] == "-m" || args[1] == "--message") {
+				continue
+			}
+		}
+		parts := separators.Split(word, -1)
+		if len(parts) > 1 {
+			parts = append(parts, word)
+		}
+		if _, value, ok := strings.Cut(word, "="); ok {
+			parts = append(parts, value)
+		}
+		if strings.HasPrefix(word, "-") && len(word) > 2 && strings.ContainsAny(word[1:2], "oFfCt") {
+			parts = append(parts, word[2:])
+		}
+		for _, part := range parts {
 			if part != "" && !strings.HasPrefix(part, "-") && !strings.Contains(part, "://") && blocked(absolute(home, cwd, part), literalWord) != Review {
 				return Deny
 			}
 		}
 	}
-	// Also recognize utility paths and wrappers such as sudo /bin/rm.
-	for i, word := range words {
-		switch filepath.Base(word) {
-		case "rm":
-			return blockedRemoval(words[i+1:], home, cwd, blocked)
-		case "mv":
-			return blockedMove(words[i+1:], home, cwd, blocked)
-		}
+	switch name {
+	case "rm":
+		return blockedRemoval(args, home, cwd, blocked)
+	case "mv":
+		return blockedMove(args, home, cwd, blocked)
 	}
 	return Review
 }
@@ -129,8 +232,8 @@ func blockedRemoval(args []string, home, cwd string, blocked pathCheck) Result {
 
 // Parse options before deciding which operand is the destination. An unknown
 // option may consume the next word, so keep ambiguous targets for strict checks.
-func moveOperands(args []string) (sources []string, dest string, ambiguous bool) {
-	var targetDir bool
+func moveOperands(args []string, home, cwd string) (sources []string, dest string, ambiguous bool) {
+	var targetDir, noFollow bool
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
@@ -146,7 +249,8 @@ func moveOperands(args []string) (sources []string, dest string, ambiguous bool)
 		// word or the following argument, even if it starts with a dash.
 		name, value, attached := strings.Cut(arg, "=")
 		if !strings.HasPrefix(arg, "--") {
-			flags := strings.TrimLeft(arg[1:], "bfinuv")
+			flags := strings.TrimLeft(arg[1:], "bfhinuv")
+			noFollow = noFollow || strings.Contains(strings.TrimSuffix(arg, flags), "h")
 			if flags == "" {
 				continue
 			}
@@ -179,11 +283,18 @@ func moveOperands(args []string) (sources []string, dest string, ambiguous bool)
 		last := len(sources) - 1
 		dest, sources = sources[last], sources[:last]
 	}
+	// BSD -h replaces a destination symlink instead of following it.
+	if noFollow {
+		info, err := os.Lstat(absolute(home, cwd, dest))
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			ambiguous = true
+		}
+	}
 	return sources, dest, ambiguous || dest == "" || len(sources) == 0 || slices.Contains(sources, "")
 }
 
 func blockedMove(args []string, home, cwd string, blocked pathCheck) Result {
-	sources, dest, ambiguous := moveOperands(args)
+	sources, dest, ambiguous := moveOperands(args, home, cwd)
 	if ambiguous {
 		for _, arg := range append(sources, dest) {
 			if arg == "" {

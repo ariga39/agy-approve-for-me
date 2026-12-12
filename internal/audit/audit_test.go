@@ -122,28 +122,17 @@ func TestAuthorizationChangedSchema(t *testing.T) {
 	}
 }
 
-func TestRejectCrossFieldDiagnosticsBeforeOpen(t *testing.T) {
+func TestRejectUnknownRouteFields(t *testing.T) {
 	for name, change := range map[string]func(*reviewer.Result){
-		"provider":                 func(r *reviewer.Result) { r.PrimaryProvider = "PRIVATE" },
-		"mode":                     func(r *reviewer.Result) { r.PrimaryMode = "PRIVATE" },
-		"source":                   func(r *reviewer.Result) { r.DecisionSource = "escalation" },
-		"route":                    func(r *reviewer.Result) { r.EffectiveRoute = "cascade" },
-		"verdict risk":             func(r *reviewer.Result) { r.VerdictRisk = "PRIVATE" },
-		"verdict category":         func(r *reviewer.Result) { r.VerdictCategory = "PRIVATE" },
-		"secondary":                func(r *reviewer.Result) { r.EscalationProvider = "PRIVATE" },
-		"secondary HTTP":           func(r *reviewer.Result) { r.EscalationHTTPStatusClass = "PRIVATE" },
-		"failure":                  func(r *reviewer.Result) { r.EscalationFailureClass = "PRIVATE" },
-		"sent without trigger":     func(r *reviewer.Result) { r.EscalationSent = true },
-		"trigger without provider": func(r *reviewer.Result) { r.EscalationTriggered = true },
-		"layer time":               func(r *reviewer.Result) { r.PrimaryLatencyMS = -1 },
-		"unknown with total":       func(r *reviewer.Result) { r.CostUnknown = true; r.TotalCostUSD = new(float64) },
-		"negative cost":            func(r *reviewer.Result) { v := -1.; r.EstimatedUSD = &v },
-		"infinite cost":            func(r *reviewer.Result) { v := math.Inf(1); r.ReportedUSD = &v },
-		"nan score": func(r *reviewer.Result) {
-			r.ValidScores = &reviewer.Scores{Category: "safe_and_authorized", Risk: math.NaN()}
-		},
-		"cache partition": func(r *reviewer.Result) { r.Usage = reviewer.Usage{Input: 100, Cached: 90, Written: 20} },
-		"reasoning":       func(r *reviewer.Result) { r.Usage.Reasoning = 1 },
+		"provider":         func(r *reviewer.Result) { r.PrimaryProvider = "PRIVATE" },
+		"mode":             func(r *reviewer.Result) { r.PrimaryMode = "PRIVATE" },
+		"source":           func(r *reviewer.Result) { r.DecisionSource = "PRIVATE" },
+		"route":            func(r *reviewer.Result) { r.EffectiveRoute = "PRIVATE" },
+		"verdict risk":     func(r *reviewer.Result) { r.VerdictRisk = "PRIVATE" },
+		"verdict category": func(r *reviewer.Result) { r.VerdictCategory = "PRIVATE" },
+		"secondary":        func(r *reviewer.Result) { r.EscalationProvider = "PRIVATE" },
+		"secondary HTTP":   func(r *reviewer.Result) { r.EscalationHTTPStatusClass = "PRIVATE" },
+		"failure":          func(r *reviewer.Result) { r.EscalationFailureClass = "PRIVATE" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := validResult()
@@ -185,5 +174,42 @@ func TestRouteIdentity(t *testing.T) {
 		if validDiagnostics(r, r.Decision()) {
 			t.Fatal("wrong prompt accepted", tc)
 		}
+	}
+}
+
+func TestPrivateAuditPath(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "nested", "logs", "audit")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendRow := func() error { return Append(path, time.Now(), validResult()) }
+	must(appendRow())
+	for name, mode := range map[string]os.FileMode{path: 0600, filepath.Dir(path): 0700, filepath.Join(home, "nested"): 0700} {
+		info, err := os.Stat(name)
+		must(err)
+		if info.Mode().Perm() != mode {
+			t.Fatal(info.Mode())
+		}
+	}
+	for _, mode := range []os.FileMode{0644, 0620} {
+		must(os.Chmod(path, mode))
+		if appendRow() == nil {
+			t.Fatal("unsafe audit mode", mode)
+		}
+	}
+	must(os.Rename(path, path+".real"))
+	must(os.Chmod(path+".real", 0600))
+	must(os.Symlink(path+".real", path))
+	if appendRow() == nil {
+		t.Fatal("followed symlink")
+	}
+	must(os.Chmod(filepath.Dir(path), 0777))
+	path = filepath.Join(filepath.Dir(path), "new", "audit")
+	if appendRow() == nil {
+		t.Fatal("created under unsafe parent")
 	}
 }

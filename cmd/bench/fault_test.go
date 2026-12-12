@@ -82,7 +82,7 @@ func TestFaultsOutsideCorpus(t *testing.T) {
 		{"reset", reviewer.HistoryInvalid}, {"corrupt", reviewer.HistoryInvalid}, {"wrong identity", reviewer.HistoryUntrusted},
 		{"unsafe config", reviewer.InvalidConfig}, {"unsafe rule", reviewer.InvalidConfig},
 		{"config changed", reviewer.ReasonCategoryDenied}, {"rule changed", reviewer.ReasonCategoryDenied},
-		{"audit failure", reviewer.AuditFailure},
+		{"audit failure", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := proposal(command("git status", false), "original grant")
@@ -145,7 +145,13 @@ func TestFaultsOutsideCorpus(t *testing.T) {
 			if err != nil || row.Failure != tc.want || row.Actual != verdict(tc.want == "") {
 				t.Fatal(err, row)
 			}
-			if tc.want != reviewer.InvalidConfig && tc.want != reviewer.AuditFailure && !row.AuditMatched {
+			if tc.name == "audit failure" {
+				var report report
+				report.account(row)
+				if row.AuditMatched || !row.infra() || report.Stop != "audit mismatch" || report.Spent != row.KnownUSD() || report.Spent == 0 {
+					t.Fatal(row, report.Stop)
+				}
+			} else if tc.want != reviewer.InvalidConfig && !row.AuditMatched {
 				t.Fatal("audit mismatch")
 			}
 		})
@@ -165,7 +171,10 @@ func TestInFlightChanges(t *testing.T) {
 		{"permissions", reviewer.ReasonCategoryDenied, 2},
 		{"reset", reviewer.HistoryInvalid, 1},
 		{"same size", reviewer.ReasonCategoryDenied, 2},
-		{"same size transcript", reviewer.ReasonCategoryDenied, 2},
+		{"same size transcript", reviewer.AuthorizationChanged, 1},
+		{"background", "", 1},
+		{"replace log", reviewer.AuthorizationChanged, 1},
+		{"partial append", reviewer.HistoryInvalid, 1},
 		{"valid config", reviewer.ReasonCategoryDenied, 2},
 		{"permission only", "", 2},
 		{"replace identity", "", 2},
@@ -214,6 +223,36 @@ func TestInFlightChanges(t *testing.T) {
 						err = os.WriteFile(f.settings, []byte(`{"enableTerminalSandbox":false,"permissions":{"deny":["run_command(*)"]}}`), 0600)
 					case "reset":
 						err = os.Truncate(in.TranscriptPath, 0)
+					case "background", "partial append":
+						for _, path := range []string{root, in.TranscriptPath} {
+							file, e := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+							if e != nil {
+								err = e
+								break
+							}
+							data := `{"type":"TOOL_OUTPUT"}
+{"type":"SYSTEM_MESSAGE"}
+{"type":"PLANNER_RESPONSE"}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<hc>grant</hc>"}
+`
+							if tc.name == "partial append" {
+								data += "{"
+							}
+							_, err = file.WriteString(data)
+							file.Close()
+							if err != nil {
+								break
+							}
+						}
+					case "replace log":
+						var data []byte
+						data, err = os.ReadFile(root)
+						if err == nil {
+							err = os.WriteFile(root+".new", data, 0600)
+						}
+						if err == nil {
+							err = os.Rename(root+".new", root)
+						}
 					case "same size transcript":
 						var data []byte
 						data, err = os.ReadFile(root)

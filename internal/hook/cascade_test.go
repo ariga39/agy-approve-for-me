@@ -25,6 +25,7 @@ func TestEscalatedFreshness(t *testing.T) {
 		source, route string
 		failure       reviewer.FailureClass
 	}{
+		{"late postcheck", 2, "escalation", "cascade", ""},
 		{"unchanged", 2, "escalation", "cascade", ""},
 		{"fast first", 3, "escalation", "cascade", ""},
 		{"retry exhausted", 2, "local", "cascade", reviewer.AuthorizationChanged},
@@ -37,6 +38,7 @@ func TestEscalatedFreshness(t *testing.T) {
 		{"second drift", 4, "local", "cascade", reviewer.AuthorizationChanged},
 		{"target", 2, "local", "cascade", reviewer.AuthorizationChanged},
 		{"invalid config", 2, "local", "cascade", reviewer.InvalidConfig},
+		{"malformed last", 4, "escalation", "cascade", ""},
 		{"unknown first", 4, "escalation", "cascade", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,6 +76,9 @@ func TestEscalatedFreshness(t *testing.T) {
 					prob = .01
 				}
 				charge := `,"cost":0.001`
+				if tc.name == "malformed last" && n == 3 {
+					charge = `,"cost":null`
+				}
 				if tc.name == "unknown first" && n == 1 {
 					charge = ""
 				}
@@ -88,7 +93,7 @@ func TestEscalatedFreshness(t *testing.T) {
 				loads++
 				if loads == 2 || tc.name == "second drift" && loads == 3 {
 					switch tc.name {
-					case "fast first", "retry exhausted", "transcript", "second drift", "fast on retry", "unknown first":
+					case "fast first", "retry exhausted", "transcript", "second drift", "fast on retry", "unknown first", "malformed last":
 						write(log, strings.Repeat(turn+"\n", loads))
 					case "rule":
 						write(home+"/rule", "Inspect only.")
@@ -109,7 +114,14 @@ func TestEscalatedFreshness(t *testing.T) {
 						}
 					}
 				}
-				return config.Load(dir)
+				c, err := config.Load(dir)
+				if tc.name == "late postcheck" {
+					c.API.TimeoutMs = 1000
+					if loads == 2 {
+						time.Sleep(time.Second)
+					}
+				}
+				return c, err
 			}
 			start := time.Now()
 			var opts Options
@@ -125,7 +137,10 @@ func TestEscalatedFreshness(t *testing.T) {
 				l2 = 2
 			}
 			l1 := int64(tc.calls) - l2
-			if r.Usage.Input != 20*l1+100*l2 || r.Usage.Output != 10*l2 || r.EstimatedUSD == nil || *r.EstimatedUSD != float64(l2)*.00015 {
+			if tc.name == "malformed last" {
+				l1--
+			}
+			if !r.Usage.Valid() || r.EscalationSendCount != int(l2) && tc.name != "switch provider" || r.Usage.Input != 20*l1+100*l2 || r.Usage.Output != 10*l2 || r.EstimatedUSD == nil || *r.EstimatedUSD != float64(l2)*.00015 {
 				t.Fatal(r.Accounting)
 			}
 			if tc.name == "unknown first" {
@@ -133,7 +148,11 @@ func TestEscalatedFreshness(t *testing.T) {
 				if !r.CostUnknown || r.TotalCostUSD != nil {
 					t.Fatal(r.Accounting)
 				}
-			} else if r.CostUnknown || r.TotalCostUSD == nil {
+			} else if tc.name == "malformed last" {
+				if !r.CostUnknown || !r.UsageIncomplete || r.TotalCostUSD != nil {
+					t.Fatal(r.Accounting)
+				}
+			} else if r.CostUnknown || r.TotalCostUSD == nil || *r.TotalCostUSD != r.KnownUSD() {
 				t.Fatal(r.Accounting)
 			}
 			if r.ReportedUSD == nil || *r.ReportedUSD != float64(l1)*.001 {

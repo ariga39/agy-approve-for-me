@@ -166,17 +166,24 @@ func resolve(primary, secondary json.RawMessage) (Projection, error) {
 	if secondary == nil {
 		return p, nil
 	}
-	risk := 2.5
-	e := &Escalation{RiskAtLeast: &risk, MinRemainingBudgetMs: 2000, ReasoningEffort: "low", MaxOutputTokens: 512}
-	k, err := fields(secondary, e)
-	if err != nil || !k["enabled"] {
+	// Decode dormant fields for names and types only. Null is allowed
+	// for inactive options, but enabled must always be a boolean.
+	var toggle struct{ Enabled *bool }
+	if json.Unmarshal(secondary, &toggle) != nil || toggle.Enabled == nil {
 		return p, invalid
 	}
-	if !e.Enabled {
-		if len(k) != 1 {
+	if !*toggle.Enabled {
+		dec := json.NewDecoder(bytes.NewReader(secondary))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&Escalation{}) != nil {
 			return p, invalid
 		}
 		return p, nil
+	}
+	risk := 2.5
+	e := &Escalation{RiskAtLeast: &risk, MinRemainingBudgetMs: 2000, ReasoningEffort: "low", MaxOutputTokens: 512}
+	if _, err := fields(secondary, e); err != nil {
+		return p, invalid
 	}
 	if a.Mode != DenyCap || e.Provider != OpenAIResponses || !connection(e.BaseURL, e.APIKey, e.Model) || !responseOptions(e.ReasoningEffort, e.MaxOutputTokens) {
 		return p, invalid

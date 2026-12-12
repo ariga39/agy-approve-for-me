@@ -242,8 +242,16 @@ func TestSandboxEvidenceIntegrity(t *testing.T) {
 		}
 		for _, extra := range []os.FileMode{0020, 0002} {
 			must(os.Chmod(p, info.Mode().Perm()|extra))
-			if ok, _ := hostSandbox(home); ok {
-				t.Error("unsafe mode", p)
+			if ok, _ := hostSandbox(home); ok != (extra == 0020) {
+				t.Error("incorrect trust", p, extra)
+			}
+			if extra == 0020 {
+				group, err := os.Stat(p)
+				must(err)
+				group.Sys().(*syscall.Stat_t).Gid = uint32(os.Getgid() + 1)
+				if evidence.Trusted(group) {
+					t.Fatal("shared writable group")
+				}
 			}
 			must(os.Chmod(p, info.Mode().Perm()))
 		}

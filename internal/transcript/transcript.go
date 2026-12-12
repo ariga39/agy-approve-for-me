@@ -15,6 +15,7 @@ import (
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/evidence"
+	"github.com/ariga39/agy-approve-for-me/internal/strictjson"
 )
 
 type Session struct{ ConversationID, RootConversationID, TranscriptPath string }
@@ -37,40 +38,54 @@ func Log(brain, id string) string {
 }
 
 func Read(home string, s Session, p config.Policy) ([]Turn, error) {
-	var files []evidence.FileEvidence
-	return ReadEvidence(home, s, p, &files)
+	return ReadEvidence(home, s, p, nil)
 }
 
-func ReadEvidence(home string, s Session, p config.Policy, files *[]evidence.FileEvidence) ([]Turn, error) {
+func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) ([]Turn, error) {
+	if !ValidID(s.ConversationID) || s.RootConversationID != "" && !ValidID(s.RootConversationID) || !filepath.IsAbs(s.TranscriptPath) || filepath.Clean(s.TranscriptPath) != s.TranscriptPath {
+		return nil, ErrUntrusted
+	}
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
-	if !ValidID(s.ConversationID) || s.TranscriptPath != Log(brain, s.ConversationID) {
-		return nil, ErrUntrusted
-	}
-	if info, err := os.Lstat(brain); err != nil {
-		return nil, ErrInvalid
-	} else if !info.IsDir() {
-		return nil, ErrUntrusted
-	}
 	canonical, e := filepath.EvalSymlinks(brain)
 	if e != nil {
 		return nil, ErrInvalid
+	}
+	info, e := os.Stat(canonical)
+	if e != nil || !info.IsDir() || !evidence.Trusted(info) {
+		return nil, ErrUntrusted
+	}
+	// Resolve only the prefix. Session directories and the leaf cannot redirect.
+	prefix := s.TranscriptPath
+	for range 4 {
+		prefix = filepath.Dir(prefix)
+	}
+	root, e := filepath.EvalSymlinks(prefix)
+	if e != nil || root != canonical || s.TranscriptPath != Log(prefix, s.ConversationID) {
+		return nil, ErrUntrusted
 	}
 	child := s.RootConversationID != "" && s.RootConversationID != s.ConversationID
 	var turns []Turn
 	left := p.MaxUserHistoryBytes
 	read := func(id, role string) error {
-		if !ValidID(id) {
-			return ErrUntrusted
-		}
 		path := Log(canonical, id)
-		resolved, e := filepath.EvalSymlinks(path)
-		if e != nil {
-			if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		for dir := filepath.Dir(path); dir != canonical; dir = filepath.Dir(dir) {
+			d, err := os.Lstat(dir)
+			if err != nil {
+				return ErrInvalid
+			}
+			if !d.IsDir() || !evidence.Trusted(d) {
 				return ErrUntrusted
 			}
+		}
+		leaf := path
+		if id == s.ConversationID {
+			leaf = s.TranscriptPath
+		}
+		supplied, err := os.Lstat(leaf)
+		if err != nil {
 			return ErrInvalid
 		}
-		if resolved != path {
+		if !supplied.Mode().IsRegular() || !evidence.Trusted(supplied) {
 			return ErrUntrusted
 		}
 		f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -78,17 +93,21 @@ func ReadEvidence(home string, s Session, p config.Policy, files *[]evidence.Fil
 			return ErrInvalid
 		}
 		defer f.Close()
-		stream, err := evidence.Start(f)
-		if err != nil {
+		before, err := f.Stat()
+		if err != nil || !before.Mode().IsRegular() || !os.SameFile(supplied, before) || !evidence.Trusted(before) {
 			return ErrUntrusted
 		}
-		reader := bufio.NewReader(stream)
+		reader := bufio.NewReader(f)
+		var consumed int64
+		records := false
 		for {
 			line, e := reader.ReadBytes('\n')
 			if e != nil && e != io.EOF {
 				return ErrInvalid
 			}
-			if len(line) > 0 {
+			consumed += int64(len(line))
+			if len(bytes.TrimSpace(line)) > 0 {
+				records = true
 				turn, err := parse(line, role, p)
 				if err != nil {
 					return err
@@ -102,11 +121,21 @@ func ReadEvidence(home string, s Session, p config.Policy, files *[]evidence.Fil
 				}
 			}
 			if e == io.EOF {
-				file, err := stream.Finish()
-				if err != nil || file.Size == 0 {
+				file, err := os.Lstat(path)
+				if !records || err != nil || !os.SameFile(before, file) || !evidence.Trusted(file) {
 					return ErrInvalid
 				}
-				*files = append(*files, file)
+				// Growth is normal. Consume any additional records before
+				// accepting EOF, but reject truncation or in-place rewrites.
+				if file.Size() < max(before.Size(), consumed) || file.Size() == before.Size() && !file.ModTime().Equal(before.ModTime()) {
+					return ErrInvalid
+				}
+				if file.Size() > consumed {
+					continue
+				}
+				if logs != nil {
+					*logs = append(*logs, file)
+				}
 				return nil
 			}
 		}
@@ -134,48 +163,81 @@ func ReadEvidence(home string, s Session, p config.Policy, files *[]evidence.Fil
 var relayOpen = regexp.MustCompile(`^<hc(?:\s+[A-Za-z_][A-Za-z0-9_.:-]*="[^"<>]*")*>`)
 var relayMarker = regexp.MustCompile(`</?hc\b`)
 
-var envelopeMarker = regexp.MustCompile(`</?(?:USER_REQUEST|ADDITIONAL_METADATA)\b`)
+var envelopeMarker = regexp.MustCompile(`</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b`)
+var trailerOpen = regexp.MustCompile(`^<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)
 
-// Only the request carries human authority. The CLI may attach one metadata
-// trailer, separated from the request by optional whitespace.
 func requestText(body string) (string, error) {
 	body = strings.TrimSpace(body)
 	if rest, wrapped := strings.CutPrefix(body, "<USER_REQUEST>"); wrapped {
-		request, trailer, closed := strings.Cut(rest, "</USER_REQUEST>")
-		if !closed {
+		request, tail, ok := strings.Cut(rest, "</USER_REQUEST>")
+		if !ok {
 			return "", ErrInvalid
 		}
-		body = strings.TrimSpace(request)
-		if trailer = strings.TrimSpace(trailer); trailer != "" {
-			metadata, opened := strings.CutPrefix(trailer, "<ADDITIONAL_METADATA>")
-			metadata, ended := strings.CutSuffix(metadata, "</ADDITIONAL_METADATA>")
-			if !opened || !ended || envelopeMarker.MatchString(metadata) {
+		seen := map[string]bool{}
+		for tail = strings.TrimSpace(tail); tail != ""; tail = strings.TrimSpace(tail) {
+			tag := trailerOpen.FindStringSubmatch(tail)
+			if tag == nil || seen[tag[1]] {
 				return "", ErrInvalid
 			}
+			seen[tag[1]] = true
+			content, rest, ok := strings.Cut(tail[len(tag[0]):], "</"+tag[1]+">")
+			if !ok || envelopeMarker.MatchString(content) {
+				return "", ErrInvalid
+			}
+			tail = rest
 		}
+		body = strings.TrimSpace(request)
 	}
-	if body == "" || envelopeMarker.MatchString(body) {
-		return "", ErrInvalid
+	// Inline opening tags can be prose. A leading envelope or unmatched
+	// closing delimiter cannot be attributed to a human safely.
+	for _, tag := range envelopeMarker.FindAllStringIndex(body, -1) {
+		if tag[0] == 0 || strings.HasPrefix(body[tag[0]:], "</") {
+			return "", ErrInvalid
+		}
 	}
 	return body, nil
 }
 
+func contentText(raw json.RawMessage) (string, error) {
+	var text string
+	if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &text) == nil {
+		return text, nil
+	}
+	var parts []struct {
+		Type string
+		Text *string
+	}
+	if json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
+		return "", ErrInvalid
+	}
+	var b strings.Builder
+	for _, part := range parts {
+		if part.Type != "text" || part.Text == nil {
+			return "", ErrInvalid
+		}
+		// Preserve delimiters even when split between adjacent text parts.
+		b.WriteString(*part.Text)
+	}
+	return b.String(), nil
+}
+
 func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	line = bytes.TrimSpace(line)
-	if len(line) == 0 || line[0] != '{' || !utf8.Valid(line) || !json.Valid(line) {
+	if len(line) == 0 || line[0] != '{' || !utf8.Valid(line) {
 		return nil, ErrInvalid
-	}
-	if !bytes.Contains(line, []byte(`"USER_INPUT"`)) && !bytes.Contains(line, []byte(`\u`)) {
-		if !bytes.Contains(line, []byte(`"type"`)) {
-			return nil, ErrInvalid
-		}
-		return nil, nil
 	}
 	var record struct {
 		Source, Type string
 		Content      json.RawMessage
 	}
-	if json.Unmarshal(line, &record) != nil {
+	if json.Unmarshal(line, &record) != nil || record.Type == "" {
+		return nil, ErrInvalid
+	}
+	// Even a duplicate type that overwrote USER_INPUT must not hide a turn.
+	if record.Type != "USER_INPUT" && !bytes.Contains(line, []byte("USER_INPUT")) && !bytes.Contains(line, []byte(`\u`)) {
+		return nil, nil
+	}
+	if strictjson.CheckFields(line, strictjson.Fields{"type": {}, "source": {}, "content": {"type": {}, "text": {}}}) != nil {
 		return nil, ErrInvalid
 	}
 	if record.Type != "USER_INPUT" {
@@ -187,19 +249,28 @@ func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	if record.Source != "USER_EXPLICIT" {
 		return nil, nil
 	}
-	var body string
-	if json.Unmarshal(record.Content, &body) != nil {
+	body, err := contentText(record.Content)
+	if err != nil {
 		return nil, ErrInvalid
 	}
-	body, err := requestText(body)
+	body, err = requestText(body)
 	if err != nil {
 		return nil, err
 	}
-	if relayMarker.MatchString(body) {
-		opening := relayOpen.FindString(body)
-		inner, closed := strings.CutSuffix(body[len(opening):], "</hc>")
-		if opening == "" || !closed || relayMarker.MatchString(inner) {
-			return nil, ErrInvalid
+	if body == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(body, "</hc") {
+		return nil, ErrInvalid
+	}
+	if strings.HasPrefix(body, "<hc") {
+		for body != "" {
+			opening := relayOpen.FindString(body)
+			inner, rest, closed := strings.Cut(body[len(opening):], "</hc>")
+			if opening == "" || !closed || relayMarker.MatchString(inner) {
+				return nil, ErrInvalid
+			}
+			body = strings.TrimSpace(rest)
 		}
 		return nil, nil
 	}

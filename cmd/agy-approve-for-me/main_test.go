@@ -38,12 +38,12 @@ func TestHookHelper(t *testing.T) {
 	if len(os.Args) < 3 || os.Args[2] != "--" {
 		return
 	}
-	hook.Run(time.Now(), 800*time.Millisecond, os.Stdin, config.Load, func() string {
+	run(time.Now(), 800*time.Millisecond, func() string {
 		if os.Args[3] == "panic" {
 			panic("worker")
 		}
 		return os.Args[3]
-	})
+	}, os.Stderr)
 	os.Exit(0)
 }
 
@@ -394,7 +394,7 @@ func TestPrivateDiagnostics(t *testing.T) {
 	}
 }
 
-func TestAuditFailureOverridesAllow(t *testing.T) {
+func TestAuditFailurePreservesAllow(t *testing.T) {
 	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected review") })
 	path := filepath.Join(f.home, config.Dir, "audit.jsonl")
 	if err := os.Mkdir(path, 0700); err != nil {
@@ -407,11 +407,16 @@ func TestAuditFailureOverridesAllow(t *testing.T) {
 	}
 	start := time.Now()
 	r := hook.Evaluate(start, start.Add(time.Second), f.home, in, config.Load)
-	if r.FailureClass != reviewer.AuditFailure || r.Decision() != "deny" {
+	if !r.AuditFailed || r.Decision() != "allow" {
 		t.Fatal(r)
 	}
-	if d := invoke(t, f.home, input, "deny"); d.Reason != "Audit append failed." {
-		t.Fatal(d)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHookHelper$", "--", f.home)
+	cmd.Stdin = strings.NewReader(input)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil || string(out) != "{\"decision\":\"allow\"}\n" || stderr.String() != "Warning: audit append failed.\n" {
+		t.Fatal(err, string(out), stderr.String())
 	}
 }
 
@@ -556,8 +561,5 @@ func TestAuditFIFOWithoutReader(t *testing.T) {
 	if err := syscall.Mkfifo(path, 0600); err != nil {
 		t.Fatal(err)
 	}
-	d := invoke(t, f.home, f.input("update_steps", "{}"), "deny")
-	if d.Reason != "Audit append failed." {
-		t.Fatal(d)
-	}
+	invoke(t, f.home, f.input("update_steps", "{}"), "allow")
 }

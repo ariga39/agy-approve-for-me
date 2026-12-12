@@ -80,6 +80,7 @@ func sessionInput(c config.Config, workspaces []string, history []transcript.Tur
 	enc := json.NewEncoder(&b)
 	metadata := map[string][]string{
 		"workspacePaths": sorted(workspaces), "protectedPaths": sorted(p.ProtectedPaths),
+		"defaultProtectedBasenames": {".env", ".env.*"}, "defaultTemplateExceptions": policy.EnvironmentTemplates,
 		"protectedBasenames": sorted(p.ProtectedBasenames), "sanctionedRemotes": sorted(p.SanctionedRemotes),
 	}
 	if !c.API.UsesV3Policy() {

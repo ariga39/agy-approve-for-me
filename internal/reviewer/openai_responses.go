@@ -57,35 +57,41 @@ func (v Verdict) valid() bool {
 }
 
 func (openaiResponses) decode(_ config.API, data []byte) ProviderOutcome {
+	type part struct{ Type, Text, Refusal string }
 	var body struct {
 		Status     string
 		Error      json.RawMessage
 		Incomplete json.RawMessage `json:"incomplete_details"`
 		Output     []struct {
-			Type, Role string
-			Status     json.RawMessage
-			Content    []struct{ Type, Text, Refusal string }
+			Type, Role       string
+			Status           json.RawMessage
+			Content, Summary []part
 		}
 	}
 	invalid := ProviderOutcome{Failure: ReviewerInvalidResponse}
-	if json.Unmarshal(data, &body) != nil || body.Status != "completed" || string(body.Error) != "null" || string(body.Incomplete) != "null" {
+	if json.Unmarshal(data, &body) != nil || body.Status != "completed" || body.Error != nil && string(body.Error) != "null" || body.Incomplete != nil && string(body.Incomplete) != "null" {
 		return invalid
 	}
 	var text string
 	refused := false
 	for _, item := range body.Output {
 		if item.Type == "reasoning" {
+			for _, p := range item.Summary {
+				if p.Type != "summary_text" || p.Refusal != "" {
+					return invalid
+				}
+			}
 			if item.Status != nil && string(item.Status) != `"completed"` {
 				return invalid
 			}
 			for _, part := range item.Content {
-				if part.Type != "reasoning_text" || part.Refusal != "" {
+				if part.Type != "reasoning_text" && part.Type != "summary_text" || part.Refusal != "" {
 					return invalid
 				}
 			}
 			continue
 		}
-		if item.Type != "message" || item.Role != "assistant" || string(item.Status) != `"completed"` || len(item.Content) != 1 || text != "" || refused {
+		if item.Type != "message" || len(item.Summary) != 0 || item.Role != "assistant" || string(item.Status) != `"completed"` || len(item.Content) != 1 || text != "" || refused {
 			return invalid
 		}
 		part := item.Content[0]
@@ -107,7 +113,7 @@ func (openaiResponses) decode(_ config.API, data []byte) ProviderOutcome {
 	if refused {
 		return ProviderOutcome{Failure: ReviewerRefusal}
 	}
-	if strictjson.CheckKeys([]byte(text), canonicalField) != nil {
+	if strictjson.CheckKeys([]byte(text), func(key, folded string) bool { return key == folded }) != nil {
 		return invalid
 	}
 	var doc struct {
@@ -120,13 +126,8 @@ func (openaiResponses) decode(_ config.API, data []byte) ProviderOutcome {
 	}
 	dec := json.NewDecoder(strings.NewReader(text))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&doc) != nil || !doc.Verdict.valid() || strings.TrimSpace(doc.Rationale) == "" || doc.Evidence == nil || len(doc.Evidence) > 8 {
+	if dec.Decode(&doc) != nil || !doc.Verdict.valid() || doc.Evidence == nil || len(doc.Evidence) > 8 {
 		return invalid
-	}
-	for _, item := range doc.Evidence {
-		if strings.TrimSpace(item.Source) == "" || strings.TrimSpace(item.Fact) == "" {
-			return invalid
-		}
 	}
 	verdict := doc.Verdict
 	return ProviderOutcome{Verdict: &verdict}

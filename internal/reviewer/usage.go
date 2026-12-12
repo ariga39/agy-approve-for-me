@@ -112,23 +112,22 @@ func (n *counter) UnmarshalJSON(data []byte) error {
 	return err
 }
 
-// A missing counter affects billing, independently of the verdict. A malformed
-// reported charge is a protocol failure even when the answers are well formed.
-func price(api config.API, raw json.RawMessage) (Accounting, bool) {
+// Billing errors never change a security verdict. Keep any independent reported subtotal.
+func price(api config.API, raw json.RawMessage) Accounting {
 	if raw == nil {
-		return unknownUsage, true
+		return unknownUsage
 	}
 	// A counter's UnmarshalJSON can stop decoding before a later cost field.
 	var billing struct {
 		Cost json.RawMessage `json:"cost"`
 	}
 	if json.Unmarshal(raw, &billing) != nil {
-		return unknownUsage, false
+		return unknownUsage
 	}
 	var a Accounting
 	if billing.Cost != nil {
 		if json.Unmarshal(billing.Cost, &a.ReportedUSD) != nil || a.ReportedUSD == nil || *a.ReportedUSD < 0 {
-			return unknownUsage, false
+			return unknownUsage
 		}
 	}
 
@@ -159,7 +158,7 @@ func price(api config.API, raw json.RawMessage) (Accounting, bool) {
 		a.Usage = Usage{}
 		a.CostUnknown = true
 		a.UsageIncomplete = true
-		return a, err == nil
+		return a
 	}
 	if a.ReportedUSD == nil {
 		cost, ok := estimate(provider, api.Model, a.Usage)
@@ -169,5 +168,5 @@ func price(api config.API, raw json.RawMessage) (Accounting, bool) {
 		a.CostUnknown = !ok
 	}
 	a.total()
-	return a, true
+	return a
 }

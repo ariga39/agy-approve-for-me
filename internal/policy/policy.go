@@ -52,7 +52,7 @@ func resolve(path string) (string, bool) {
 		return "", false
 	}
 	dir, name := filepath.Split(strings.TrimRight(path, "/"))
-	if dir == "" || name == ".." || name == "." {
+	if dir == "" || name == ".." {
 		return "", false
 	}
 	parent, _ := resolve(dir)
@@ -75,7 +75,7 @@ func absolute(home, cwd, path string) string {
 	return cwd + "/" + path
 }
 
-var catastrophic = regexp.MustCompile(`(?i)\bmkfs\b|\bdd\b[^;&|\n]*\bof=/dev/(?:r?disk|sd|hd|vd|nvme|mmcblk|mapper/|dm-|block/)|\brm\s+(?:--?[^-\s]\S*\s+)+/(?:\*+)?(?:\s|$|[;&|])`)
+var catastrophic = regexp.MustCompile(`(?i)^mkfs\b|^dd\b[^;&|\n]*\bof=/dev/(?:r?disk|sd|hd|vd|nvme|mmcblk|mapper/|dm-|block/)|^rm\s+(?:--?[^-\s]\S*\s+)+/(?:\*+)?(?:\s|$|[;&|])`)
 var separators = regexp.MustCompile(`[\s;|&<>='"\x60()]+`)
 
 type pathMode int
@@ -111,7 +111,11 @@ func Check(home, exe string, c config.Config, in Input) PolicyOutcome {
 
 func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Result {
 	call := in.ToolCall
-	if in.HookEventName != "PreToolUse" || !filepath.IsAbs(in.Cwd) || call.Name == "" || call.Args == nil {
+	if in.HookEventName != "PreToolUse" || !filepath.IsAbs(in.Cwd) || call.Name == "" {
+		return InvalidInput
+	}
+	fileTool := call.Name == "read_file" || call.Name == "write_file" || call.Name == "edit_file"
+	if fileTool && call.Args == nil {
 		return InvalidInput
 	}
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
@@ -137,8 +141,12 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 	}
 	canonical, _ := filepath.EvalSymlinks(brain)
 	protected := func(path string) bool {
-		for _, pattern := range append([]string{".env", ".env.*"}, c.Policy.ProtectedBasenames...) {
-			if ok, _ := filepath.Match(pattern, filepath.Base(path)); ok {
+		base := filepath.Base(path)
+		if (base == ".env" || strings.HasPrefix(base, ".env.")) && !slices.Contains(EnvironmentTemplates, base) {
+			return true
+		}
+		for _, pattern := range c.Policy.ProtectedBasenames {
+			if ok, _ := filepath.Match(pattern, base); ok {
 				return true
 			}
 		}
@@ -152,8 +160,13 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 	blocked := func(raw string, mode pathMode) Result {
 		real, _ := resolve(raw)
 		a.Targets = append(a.Targets, real)
+		if real == "" {
+			if info, err := os.Lstat(raw); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				return Deny
+			}
+		}
 		clean := filepath.Clean(raw)
-		if protected(clean) || (real != "" && protected(real)) {
+		if protected(clean) || isolated(brain, raw, in.ConversationID) || real != "" && (protected(real) || isolated(canonical, real, in.ConversationID)) {
 			return Deny
 		}
 		if mode == destructiveTarget {
@@ -168,25 +181,49 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 	var target, real string
 	var exists bool
 	pathCount := 0
+	parentRead := false
 	// Keep the first failing path check independent of map iteration order.
 	for _, key := range slices.Sorted(maps.Keys(call.Args)) {
 		k := strings.ToLower(key)
-		if strings.HasSuffix(k, "path") || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
-			var path string
-			if json.Unmarshal(call.Args[key], &path) != nil || path == "" {
+		switch k {
+		case "xpath", "jsonpath", "urlpath", "apipath", "importpath":
+			continue
+		}
+		if !fileTool && string(call.Args[key]) == "null" {
+			continue
+		}
+		list := strings.HasSuffix(k, "paths") || k == "files"
+		if list || strings.HasSuffix(k, "path") || k == "source" || k == "destination" || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
+			values := []json.RawMessage{call.Args[key]}
+			if list && (json.Unmarshal(call.Args[key], &values) != nil || values == nil) {
 				return InvalidInput
 			}
-			raw := absolute(home, in.Cwd, path)
-			resolved, found := resolve(raw)
-			if resolved == "" || protected(filepath.Clean(raw)) || protected(resolved) || isolated(brain, raw, in.ConversationID) || isolated(canonical, resolved, in.ConversationID) {
-				return Deny
-			}
-			a.Targets = append(a.Targets, resolved)
-			pathCount++
-			if key == "Path" {
-				target, real, exists = raw, resolved, found
+			for _, value := range values {
+				var path string
+				if json.Unmarshal(value, &path) != nil || path == "" {
+					return InvalidInput
+				}
+				raw := absolute(home, in.Cwd, path)
+				resolved, found := resolve(raw)
+				if resolved == "" || protected(filepath.Clean(raw)) || protected(resolved) {
+					return Deny
+				}
+				if isolated(brain, raw, in.ConversationID) || isolated(canonical, resolved, in.ConversationID) {
+					if call.Name != "read_file" || key != "Path" || !parentArtifact(brain, canonical, raw, resolved, in.Session) {
+						return Deny
+					}
+					parentRead = true
+				}
+				a.Targets = append(a.Targets, resolved)
+				pathCount++
+				if key == "Path" {
+					target, real, exists = raw, resolved, found
+				}
 			}
 		}
+	}
+	if parentRead && pathCount != 1 {
+		return Deny
 	}
 	if call.Name == "update_steps" || call.Name == "ask_question" {
 		return Allow
@@ -202,8 +239,8 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 			return result
 		}
 		if c.API.UsesV3Policy() {
-			for key := range call.Args {
-				if key != "CommandLine" && key != "BypassSandbox" {
+			for key, value := range call.Args {
+				if !inspectionField(key, value) {
 					return Review
 				}
 			}
@@ -236,12 +273,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 	if call.Name == "read_file" && target == "" {
 		return InvalidInput
 	}
-	if target == "" || pathCount != 1 {
-		return Review
-	}
-	switch call.Name {
-	case "read_file", "write_file", "edit_file":
-	default:
+	if !fileTool || target == "" || pathCount != 1 {
 		return Review
 	}
 	if strings.HasPrefix(target, brain+"/") || within(target, brain) || (canonical != "" && within(real, canonical)) {
@@ -259,7 +291,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 				continue
 			}
 			workspace, e := filepath.EvalSymlinks(root)
-			if e == nil && real != workspace && within(real, workspace) && within(filepath.Clean(target), root) {
+			if e == nil && real != workspace && within(real, workspace) && workspaceName(target, root, workspace) {
 				a.Targets = append(a.Targets, workspace)
 				a.Grant = WorkspaceRead
 				return Review
@@ -303,4 +335,33 @@ func privateArtifact(path string) bool {
 		}
 	}
 	return false
+}
+
+var EnvironmentTemplates = []string{".env.example", ".env.sample", ".env.template"}
+
+func inspectionField(key string, raw json.RawMessage) bool {
+	switch key {
+	case "CommandLine", "BypassSandbox":
+		return true
+	case "WaitMsBeforeAsync", "NotificationTimeoutSeconds":
+		var n *float64
+		return json.Unmarshal(raw, &n) == nil && n != nil
+	case "toolSummary":
+		var s *string
+		return json.Unmarshal(raw, &s) == nil && s != nil
+	case "IsDaemon":
+		return string(raw) == "false"
+	}
+	return false
+}
+
+func parentArtifact(brain, canonical, raw, real string, s transcript.Session) bool {
+	id := s.RootConversationID
+	if !transcript.ValidID(id) || !transcript.ValidID(s.ConversationID) || id == s.ConversationID || canonical == "" ||
+		strings.Contains(raw, "/../") || privateArtifact(raw) || privateArtifact(real) ||
+		!strings.HasPrefix(raw, filepath.Join(brain, id)+"/") || !strings.HasPrefix(real, filepath.Join(canonical, id)+"/") {
+		return false
+	}
+	info, err := os.Stat(real)
+	return err == nil && info.Mode().IsRegular()
 }

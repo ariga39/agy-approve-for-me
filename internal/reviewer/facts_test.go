@@ -1,8 +1,13 @@
 package reviewer
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
@@ -29,7 +34,7 @@ func TestInspectionFacts(t *testing.T) {
 	check := func(line, want string) {
 		t.Helper()
 		raw, _ := json.Marshal(line)
-		in.ToolCall = policy.Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw, "BypassSandbox": json.RawMessage("false")}}
+		in.ToolCall = policy.Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw, "BypassSandbox": json.RawMessage("false"), "IsDaemon": json.RawMessage("false"), "WaitMsBeforeAsync": json.RawMessage("50"), "NotificationTimeoutSeconds": json.RawMessage("60"), "toolSummary": json.RawMessage(`"untrusted"`)}}
 		p := Plan{assessment: policy.Check(home, home+"/gate", c, in), Result: newResult(in.ToolCall)}
 		f := p.actionFacts()
 		if f.Mutates != want || f.Boundary != "sandboxed_explicit" || f.Operation != "shell_command" {
@@ -81,5 +86,55 @@ func TestInspectionFacts(t *testing.T) {
 		if f.Scope != tc.scope || f.Mutates != tc.mutates || f.Boundary != "not_applicable" {
 			t.Fatal(f)
 		}
+	}
+}
+
+func TestSandboxFlagScope(t *testing.T) {
+	for _, raw := range []string{"null", "42", `"false"`, "true"} {
+		call := policy.Call{Name: "read_file", Args: map[string]json.RawMessage{"BypassSandbox": json.RawMessage(raw)}}
+		r := newResult(call)
+		if r.SandboxState != NotApplicable || r.SandboxSource != None || (Plan{Result: r}).actionFacts().Boundary != "not_applicable" {
+			t.Fatal(r)
+		}
+		call.Name = "run_command"
+		if raw != "true" && newResult(call).SandboxState != Invalid {
+			t.Fatal(raw)
+		}
+	}
+}
+
+func TestCommandMetadataOnWire(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(home+"/note", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for line, want := range map[string]string{"cat note": "false", "cat note && pwd": "unknown", "touch note": "unknown"} {
+		t.Run(line, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct{ Input []struct{ Arguments string } }
+				var action struct {
+					Facts verifiedFacts `json:"verifiedFacts"`
+					Args  map[string]any
+				}
+				if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Input) != 2 || json.Unmarshal([]byte(body.Input[1].Arguments), &action) != nil || action.Facts.Mutates != want || action.Args["toolSummary"] != "untrusted" {
+					t.Error(action)
+				}
+				fmt.Fprint(w, strings.Replace(fmt.Sprintf(response, 0., 0., .1), "allow_tool_call", "should_deny_tool_call", 1))
+			}))
+			defer srv.Close()
+			c := cascadeConfig(srv.URL)
+			c.API.Provider = config.OpenAIDecisions
+			args := map[string]json.RawMessage{}
+			if err := json.Unmarshal([]byte(`{"WaitMsBeforeAsync":100,"NotificationTimeoutSeconds":1,"IsDaemon":false,"toolSummary":"untrusted"}`), &args); err != nil {
+				t.Fatal(err)
+			}
+			args["CommandLine"], _ = json.Marshal(line)
+			in := policy.Input{Cwd: home, HookEventName: "PreToolUse", ToolCall: policy.Call{Name: "run_command", Args: args}}
+			p := Plan{assessment: policy.Check(home, home+"/gate", c, in), Result: newResult(in.ToolCall)}
+			p.Result.Stage = "review"
+			if r := p.Review(context.Background(), c, in); !r.PrimarySent || r.Decision() != "allow" {
+				t.Fatal(r)
+			}
+		})
 	}
 }
