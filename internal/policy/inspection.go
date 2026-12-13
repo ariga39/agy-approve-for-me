@@ -70,6 +70,3 @@ func inspectionOperands(line string, file *syntax.File) ([]string, bool) {
 	}
 	return args, len(args) > 0
 }
-
-// Only a root alias may change spelling. An external link to an
-// individual file inside the workspace does not transfer permission.

@@ -40,8 +40,10 @@ jobs:
         run: |
           if ((Get-Command gcc -ErrorAction SilentlyContinue) -and
               (Test-Path (gcc --print-file-name=libsynchronization.a))) {
+            Write-Host 'Running go test -race ./...'
             go test -race ./...
           } else {
+            Write-Host 'MinGW race support unavailable. Running go test ./...'
             go test ./...
           }
       - run: go build ./cmd/agy-approve-for-me

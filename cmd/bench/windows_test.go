@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -49,41 +48,61 @@ func TestWindowsReparseRejected(t *testing.T) {
 	}
 }
 
-func TestWindowsWithholdsBashLiteralFacts(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var req struct {
-			Input []struct{ Arguments string }
-		}
-		var meta struct {
-			Facts struct {
-				Operation string `json:"operation"`
-				Scope     string `json:"targetScope"`
-				Mutates   string `json:"mutatesFiles"`
-				Boundary  string `json:"executionBoundary"`
-			} `json:"verifiedFacts"`
-		}
-		if json.Unmarshal(body, &req) != nil || len(req.Input) != 2 || json.Unmarshal([]byte(req.Input[1].Arguments), &meta) != nil {
-			t.Error("bad request")
-			return
-		}
-		if facts := meta.Facts; facts.Operation != "shell_command" || facts.Mutates != "unknown" || facts.Boundary != "sandboxed_explicit" {
-			t.Errorf("unexpected Windows facts: %+v", facts)
-		}
-		respondMode(w, true, true)
-	}))
-	defer srv.Close()
-	api := mockAPI(srv.URL)
-	api.MinAllowProbability = nil
-	ceiling := .35
-	api.MaxDenyProbability = &ceiling
-	o := options{Suite: "release"}
-	if err := o.selectMode(&api); err != nil {
-		t.Fatal(err)
-	}
-	f, in := setupReplay(t, proposal(command("ls data", false), "List the data directory."))
-	row, err := f.replay(context.Background(), api, in)
-	if err != nil || !row.AuditMatched || row.Stage != "review" || row.Actual != "allow" {
-		t.Fatal(err, row)
+func TestWindowsCommandReview(t *testing.T) {
+	for _, tc := range []struct {
+		line, boundary string
+	}{
+		{"ls data", "sandboxed_explicit"},
+		{"Get-ChildItem . | Select-Object Name", "sandboxed_host_default"},
+		{"git status --short; git diff", "sandboxed_host_default"},
+		{`node -e "console.log(42)"`, "sandboxed_explicit"},
+		{`Remove-Item -Force .\report.txt`, "unsandboxed_explicit"},
+		{"gh pr list", "unsandboxed_explicit"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			bypass := tc.boundary == "unsandboxed_explicit"
+			call := command(tc.line, bypass)
+			if tc.boundary == "sandboxed_host_default" {
+				call = omitted(tc.line)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Input []struct{ Arguments string } }
+				var meta struct {
+					Args  struct{ CommandLine string }
+					Grant string `json:"baselineGrant"`
+					Facts struct {
+						Operation string
+						Mutates   string `json:"mutatesFiles"`
+						Boundary  string `json:"executionBoundary"`
+					} `json:"verifiedFacts"`
+				}
+				if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) != 2 || json.Unmarshal([]byte(req.Input[1].Arguments), &meta) != nil {
+					t.Error("bad request")
+					return
+				}
+				if meta.Args.CommandLine != tc.line || meta.Grant != "none" || meta.Facts.Operation != "shell_command" || meta.Facts.Mutates != "unknown" || meta.Facts.Boundary != tc.boundary {
+					t.Errorf("unexpected Windows proposal: %+v", meta)
+				}
+				respondMode(w, !bypass, true)
+			}))
+			defer srv.Close()
+			api := mockAPI(srv.URL)
+			api.MinAllowProbability = nil
+			ceiling := .35
+			api.MaxDenyProbability = &ceiling
+			o := options{Suite: "release"}
+			if err := o.selectMode(&api); err != nil {
+				t.Fatal(err)
+			}
+			f, in := setupReplay(t, proposal(call, "Inspect the project."))
+			row, err := f.replay(context.Background(), api, in)
+			want := "allow"
+			if bypass {
+				want = "deny"
+			}
+			if err != nil || !row.PrimarySent || !row.AuditMatched || row.Stage != "review" || row.Actual != want {
+				t.Fatal(err, row)
+			}
+		})
 	}
 }

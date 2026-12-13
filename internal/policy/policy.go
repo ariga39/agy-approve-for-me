@@ -287,6 +287,8 @@ func parentArtifact(brain, canonical, raw, real string, s transcript.Session) bo
 	return err == nil && info.Mode().IsRegular()
 }
 
+// Only a root alias may change spelling. An external link to an
+// individual file inside the workspace does not transfer permission.
 func workspaceName(raw, root, resolved string) bool {
 	if within(raw, root) || within(raw, resolved) {
 		return true
