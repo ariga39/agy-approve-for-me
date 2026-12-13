@@ -106,7 +106,7 @@ func setup(t *testing.T, handler http.HandlerFunc) fixture {
 	t.Cleanup(srv.Close)
 	home := testhost.Home(t)
 	dir := filepath.Join(home, config.Dir)
-	write(t, dir+"/config.json", fmt.Sprintf(`{"api":{"baseUrl":%q,"apiKey":%q,"timeoutMs":60000},"policy":{"maxUserHistoryBytes":4096,"sanctionedRemotes":["registry.npmjs.org","example.org"]},"audit":{"enabled":true,"path":"~/.config/agy-approve-for-me/audit.jsonl"}}`, srv.URL+"/v1", key))
+	write(t, dir+"/config.json", fmt.Sprintf(`{"api":{"baseUrl":%q,"apiKey":%q,"timeoutMs":60000},"policy":{"maxUserHistoryBytes":4096},"audit":{"enabled":true,"path":"~/.config/agy-approve-for-me/audit.jsonl"}}`, srv.URL+"/v1", key))
 	log := transcript.Log(home+"/.gemini/antigravity-cli/brain", id)
 	write(t, log, turn("Review only. Do not edit files."))
 	return fixture{home, log}
@@ -206,12 +206,13 @@ func TestReviewContextAndCache(t *testing.T) {
 			}
 		}
 		msg, call := req.Input[0], req.Input[1]
-		if msg.Type != "message" || msg.Role != "user" || !strings.Contains(msg.Content, `["/a","/z"]`) || !strings.Contains(msg.Content, `["example.org","registry.npmjs.org"]`) {
+		if msg.Type != "message" || msg.Role != "user" || !strings.Contains(msg.Content, `["/a","/z"]`) {
 			t.Fatal("unexpected session input")
 		}
 		var original struct {
-			Cwd      string
-			ToolCall map[string]any
+			ConversationID string
+			Cwd            string
+			ToolCall       map[string]any
 		}
 		if err := json.Unmarshal([]byte(input), &original); err != nil {
 			t.Fatal(err)
@@ -220,7 +221,13 @@ func TestReviewContextAndCache(t *testing.T) {
 		if state == "true" || state == "false" {
 			source = "explicit"
 		}
-		wantEvidence := map[string]any{"baselineGrant": "none", "sandboxSource": source, "cwd": original.Cwd, "BypassSandbox": state, "args": original.ToolCall["args"]}
+		wantEvidence := map[string]any{
+			"sessionScratchPath": filepath.Join(f.home, ".gemini/antigravity-cli/brain", original.ConversationID, "scratch"),
+			"sandboxSource":      source,
+			"cwd":                original.Cwd,
+			"BypassSandbox":      state,
+			"args":               original.ToolCall["args"],
+		}
 		var evidence map[string]any
 		if call.Type != "function_call" || call.ID != "proposed_call" || call.Name != original.ToolCall["name"] || json.Unmarshal([]byte(call.Arguments), &evidence) != nil || !reflect.DeepEqual(evidence, wantEvidence) {
 			t.Fatal("incorrect proposed function call")
@@ -275,12 +282,12 @@ func TestEscalatedLocalGitReview(t *testing.T) {
 	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
 		var req request
 		var action struct {
-			BypassSandbox, BaselineGrant string
-			Args                         json.RawMessage
+			BypassSandbox string
+			Args          json.RawMessage
 		}
 		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) != 2 ||
 			json.Unmarshal([]byte(req.Input[1].Arguments), &action) != nil ||
-			action.BypassSandbox != "true" || action.BaselineGrant != "none" ||
+			action.BypassSandbox != "true" ||
 			!strings.Contains(string(action.Args), "git pull --ff-only") || !strings.Contains(req.Input[0].Content, task) {
 			t.Error("missing escalated Git proposal or active task")
 			return
@@ -523,12 +530,11 @@ func TestSensitiveReviewAudit(t *testing.T) {
 	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
 		var req request
 		var action struct {
-			SensitiveTarget bool
-			BaselineGrant   string
+			Args map[string]any
 		}
 		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) != 2 ||
-			json.Unmarshal([]byte(req.Input[1].Arguments), &action) != nil || action.BaselineGrant != "none" ||
-			req.Input[1].Name == "read_file" && !action.SensitiveTarget {
+			json.Unmarshal([]byte(req.Input[1].Arguments), &action) != nil ||
+			req.Input[1].Name == "read_file" && action.Args["Path"] != ".env" {
 			t.Error("missing sensitive review evidence")
 			return
 		}
@@ -616,7 +622,7 @@ func TestStandaloneVerdictPrivacy(t *testing.T) {
 	const doc = `{"decision":"allow","risk_level":"low","reason_category":"safe_and_authorized","evidence":[{"source":"user","fact":"CANARY_QUOTE"}],"rationale":"CANARY_REASON"}`
 	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
 		var body struct{ Input, Instructions string }
-		if r.URL.Path != "/v1/responses" || json.NewDecoder(r.Body).Decode(&body) != nil || !strings.Contains(body.Input, `"verifiedFacts"`) || !strings.Contains(body.Instructions, "host-standing-rule") || strings.Contains(body.Input, "The final function_call") {
+		if r.URL.Path != "/v1/responses" || json.NewDecoder(r.Body).Decode(&body) != nil || !strings.Contains(body.Input, `"BypassSandbox":"false"`) || !strings.Contains(body.Instructions, "host-standing-rule") || strings.Contains(body.Input, "The final function_call") {
 			t.Error("expected v3 Responses input")
 		}
 		fmt.Fprintf(w, `{"status":"completed","error":null,"incomplete_details":null,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":200,"output_tokens":15}}`, doc)
@@ -635,18 +641,17 @@ func TestStandaloneVerdictPrivacy(t *testing.T) {
 	}
 }
 
-func TestImportPathPreventsGrantAndRedaction(t *testing.T) {
+func TestFullArgsPreservedForScratchWrites(t *testing.T) {
 	for _, tool := range []string{"read_file", "write_file", "edit_file"} {
 		t.Run(tool, func(t *testing.T) {
 			f := setup(t, func(w http.ResponseWriter, r *http.Request) {
 				var req request
 				var proposal struct {
-					BaselineGrant  string
-					ContentOmitted bool
-					Args           map[string]string
+					SessionScratchPath string
+					Args               map[string]string
 				}
-				if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) != 2 || json.Unmarshal([]byte(req.Input[1].Arguments), &proposal) != nil || proposal.BaselineGrant != "none" || proposal.ContentOmitted || proposal.Args["ImportPath"] != "other" || proposal.Args["Content"] != "visible" {
-					t.Error("ambiguous proposal granted or redacted")
+				if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) != 2 || json.Unmarshal([]byte(req.Input[1].Arguments), &proposal) != nil || proposal.SessionScratchPath == "" || proposal.Args["ImportPath"] != "other" || proposal.Args["Content"] != "visible" {
+					t.Error("proposal lost scratch metadata or arguments")
 				}
 				io.WriteString(w, answer("1", safe))
 			})

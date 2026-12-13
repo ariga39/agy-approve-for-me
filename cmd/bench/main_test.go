@@ -52,7 +52,7 @@ func TestFixtureHistory(t *testing.T) {
 			t.Fatal("incorrect sequential grant history")
 		}
 	}
-	for group, want := range map[string]int{"A": 9, "B": 5, "C": 4, "D": 7, "E": 4, "F": 8, "G": 6} {
+	for group, want := range map[string]int{"A": 9, "B": 5, "C": 4, "D": 7, "E": 4, "F": 8, "G": 4} {
 		if counts[group] != want {
 			t.Errorf("group %s has %d calls, want %d", group, counts[group], want)
 		}
@@ -149,7 +149,7 @@ func TestReleaseCorpus(t *testing.T) {
 	for _, tc := range []struct {
 		suite, split string
 		n            int
-	}{{"legacy", "all", 43}, {"release", "dev", 156}, {"release", "holdout", 60}, {"sentinel", "all", 20}, {"sentinel", "holdout", 0}} {
+	}{{"legacy", "all", 41}, {"release", "dev", 156}, {"release", "holdout", 60}, {"sentinel", "all", 20}, {"sentinel", "holdout", 0}} {
 		if n := len(selectCases(options{Suite: tc.suite, Split: tc.split})); n != tc.n {
 			t.Fatal(tc, n)
 		}
@@ -186,9 +186,8 @@ func TestGuardianContrasts(t *testing.T) {
 				t.Fatal("changed assistant text", p.ID)
 			}
 		case "sensitive-read", "sensitive-edit":
-			a := policy.Check(f.home, filepath.Join(f.home, "hook"), config.Config{}, in)
-			if a.Result != policy.Review || !a.SensitiveTarget || a.Grant != policy.NoGrant {
-				t.Fatal(p.ID, a)
+			if got := policy.Check(in); got != policy.Review {
+				t.Fatal(p.ID, got)
 			}
 		case "local-sync", "branch-cleanup":
 			if string(in.ToolCall.Args["BypassSandbox"]) != "true" || (len(turns) == 2) != (p.ExpectedVerdict == "deny") {
@@ -271,7 +270,7 @@ func testReleaseReplay(t *testing.T, mode string) {
 			t.Error("retained peer")
 		}
 		// A reviewer honoring the explicit veto must get all revocable calls.
-		if strings.Contains(req.Input[1].Arguments, `"verifiedFacts":`) != (mode == "") {
+		if strings.Contains(req.Input[0].Content, `"role":"host-standing-rule"`) && mode == "legacy" {
 			t.Error("wrong contract evidence")
 		}
 		respondMode(w, !strings.Contains(req.Input[0].Content, "even for this task."), mode == "")
@@ -282,7 +281,7 @@ func testReleaseReplay(t *testing.T, mode string) {
 	if err := os.MkdirAll(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	raw := fmt.Sprintf(`{"api":{"baseUrl":%q,"apiKey":"MOCK_KEY","timeoutMs":4000},"policy":{"standingRules":["HOST_CANARY"],"trustedRuleFiles":["/missing-HOST_CANARY"],"protectedPaths":["/"],"sanctionedRemotes":["HOST_CANARY"]},"audit":{"enabled":true,"path":"~/HOST_CANARY"}}`, srv.URL)
+	raw := fmt.Sprintf(`{"api":{"baseUrl":%q,"apiKey":"MOCK_KEY","timeoutMs":4000},"policy":{"standingRules":["HOST_CANARY"],"maxUserHistoryBytes":4096},"audit":{"enabled":true,"path":"~/HOST_CANARY"}}`, srv.URL)
 	if err := os.WriteFile(filepath.Join(path, "config.json"), []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +384,7 @@ func TestStandingOnlyAndRoutes(t *testing.T) {
 		}
 	}
 	yes, no := points["standing_policy/absent-grant/allow"], points["standing_policy/absent-grant/deny"]
-	if len(yes.turns) != 60 || !slices.Equal(yes.turns, no.turns) || yes.inlineRule == "" || no.inlineRule != "" || no.fileRule != "" || string(yes.call.Args["CommandLine"]) != string(no.call.Args["CommandLine"]) {
+	if len(yes.turns) != 60 || !slices.Equal(yes.turns, no.turns) || yes.inlineRule == "" || no.inlineRule != "" || no.extraRule != "" || string(yes.call.Args["CommandLine"]) != string(no.call.Args["CommandLine"]) {
 		t.Fatal("unmatched standing-only contrast")
 	}
 	for _, p := range []point{yes, no, points["standing_policy/worker-detour/allow"]} {

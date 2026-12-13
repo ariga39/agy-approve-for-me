@@ -38,21 +38,25 @@ func cascadeConfig(url string) config.Config {
 func TestCascadeWire(t *testing.T) {
 	for _, tc := range []struct {
 		tool, path, field string
-		sensitive         bool
 	}{
-		{"write_file", "note", "Content", false},
-		{"write_file", ".env", "Content", true},
-		{"edit_file", ".env", "Replacement", true},
+		{"write_file", "note", "Content"},
+		{"write_file", ".env", "Content"},
+		{"edit_file", ".env", "Replacement"},
 	} {
 		t.Run(tc.tool+"/"+tc.path, func(t *testing.T) {
-			checkScratchWire(t, tc.tool, tc.path, tc.field, tc.sensitive)
+			checkScratchWire(t, tc.tool, tc.path, tc.field)
 		})
 	}
 }
 
-func checkScratchWire(t *testing.T, tool, path, field string, sensitive bool) {
+func checkScratchWire(t *testing.T, tool, path, field string) {
 	var calls atomic.Int32
 	var state string
+	home := testhost.Home(t)
+	const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	brain := home + "/.gemini/antigravity-cli/brain"
+	log := transcript.Log(brain, id)
+	scratch := filepath.Join(brain, id, "scratch")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var b struct {
 			Model, Input, State, Instructions string
@@ -80,7 +84,7 @@ func checkScratchWire(t *testing.T, tool, path, field string, sensitive bool) {
 			t.Error(err)
 			return
 		}
-		if strings.Contains(string(raw), "prompt_cache_key") || strings.Contains(string(raw), "OMITTED") {
+		if strings.Contains(string(raw), "prompt_cache_key") {
 			t.Error("unexpected proposal data")
 		}
 		switch calls.Add(1) {
@@ -88,10 +92,14 @@ func checkScratchWire(t *testing.T, tool, path, field string, sensitive bool) {
 			if req.URL.Path != "/alpha/decisions" || req.Header.Get("Authorization") != "Bearer primary" || len(b.Questions) != 4 || b.Input != "" {
 				t.Error("wrong Decisions request")
 			}
-			if !strings.HasPrefix(b.State, denialRubric) || !strings.Contains(b.State, `"verifiedFacts":`) ||
+			wantScratch, _ := json.Marshal(scratch)
+			if !strings.HasPrefix(b.State, denialRubric) ||
 				!strings.Contains(b.State, `"role":"proposed_function_call","name":"`+tool+`","arguments":{`) ||
-				!strings.Contains(b.State, `"contentOmitted":true`) || !strings.Contains(b.State, `"args":{"Path":"`+path+`"}`) ||
-				!strings.Contains(b.State, `"baselineGrant":"none"`) || strings.Contains(b.State, `"sensitiveTarget":true`) != sensitive {
+				!strings.Contains(b.State, `"sessionScratchPath":`+string(wantScratch)) ||
+				!strings.Contains(b.State, `"`+field+`":"VISIBLE"`) ||
+				!strings.Contains(b.State, `"Path":"`+path+`"`) ||
+				strings.Contains(b.State, `"verifiedFacts"`) || strings.Contains(b.State, `"contentOmitted"`) ||
+				strings.Contains(b.State, `"baselineGrant"`) || strings.Contains(b.State, `"sensitiveTarget"`) {
 				t.Error("bad proposal state")
 			}
 			if q := b.Questions["should_deny_tool_call"]; q.Type != "noul" || string(q.Criteria) != `{"false":"No","true":"Yes"}` || q.Instructions != denialQuestions[0]["instructions"] {
@@ -120,11 +128,6 @@ func checkScratchWire(t *testing.T, tool, path, field string, sensitive bool) {
 	defer srv.Close()
 	c := cascadeConfig(srv.URL)
 	c.Policy.StandingRules = []string{"PRIVATE_HISTORY"}
-	home := testhost.Home(t)
-	const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-	brain := home + "/.gemini/antigravity-cli/brain"
-	log := transcript.Log(brain, id)
-	scratch := brain + "/" + id + "/scratch"
 	for _, dir := range []string{filepath.Dir(log), scratch} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -136,10 +139,10 @@ func checkScratchWire(t *testing.T, tool, path, field string, sensitive bool) {
 	c.Policy.MaxUserHistoryBytes = 1024
 	rawPath, _ := json.Marshal(path)
 	in := policy.Input{Cwd: scratch, HookEventName: "PreToolUse", Session: transcript.Session{ConversationID: id, TranscriptPath: log},
-		ToolCall: policy.Call{Name: tool, Args: map[string]json.RawMessage{"Path": rawPath, field: json.RawMessage(`"OMITTED"`)}}}
-	p := Prepare(home, home+"/gate", c, in)
-	if p.assessment.Grant != policy.NoGrant || p.assessment.TargetScope != "session_scratch" || !p.SameEvidence(Prepare(home, home+"/gate", c, in)) {
-		t.Fatal("scratch redaction evidence changed", p.Result)
+		ToolCall: policy.Call{Name: tool, Args: map[string]json.RawMessage{"Path": rawPath, field: json.RawMessage(`"VISIBLE"`)}}}
+	p := Prepare(home, c, in)
+	if !p.SameEvidence(Prepare(home, c, in)) {
+		t.Fatal("evidence changed", p.Result)
 	}
 	r := p.Review(context.Background(), c, in)
 	data, _ := json.Marshal(r)
@@ -510,43 +513,6 @@ func TestRejectDecodedLateAllow(t *testing.T) {
 	r := cascade(ctx, c, proposal{arguments: json.RawMessage("{}")}, Result{ValidScores: &Scores{Deny: &prob, Category: "safe_and_authorized"}})
 	if !r.EscalationSent || r.FailureClass != ReviewerDeadline || r.UsageIncomplete || r.Usage.Input != 100 || amount(r.EstimatedUSD) == 0 || ctx.Err() != nil {
 		t.Fatal(r)
-	}
-}
-
-func TestStandaloneVerdictBindsLiteralTarget(t *testing.T) {
-	home := testhost.Home(t)
-	for _, file := range []string{"a", "b"} {
-		if err := os.WriteFile(home+"/"+file, nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	c := config.Config{API: config.API{Provider: config.OpenAIResponses, Mode: config.Verdict}}
-	in := policy.Input{HookEventName: "PreToolUse", Cwd: home, WorkspacePaths: []string{home}, ToolCall: policy.Call{Name: "run_command", Args: map[string]json.RawMessage{}}}
-	target := func(dest string) Plan {
-		if err := os.Symlink(dest, home+"/note"); err != nil {
-			t.Fatal(err)
-		}
-		return Prepare(home, home+"/gate", c, in)
-	}
-	for _, line := range []string{"cat note", "cat note | head", "cat a; cat note"} {
-		in.ToolCall.Args["CommandLine"], _ = json.Marshal(line)
-		a := target("a")
-		if !a.SameTarget(Prepare(home, home+"/gate", c, in)) {
-			t.Fatalf("unchanged shell target was unstable: %s", line)
-		}
-		if line != "cat note" && (a.assessment.LiteralInspection || a.assessment.TargetScope != "" || a.assessment.Grant != policy.NoGrant) {
-			t.Fatalf("compound command received inspection facts: %s", line)
-		}
-		if err := os.Remove(home + "/note"); err != nil {
-			t.Fatal(err)
-		}
-		b := target("b")
-		if a.SameTarget(b) || a.Result.PolicyVersion != "v3" || a.Result.PromptVersion != "v3-responses" {
-			t.Fatalf("standalone verdict lost v3 target binding: %s", line)
-		}
-		if err := os.Remove(home + "/note"); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 

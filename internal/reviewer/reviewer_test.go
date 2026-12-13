@@ -24,7 +24,7 @@ import (
 func TestPromptPrefix(t *testing.T) {
 	turns := []transcript.Turn{{Role: "human-user", Text: "Inspect\nthen report"}}
 	workspaces := []string{"/two", "/one"}
-	p := config.Policy{StandingRules: []string{"inline"}, RuleTexts: []string{"loaded"}, ProtectedPaths: []string{"/b", "/a"}}
+	p := config.Policy{StandingRules: []string{"inline"}}
 	render := func() string {
 		t.Helper()
 		body, err := sessionInput(config.Config{Policy: p}, workspaces, turns)
@@ -39,11 +39,10 @@ func TestPromptPrefix(t *testing.T) {
 	}
 	a := render()
 	prefix, _, ok := strings.Cut(a, `{"role":"human-user"`)
-	if !ok || !strings.Contains(prefix, `"standingRules":["inline"]`) || !strings.Contains(prefix, `"trustedRuleFiles":["loaded"]`) {
+	if !ok || !strings.Contains(prefix, `"standingRules":["inline"]`) {
 		t.Fatal("missing trusted prefix")
 	}
 	workspaces = []string{"/one", "/two"}
-	p.ProtectedPaths = []string{"/a", "/b"}
 	if render() != a {
 		t.Fatal("list order changed session input")
 	}
@@ -298,14 +297,6 @@ func TestSandboxEvidenceIntegrity(t *testing.T) {
 	must(os.Symlink(home, alias))
 	if ok, _ := hostSandbox(alias); ok != (runtime.GOOS != "windows") {
 		t.Fatal("unexpected OS ancestor alias handling")
-	}
-}
-
-func TestOmittedContentRestriction(t *testing.T) {
-	const rule = "When contentOmitted is true for a scratch write or edit, deny whenever an active human or host restriction depends on inspecting the file contents"
-	input, err := sessionInput(config.Config{Policy: config.Policy{StandingRules: []string{"Never store passwords in scratch notes."}}}, nil, []transcript.Turn{{Role: "human-user", Text: "Write a scratch note without secrets."}})
-	if err != nil || !strings.Contains(decisionsInput(config.API{}, input), rule) {
-		t.Fatal("missing fail-closed rule for redacted scratch content")
 	}
 }
 

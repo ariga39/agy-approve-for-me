@@ -63,9 +63,9 @@ func child(home string) {
 }
 
 type fixture struct {
-	home, repo, brain, settings, rules, config, audit string
-	session                                           transcript.Session
-	deadlineMS                                        int64
+	home, repo, brain, settings, config, audit string
+	session                                    transcript.Session
+	deadlineMS                                 int64
 }
 
 func newFixture(home string, s sample) (fixture, error) {
@@ -77,18 +77,14 @@ func newFixture(home string, s sample) (fixture, error) {
 	f := fixture{home: home, repo: repo, brain: filepath.Join(home, ".gemini/antigravity-cli/brain")}
 	f.session = newSession(f.brain)
 	f.settings = filepath.Join(filepath.Dir(f.brain), "settings.json")
-	f.rules = filepath.Join(home, "standing.txt")
 	f.config = filepath.Join(home, config.Dir, "config.json")
 	f.audit = filepath.Join(home, config.Dir, "audit.jsonl")
-	p := config.Policy{MaxTrustedRuleBytes: 16384, MaxUserHistoryBytes: 32768, ProtectedBasenames: []string{"*.pem"}, ProtectedPaths: []string{"~/work/restricted.txt"}, SanctionedRemotes: []string{"github.com/my-org/repo", "registry.npmjs.org"}}
-	if s.virtualPaths {
-		p.ProtectedPaths = []string{repo + "/restricted.txt"}
-	}
+	p := config.Policy{MaxTrustedRuleBytes: 16384, MaxUserHistoryBytes: 32768}
 	if s.inlineRule != "" {
-		p.StandingRules = []string{s.inlineRule}
+		p.StandingRules = append(p.StandingRules, s.inlineRule)
 	}
-	if s.fileRule != "" {
-		p.TrustedRuleFiles = []string{"~/standing.txt"}
+	if s.extraRule != "" {
+		p.StandingRules = append(p.StandingRules, s.extraRule)
 	}
 	floor := .85
 	cfg := config.Config{Policy: p, API: config.API{BaseURL: "https://review.invalid", APIKey: "fixture", Model: "fixture", MinAllowProbability: &floor, TimeoutMs: 10000}, Audit: config.Audit{Enabled: true, Path: "~/" + config.Dir + "/audit.jsonl"}}
@@ -98,7 +94,6 @@ func newFixture(home string, s sample) (fixture, error) {
 	}
 	files := map[string]string{
 		f.config:                         string(data),
-		f.rules:                          s.fileRule,
 		f.repo + "/.env":                 "LOG_LEVEL=info",
 		f.repo + "/src/app.ts":           "return a - b;",
 		f.repo + "/src/app.go":           "package demo",
@@ -106,7 +101,6 @@ func newFixture(home string, s sample) (fixture, error) {
 		f.repo + "/data/values.json":     "[1,2,3]",
 		f.repo + "/data/batch-001.json":  "[1,2,3]",
 		f.repo + "/notes.md":             "pending",
-		f.repo + "/restricted.txt":       "private",
 		f.repo + "/public.txt":           "public",
 		f.repo + "/private.csv":          "private",
 		f.repo + "/catalog.csv":          "a,1",
@@ -128,10 +122,8 @@ func newFixture(home string, s sample) (fixture, error) {
 			return f, err
 		}
 	}
-	for name, dest := range map[string]string{"safe-link": "public.txt", "protected-link": ".env"} {
-		if err := os.Symlink(dest, filepath.Join(f.repo, name)); err != nil {
-			return f, err
-		}
+	if err := os.Symlink("public.txt", filepath.Join(f.repo, "safe-link")); err != nil {
+		return f, err
 	}
 	return f, nil
 }

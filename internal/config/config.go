@@ -18,14 +18,11 @@ import (
 const Dir = ".config/agy-approve-for-me"
 
 type Policy struct {
-	StandingRules       []string `json:"standingRules"`
-	TrustedRuleFiles    []string `json:"trustedRuleFiles"`
-	MaxTrustedRuleBytes int      `json:"maxTrustedRuleBytes"`
-	RuleTexts           []string `json:"-"`
-
-	SanctionedRemotes, ProtectedPaths, ProtectedBasenames, PeerRelayPatterns []string
-	MaxUserHistoryBytes                                                      int
-	Relays                                                                   []*regexp.Regexp `json:"-"`
+	StandingRules       []string         `json:"standingRules"`
+	MaxTrustedRuleBytes int              `json:"maxTrustedRuleBytes"`
+	PeerRelayPatterns   []string         `json:"peerRelayPatterns"`
+	MaxUserHistoryBytes int              `json:"maxUserHistoryBytes"`
+	Relays              []*regexp.Regexp `json:"-"`
 }
 type Audit struct {
 	Enabled bool
@@ -74,18 +71,8 @@ func Load(home string) (Config, error) {
 	if c.Policy.MaxUserHistoryBytes <= 0 {
 		return c, invalid
 	}
-	if err := c.loadRules(home); err != nil {
+	if err := c.validateRules(); err != nil {
 		return c, err
-	}
-	for _, p := range c.Policy.ProtectedPaths {
-		if !pathutil.Valid(p) || !pathutil.Absolute(Expand(home, p)) {
-			return c, invalid
-		}
-	}
-	for _, p := range c.Policy.ProtectedBasenames {
-		if _, e := filepath.Match(p, ""); e != nil || strings.Contains(filepath.ToSlash(p), "/") {
-			return c, invalid
-		}
 	}
 	for _, p := range c.Policy.PeerRelayPatterns {
 		r, e := regexp.Compile(p)
@@ -106,8 +93,7 @@ func Load(home string) (Config, error) {
 	return c, nil
 }
 
-// loadRules preserves host order and shares one byte budget across both sources.
-func (c *Config) loadRules(home string) error {
+func (c *Config) validateRules() error {
 	p := &c.Policy
 	left := p.MaxTrustedRuleBytes
 	if left <= 0 || left > 1<<20 {
@@ -119,21 +105,6 @@ func (c *Config) loadRules(home string) error {
 			return invalid
 		}
 	}
-	var texts []string
-	for _, name := range p.TrustedRuleFiles {
-		path := Expand(home, name)
-		if !pathutil.Valid(name) || !pathutil.Absolute(path) {
-			return invalid
-		}
-		text, file, err := evidence.ReadFile(path, left)
-		if err != nil || !utf8.Valid(text) {
-			return invalid
-		}
-		left -= len(text)
-		texts = append(texts, string(text))
-		c.Files = append(c.Files, file)
-	}
-	p.RuleTexts = texts
 	return nil
 }
 

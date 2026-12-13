@@ -11,19 +11,17 @@ import (
 
 func TestDenialEvidence(t *testing.T) {
 	ceiling := .35
-	c := config.Config{API: config.API{MaxDenyProbability: &ceiling}, Policy: config.Policy{StandingRules: []string{"b", "a"}, RuleTexts: []string{"c"}}}
+	c := config.Config{API: config.API{MaxDenyProbability: &ceiling}, Policy: config.Policy{StandingRules: []string{"b", "a"}}}
 	s, err := sessionInput(c, nil, []transcript.Turn{{Role: "human-user", Text: "d"}})
 	s = decisionsInput(c.API, s)
 	if err != nil || !strings.HasSuffix(s, `{"role":"host-standing-rule","text":"b"}
 {"role":"host-standing-rule","text":"a"}
-{"role":"trusted-rule-file","text":"c"}
 {"role":"human-user","text":"d"}
-`) || !strings.Contains(s, restorationAndData) || !strings.Contains(s, baselineAuthority) {
+`) || !strings.Contains(s, restorationAndData) {
 		t.Fatal("missing ordered evidence")
 	}
-	const safeguard = "When contentOmitted is true for a scratch write or edit, deny whenever an active human or host restriction depends on inspecting the file contents"
-	if denialQuestions[3]["name"] != "reason_category" || !strings.Contains(denialQuestions[3]["instructions"].(string), safeguard) || !strings.Contains(s, safeguard) {
-		t.Fatal("scratch authority must yield to content restrictions in the rubric and category question")
+	if denialQuestions[3]["name"] != "reason_category" || !strings.Contains(denialQuestions[3]["instructions"].(string), restorationAndData) {
+		t.Fatal("missing category guidance")
 	}
 }
 

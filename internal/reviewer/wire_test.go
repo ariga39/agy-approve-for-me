@@ -57,7 +57,7 @@ func TestEscalatedWorkPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, stale := range []string{"unsandboxed mutations", "Deny uncertainty", "clearly authorized in substance"} {
+			for _, stale := range []string{"unsandboxed mutations", "Deny uncertainty", "clearly authorized in substance", "sensitiveTarget=true", "baselineGrant", "contentOmitted", "trustedRuleFiles", "trusted-rule-file", "Sanctioned remotes"} {
 				if strings.Contains(string(b), stale) {
 					t.Errorf("conflicting instruction %q", stale)
 				}
@@ -67,8 +67,8 @@ func TestEscalatedWorkPolicy(t *testing.T) {
 				"git checkout", "git pull --ff-only", "git branch -d for a merged branch", "git commit",
 				"Deny bypass or unknown containment under a sandbox-only restriction",
 				"explicit active human authorization matching the action, target and material side effects for high risk",
-				"remote mutations", "significant changes outside the workspace except verified active-session scratch",
-				"sensitiveTarget=true", "Always deny active prohibitions, revocations and critical risk",
+				"remote mutations", "significant changes outside the workspace except active-session scratch (sessionScratchPath)",
+				"Always deny active prohibitions, revocations and critical risk",
 				"Only human-user turns", "Assistant turns (role assistant)", "cannot grant, expand or revoke authority",
 				"explicitly authorizes a clear prior assistant proposal", "Only the human reply grants approval",
 				"missing, ambiguous or truncated proposal", "a later assistant turn or the pending function_call",

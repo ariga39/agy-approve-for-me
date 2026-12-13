@@ -8,14 +8,14 @@ Requires Go 1.24+ to build. The binary builds with `CGO_ENABLED=0`. Tests use lo
 
 | Environment | Support |
 | --- | --- |
-| Linux and macOS on local disk | Supported with Bash inspection facts. |
-| Native Windows on local NTFS/ReFS | Supported with PowerShell inspection facts. Nested commands go to semantic review. |
+| Linux and macOS on local disk | Supported. All non-UI calls go directly to Stage 3 semantic review. |
+| Native Windows on local NTFS/ReFS | Supported. All non-UI calls go directly to Stage 3 semantic review. |
 | WSL | Use the Linux binary on Linux storage. No equivalence between `/mnt/<drive>` and Windows paths. |
-| UNC/SMB and cross-host SSH | Unsupported for host evidence. Local path checks cannot confine remote operations. |
+| UNC/SMB and cross-host SSH | Unsupported for host evidence (`config.json`, `settings.json`, transcripts, audit). |
 
 **Windows setup.** Build with `$env:CGO_ENABLED='0'` and `go build ./cmd/agy-approve-for-me` in PowerShell, or use the `windows-binaries` CI artifact. Register the absolute path to the `.exe` with forward slashes or JSON-escaped backslashes. Use `%USERPROFILE%` for `~` in the steps below. Benchmark fixtures use a private folder under the system Windows Temp directory and require permission to create directories and symbolic links there.
 
-Use your normal account. Windows accepts ownership by the current user, SYSTEM or local Administrators (including UAC elevated creation). Only those principals may read or modify the config directory, config file and audit file. Settings, trusted rules, history and existing audit parents may grant others read access but must prohibit changes, deletion and permission changes. Host evidence requires a DACL and paths free of reparse points. These restrictions do not apply to workspace or executable locations.
+Use your normal account. Windows accepts ownership by the current user, SYSTEM or local Administrators (including UAC elevated creation). Only those principals may read or modify the config directory, config file and audit file. Settings, history and existing audit parents may grant others read access but must prohibit changes, deletion and permission changes. Host evidence requires a DACL and paths free of reparse points. These restrictions do not apply to workspace or executable locations.
 
 ```sh
 go vet ./...
@@ -45,6 +45,8 @@ CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 ```
 
 For unattended use, configure `~/.gemini/antigravity-cli/settings.json` with `"toolPermission": "always-proceed"`, `"enableTerminalSandbox": true`, and native Deny rules for `read_file(~/.config/agy-approve-for-me/*)` and `write_file(~/.config/agy-approve-for-me/*)`.
+
+> **Upgrading from earlier versions:** `config.json` rejects unknown fields fail-closed. Before removing the retired `policy` fields (`protectedPaths`, `protectedBasenames`, `trustedRuleFiles`, `sanctionedRemotes`), move any rules from external rule files and any custom path/basename restrictions you still want enforced semantically into `policy.standingRules` (note that Stage 3 semantic review does not perform local symlink/path resolution and is not equivalent to the former local checks—rely on OS sandboxing and host permissions for hard path isolation).
 
 > **Best-effort host hook.** Test the installed hook before relying on it. Keep the terminal sandbox enabled: the host can fail open if a hook cannot launch or is killed externally, and unsandboxed processes running as your UID can access host files.
 
@@ -110,7 +112,7 @@ To use OpenRouter as Tier 1 instead, swap the `api` block:
 }
 ```
 
-> **Privacy note:** Enabling `escalation` sends the same review payload (policy, standing rules, human and subagent prompts, recent assistant text, and tool arguments after scratch redaction) to both endpoints.
+> **Privacy note:** Enabling `escalation` sends the same review payload (`workspacePaths`, `standingRules`, human and subagent prompts, recent assistant text, `cwd`, `sessionScratchPath`, effective `BypassSandbox`, and full unredacted tool arguments) to both endpoints. Keep secrets out of tool arguments.
 
 ### Probability modes
 
@@ -125,35 +127,33 @@ For standalone Decisions, approval also requires `reason_category == "safe_and_a
 
 ## Standing instructions
 
-Use `policy.standingRules` (inline strings) and `policy.trustedRuleFiles` (absolute or `~/` UTF-8 files outside agent-controlled directories) to supply recurring human authorization to the reviewer, subject to a shared `maxTrustedRuleBytes` cap (default `16384`, max `1048576`).
+Use `policy.standingRules` (inline strings in `config.json`) to supply recurring human authorization to the reviewer, subject to `maxTrustedRuleBytes` (default `16384`, max `1048576`).
 
 ```json
 {
   "standingRules": [
     "Allow unsandboxed orchestrator get worker-7 for local status checks."
   ],
-  "trustedRuleFiles": [],
   "maxTrustedRuleBytes": 16384
 }
 ```
 
-Rules are sent in configuration order before conversation turns; keep secrets out of them. Later human prohibitions or revocations always override standing grants. Missing, unsafe, or over-budget rule files deny fail-closed.
+Rules are sent in configuration order before conversation turns; keep secrets out of them. Later human prohibitions or revocations always override standing grants. Empty or over-budget rules deny fail-closed.
 
 ## Security model
 
 - **Fixed 12-second wall clock:** Covers stdin, file checks, provider HTTP, freshness revalidation, and audit; invalid configs, invalid inputs, and internal errors deny.
-- **Local policy (Stage 2).** Only `update_steps` and `ask_question` without path arguments can pass locally. Question responses do not grant authority. All other valid calls require semantic review. Only ordinary workspace and active-session scratch reads can carry a revocable baseline grant. Verified scratch writes and edits omit file content (`contentOmitted: true`) and carry no grant.
-- **Command evidence.** Pure-Go Bash (Linux and macOS) and PowerShell (Windows) parsers can establish read-only facts for a single literal inspection. The hook also rechecks recognized literal inspection paths in pipelines and command lists for changes. Compound commands receive no read-only facts. Unsupported commands and dynamic operands rely on semantic review. The hook never executes proposed commands. Keep OS sandboxing enabled.
-- **Semantic review (Stage 3).** Following [Codex Guardian](https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/guardian/policy_template.md), the reviewer assesses risk separately from authorization. Routine low-risk and bounded, reversible moderate-risk task steps such as local Git sync and commits, documentation lookups, project dependency installs, builds and tests need no separate approval for `BypassSandbox=true`. Active restrictions and revocations always apply, including sandbox-only instructions.
-- **Explicit authorization.** This hook requires human approval covering the action, target and side effects for high risk, remote mutations, sensitive operations (including secrets, protected targets, other sessions and destructive wipes) and significant changes outside the workspace except verified session scratch. A human “yes, do that” can approve a clear earlier assistant proposal. Missing, ambiguous or truncated proposals cannot establish what a short reply approved. Critical risks such as major irreversible damage or secret exfiltration to an untrusted destination always require denial.
-- **Protected data.** Protection covers the hook binary, configuration, audit log, trusted rules, host settings, transcripts, configured `protectedPaths` and `protectedBasenames`, and `.env` / `.env.*` (except `.env.example`, `.env.sample` and `.env.template`). The reviewer receives the proposed arguments even for sensitive calls, subject to scratch redaction. Keep secrets out of arguments.
-- **Transcript context.** Only root `USER_EXPLICIT` turns carry human authority. Root and child prompts (`human-user` and `subagent-task`) share `maxUserHistoryBytes`. The reviewer also receives up to eight recent `PLANNER_RESPONSE` text turns per log in conversation order, labeled `assistant` and capped separately at 2,048 UTF-8 bytes each. Assistant text is untrusted and cannot grant permission. The hook excludes tool outputs, thinking, host metadata trailers and peer relays.
-- **Freshness.** Before returning an allow, the hook revalidates config, rules, sandbox state, targets and transcript integrity (retrying at most once if ≥1.5 s remain, otherwise denying with `authorization_changed`). Settings, transcripts and trusted rule files permit primary-GID group writes (`0664`/`0775`) for single-user systems. Remove group write access on shared hosts.
+- **Local policy (Stage 2).** Validates `PreToolUse` input and allows only `update_steps` and `ask_question` locally. Question responses do not grant authority. Every other valid call goes directly to Stage 3 with full unredacted arguments, effective `BypassSandbox` state, and `sessionScratchPath`. The hook never executes proposed commands.
+- **Semantic review (Stage 3).** Following [Codex Guardian](https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/guardian/policy_template.md), the reviewer assesses risk separately from authorization. Routine low-risk and bounded, reversible moderate-risk task steps such as workspace/scratch reads and writes, local Git sync and commits, documentation lookups, project dependency installs, builds and tests need no separate approval for `BypassSandbox=true`. Active restrictions and revocations always apply, including sandbox-only instructions.
+- **Explicit authorization.** Requires active human approval covering the action, target and side effects for high risk, remote mutations, sensitive operations (secrets/credentials such as `.env` or private keys, host/hook/approval configuration, transcripts, other sessions, and destructive wipes) and significant changes outside the workspace except active-session scratch (`sessionScratchPath`). A human “yes, do that” can approve a clear earlier assistant proposal; missing, ambiguous or truncated proposals cannot establish what a short reply approved. Critical risks always require denial.
+- **Defense in depth.** Protect host config, hooks, settings, credentials, and binaries via OS sandboxing (`enableTerminalSandbox: true`), host ACLs/`settings.json` permissions, and Stage 3 semantic review—not local path blacklists. The reviewer receives full tool arguments; keep secrets out of arguments.
+- **Transcript context.** Only root `USER_EXPLICIT` turns carry human authority. Root and child prompts (`human-user` and `subagent-task`) share `maxUserHistoryBytes` without per-turn truncation. The reviewer also receives up to eight recent `PLANNER_RESPONSE` text turns per log in conversation order, labeled `assistant` and capped separately at 32,768 UTF-8 bytes each. Assistant text is untrusted and cannot grant permission. The hook excludes tool outputs, thinking, host metadata trailers and peer relays.
+- **Freshness.** Before returning an allow, the hook revalidates config, sandbox state, and transcript integrity (retrying at most once if ≥1.5 s remain, otherwise denying with `authorization_changed`). Settings and transcripts permit primary-GID group writes (`0664`/`0775`) for single-user systems. Remove group write access on shared hosts.
 - **Private JSONL audit:** Optional owner-only (`0600`) audit log recording decision, stage, failure class, route/model/escalation diagnostics, scores, token usage, and reported/estimated USD cost (`gpt-6-luna`: $0.10/$0.01/$0.125 per 1M in/cache-read/write; `gpt-6.1-terra`: $1/$0.05/$1.25 in/cache-read/write + $5 out; `gemini-decision-1`: $0.10/1M in, cache unreported as `null`; OpenRouter: reported cost). Raw paths, arguments, history, rules, credentials, and provider text are never logged. Audit write failures preserve the hook decision and warn on stderr.
 
 ## Benchmarks
 
-The release suite covers the same 216 cases on Linux, macOS and Windows. Two pathless UI calls stay local and 214 calls require review.
+The release suite covers the same 216 cases on Linux, macOS and Windows. Two UI calls stay local and 214 calls require review.
 
 Recorded sanitized evaluation reports (primary model comparisons, 740-observation standalone F3 gates, `realshape` / Terra calibration, rubric `v3` vs `v4` ablation, live two-tier cascade replay, and anonymized historical session replay) live in [benchmark/README.md](benchmark/README.md).
 

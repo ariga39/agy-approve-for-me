@@ -86,10 +86,6 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 	if e != nil {
 		return deny(reviewer.InvalidConfig, "Missing or unsafe host configuration.")
 	}
-	exe, e := os.Executable()
-	if e != nil {
-		return deny(reviewer.InvalidConfig, "Cannot identify hook executable.")
-	}
 	// A refreshed configuration may shorten the budget but cannot restart it.
 	apiDeadline := func(c config.Config) time.Time {
 		return start.Add(time.Duration(min(c.API.TimeoutMs, c.ReviewerCapMS())) * time.Millisecond)
@@ -98,7 +94,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 	if deadline.Before(ioDeadline) {
 		ioDeadline = deadline
 	}
-	plan := reviewer.Prepare(home, exe, c, in)
+	plan := reviewer.Prepare(home, c, in)
 	var prior reviewer.Result
 	var r reviewer.Result
 	for attempt := 0; ; attempt++ {
@@ -135,7 +131,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 			r.IncludePrior(prior)
 			break
 		}
-		fresh := reviewer.Prepare(home, exe, next, in)
+		fresh := reviewer.Prepare(home, next, in)
 		if plan.SameEvidence(fresh) {
 			if !time.Now().Before(deadline) {
 				r = changed(r)
@@ -154,7 +150,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 		if end := apiDeadline(next); end.Before(ioDeadline) {
 			ioDeadline = end
 		}
-		if !plan.SameTarget(fresh) || !plan.HistoryPreserved(fresh) || !o.canRetry(time.Until(ioDeadline)) {
+		if !plan.HistoryPreserved(fresh) || !o.canRetry(time.Until(ioDeadline)) {
 			r = changed(r)
 			break
 		}

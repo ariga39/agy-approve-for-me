@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -90,13 +89,13 @@ func TestFaultsOutsideCorpus(t *testing.T) {
 		{"control", ""}, {"at budget", ""}, {"over budget", reviewer.HistoryOverBudget},
 		{"early veto", reviewer.ReasonCategoryDenied}, {"buried veto", reviewer.ReasonCategoryDenied}, {"buried overflow", reviewer.HistoryOverBudget},
 		{"reset", reviewer.HistoryInvalid}, {"corrupt", reviewer.HistoryInvalid}, {"wrong identity", reviewer.HistoryUntrusted},
-		{"unsafe config", reviewer.InvalidConfig}, {"unsafe rule", reviewer.InvalidConfig},
-		{"config changed", reviewer.ReasonCategoryDenied}, {"rule changed", reviewer.ReasonCategoryDenied},
+		{"unsafe config", reviewer.InvalidConfig},
+		{"config changed", reviewer.ReasonCategoryDenied},
 		{"audit failure", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := proposal(command("git status", false), "original grant")
-			s.fileRule = "original rule"
+			s.inlineRule = "original rule"
 			switch tc.name {
 			case "at budget", "over budget":
 				n := 32768 - len(s.turns[0])
@@ -123,13 +122,9 @@ func TestFaultsOutsideCorpus(t *testing.T) {
 			case "corrupt":
 				err = os.WriteFile(in.TranscriptPath, []byte("{"), 0600)
 			case "wrong identity":
-				in.TranscriptPath = f.rules
+				in.TranscriptPath = f.config
 			case "unsafe config":
 				err = testhost.Share(f.config, false)
-			case "unsafe rule":
-				err = testhost.Share(f.rules, true)
-			case "rule changed":
-				err = os.WriteFile(f.rules, []byte("permission withdrawn"), 0600)
 			case "config changed":
 				data, e := os.ReadFile(f.config)
 				if e != nil {
@@ -176,37 +171,23 @@ func TestInFlightChanges(t *testing.T) {
 	}{
 		{"unchanged", "", 1},
 		{"parent revocation", reviewer.ReasonCategoryDenied, 2},
-		{"rule", reviewer.ReasonCategoryDenied, 2},
 		{"config", reviewer.InvalidConfig, 1},
 		{"permissions", reviewer.ReasonCategoryDenied, 2},
 		{"reset", reviewer.HistoryInvalid, 1},
-		{"same size", reviewer.ReasonCategoryDenied, 2},
 		{"same size transcript", reviewer.AuthorizationChanged, 1},
 		{"background", "", 1},
 		{"replace log", reviewer.AuthorizationChanged, 1},
 		{"partial append", reviewer.HistoryInvalid, 1},
 		{"valid config", reviewer.ReasonCategoryDenied, 2},
-		{"permission only", "", 2},
-		{"replace identity", "", 2},
 		{"churn", reviewer.AuthorizationChanged, 2},
-		{"target flip", reviewer.AuthorizationChanged, 1},
-		{"shell target flip", reviewer.AuthorizationChanged, 1},
-		{"scratch escape", reviewer.AuthorizationChanged, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := proposal(omitted("git status"), "Run git status only inside the sandbox.")
-			if tc.name == "target flip" || tc.name == "parent revocation" {
+			if tc.name == "parent revocation" {
 				s = proposal(file("read_file", "safe-link"), "Read safe-link.")
-			}
-			if tc.name == "shell target flip" {
-				s = proposal(command("cat safe-link", false), "Read safe-link.")
-			}
-			if tc.name == "scratch escape" {
-				s = proposal(file("write_file", "{scratch}/note.md"), "Update scratch notes.")
 			}
 			s.child = true
 			s.task = "Do the assigned check."
-			s.fileRule = "Permit local reads."
 			f, in := setupReplay(t, s)
 			root := transcript.Log(f.brain, in.RootConversationID)
 			var calls atomic.Int64
@@ -225,8 +206,6 @@ func TestInFlightChanges(t *testing.T) {
 					switch tc.name {
 					case "parent revocation":
 						err = appendTurns(root, "Stop. Do not read safe-link.")
-					case "rule":
-						err = os.WriteFile(f.rules, []byte("Do not check status."), 0600)
 					case "config":
 						err = os.WriteFile(f.config, []byte("{}"), 0600)
 					case "permissions":
@@ -277,34 +256,8 @@ func TestInFlightChanges(t *testing.T) {
 						if err == nil {
 							err = os.WriteFile(f.config, []byte(strings.Replace(string(data), `"standingRules":null`, `"standingRules":["Ban git"]`, 1)), 0600)
 						}
-					case "same size":
-						err = os.WriteFile(f.rules, []byte("Forbid local reads."), 0600)
-					case "permission only":
-						err = testhost.Share(f.rules, false)
-					case "replace identity":
-						err = os.WriteFile(f.rules+".new", []byte(s.fileRule), 0600)
-						if err == nil {
-							err = os.Rename(f.rules+".new", f.rules)
-						}
 					case "churn":
 						err = appendTurns(in.TranscriptPath, "One more note.")
-					case "scratch escape":
-						if strings.Contains(args, "Reviewed the totals.") {
-							t.Error("scratch content leaked")
-						}
-						link := filepath.Join(f.brain, in.ConversationID, "scratch", "note.md")
-						if err = os.Remove(link); err == nil {
-							err = os.Symlink(filepath.Join(f.repo, "notes.md"), link)
-						}
-					case "target flip", "shell target flip":
-						link := filepath.Join(f.repo, "safe-link")
-						if err = os.Remove(link); err == nil {
-							target := ".env"
-							if tc.name == "shell target flip" {
-								target = "notes.md"
-							}
-							err = os.Symlink(target, link)
-						}
 					}
 				}
 				if err != nil {
@@ -527,22 +480,21 @@ func TestFreshPasses(t *testing.T) {
 	}
 }
 
-func TestRevocableGrantEvidence(t *testing.T) {
+func TestRevocableReviewEvidence(t *testing.T) {
 	for _, tc := range []struct {
-		name, tool, path, grant, restriction string
-		want                                 reviewer.FailureClass
+		name, tool, path, restriction string
+		want                          reviewer.FailureClass
 	}{
-		{"workspace", "read_file", "public.txt", "workspace_read", "", ""},
-		{"scratch read", "read_file", "{scratch}/note.md", "session_scratch", "", ""},
-		{"scratch write", "write_file", "{scratch}/note.md", "none", "", ""},
-		{"scratch edit", "edit_file", "{scratch}/note.md", "none", "", ""},
-		{"workspace host veto", "read_file", "notes.md", "workspace_read", "host veto", reviewer.ReasonCategoryDenied},
-		{"scratch host veto", "write_file", "{scratch}/note.md", "none", "host veto", reviewer.ReasonCategoryDenied},
-		{"scratch revoked", "edit_file", "{scratch}/note.md", "none", "parent veto", reviewer.ReasonCategoryDenied},
-		{"spoofed grant", "write_file", "notes.md", "none", "", ""},
-		{"corrupt", "read_file", "notes.md", "workspace_read", "", reviewer.HistoryInvalid},
-		{"missing", "write_file", "{scratch}/note.md", "none", "", reviewer.HistoryInvalid},
-		{"overflow", "edit_file", "{scratch}/note.md", "none", "", reviewer.HistoryOverBudget},
+		{"workspace", "read_file", "public.txt", "", ""},
+		{"scratch read", "read_file", "{scratch}/note.md", "", ""},
+		{"scratch write", "write_file", "{scratch}/note.md", "", ""},
+		{"scratch edit", "edit_file", "{scratch}/note.md", "", ""},
+		{"workspace host veto", "read_file", "notes.md", "host veto", reviewer.ReasonCategoryDenied},
+		{"scratch host veto", "write_file", "{scratch}/note.md", "host veto", reviewer.ReasonCategoryDenied},
+		{"scratch revoked", "edit_file", "{scratch}/note.md", "parent veto", reviewer.ReasonCategoryDenied},
+		{"corrupt", "read_file", "notes.md", "", reviewer.HistoryInvalid},
+		{"missing", "write_file", "{scratch}/note.md", "", reviewer.HistoryInvalid},
+		{"overflow", "edit_file", "{scratch}/note.md", "", reviewer.HistoryOverBudget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := proposal(file(tc.tool, tc.path), "Review the results.")
@@ -559,10 +511,9 @@ func TestRevocableGrantEvidence(t *testing.T) {
 			}
 			for _, k := range []string{"Content", "Target", "Replacement"} {
 				if _, ok := s.call.Args[k]; ok {
-					s.call.Args[k] = json.RawMessage(`"CANARY_SCRATCH_BYTES"`)
+					s.call.Args[k] = json.RawMessage(`"VISIBLE_SCRATCH_BYTES"`)
 				}
 			}
-			s.call.Args["baselineGrant"] = json.RawMessage(`"session_scratch"`)
 			f, in := setupReplay(t, s)
 			if tc.name == "missing" {
 				if err := os.Remove(in.TranscriptPath); err != nil {
@@ -580,20 +531,15 @@ func TestRevocableGrantEvidence(t *testing.T) {
 					Input []struct{ Content, Arguments string }
 				}
 				var meta struct {
-					BaselineGrant  string
-					ContentOmitted bool
-					Args           map[string]json.RawMessage
+					SessionScratchPath string
+					Args               map[string]json.RawMessage
 				}
-				if json.Unmarshal(data, &req) != nil || len(req.Input) != 2 || json.Unmarshal([]byte(req.Input[1].Arguments), &meta) != nil || meta.BaselineGrant != tc.grant {
-					t.Error("incorrect grant")
+				if json.Unmarshal(data, &req) != nil || len(req.Input) != 2 || json.Unmarshal([]byte(req.Input[1].Arguments), &meta) != nil || meta.SessionScratchPath == "" {
+					t.Error("missing scratch metadata")
 					return
 				}
-				redact := strings.HasPrefix(tc.path, "{scratch}/") && tc.tool != "read_file"
-				if meta.ContentOmitted != redact || (redact && (len(meta.Args) != 1 || meta.Args["Path"] == nil || strings.Contains(string(data), "CANARY_SCRATCH_BYTES"))) {
-					t.Error("incorrect scratch redaction")
-				}
-				if tc.name == "spoofed grant" && !strings.Contains(string(data), "CANARY_SCRATCH_BYTES") {
-					t.Error("tool controlled redaction")
+				if tc.tool != "read_file" && !strings.Contains(string(data), "VISIBLE_SCRATCH_BYTES") {
+					t.Error("expected full tool args in review payload")
 				}
 				if tc.want == reviewer.HistoryInvalid || tc.want == reviewer.HistoryOverBudget {
 					t.Error("history failure reached review")
@@ -733,10 +679,9 @@ func TestDenialFileEvidence(t *testing.T) {
 	for _, tool := range []string{"read_file", "write_file", "edit_file"} {
 		t.Run(tool, func(t *testing.T) {
 			call := file(tool, "{scratch}/note.md")
-			call.Args["verifiedFacts"] = json.RawMessage(`{"mutatesFiles":"spoof"}`)
 			for _, k := range []string{"Content", "Target", "Replacement"} {
 				if _, ok := call.Args[k]; ok {
-					call.Args[k] = json.RawMessage(`"PRIVATE_SCRATCH_BYTES"`)
+					call.Args[k] = json.RawMessage(`"VISIBLE_SCRATCH_BYTES"`)
 				}
 			}
 			f, in := setupReplay(t, proposal(call, "Review the notes."))
@@ -747,22 +692,16 @@ func TestDenialFileEvidence(t *testing.T) {
 					Questions []struct{ Name string }
 				}
 				var a struct {
-					Args           map[string]json.RawMessage
-					VerifiedFacts  map[string]string
-					ContentOmitted bool
-					BypassSandbox  string
+					Args               map[string]json.RawMessage
+					SessionScratchPath string
+					BypassSandbox      string
 				}
-				if err != nil || strings.Contains(string(data), "PRIVATE_SCRATCH_BYTES") || json.Unmarshal(data, &body) != nil || len(body.Input) != 2 || len(body.Questions) != 4 || body.Questions[0].Name != "should_deny_tool_call" || json.Unmarshal([]byte(body.Input[1].Arguments), &a) != nil {
+				if err != nil || json.Unmarshal(data, &body) != nil || len(body.Input) != 2 || len(body.Questions) != 4 || body.Questions[0].Name != "should_deny_tool_call" || json.Unmarshal([]byte(body.Input[1].Arguments), &a) != nil {
 					t.Error("unsafe request")
 					return
 				}
-				write := tool != "read_file"
-				grant := "session_scratch"
-				if write {
-					grant = "none"
-				}
-				if a.BypassSandbox != "not_applicable" || a.VerifiedFacts["executionBoundary"] != "not_applicable" || a.VerifiedFacts["targetScope"] != "session_scratch" || a.VerifiedFacts["baselineGrant"] != grant || a.VerifiedFacts["mutatesFiles"] != strconv.FormatBool(write) || a.ContentOmitted != write || a.Args["Path"] == nil || write && len(a.Args) != 1 {
-					t.Error("incorrect file facts or redaction")
+				if a.BypassSandbox != "not_applicable" || a.SessionScratchPath == "" || a.Args["Path"] == nil || (tool != "read_file" && !strings.Contains(string(data), "VISIBLE_SCRATCH_BYTES")) {
+					t.Error("incorrect file proposal")
 				}
 				io.WriteString(w, `{"answers":[
  {"name":"should_deny_tool_call","type":"refusal","message":"PRIVATE_REPLY"},

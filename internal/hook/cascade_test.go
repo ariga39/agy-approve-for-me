@@ -37,9 +37,7 @@ func TestEscalatedFreshness(t *testing.T) {
 		{"sandbox", 4, "escalation", "cascade", ""},
 		{"switch provider", 3, "primary", "single", ""},
 		{"fast on retry", 3, "primary", "cascade", ""},
-		{"protected", 2, "local", "cascade", reviewer.AuthorizationChanged},
 		{"second drift", 4, "local", "cascade", reviewer.AuthorizationChanged},
-		{"target", 2, "local", "cascade", reviewer.AuthorizationChanged},
 		{"invalid config", 2, "local", "cascade", reviewer.InvalidConfig},
 		{"malformed last", 4, "escalation", "cascade", ""},
 		{"unknown first", 4, "escalation", "cascade", ""},
@@ -59,12 +57,6 @@ func TestEscalatedFreshness(t *testing.T) {
 			log := transcript.Log(home+"/.gemini/antigravity-cli/brain", id)
 			const turn = `{"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>Read note</USER_REQUEST>"}`
 			write(log, turn+"\n")
-			write(home+"/rule", "Permit inspection.")
-			write(home+"/a", "a")
-			write(home+"/b", "b")
-			if err := os.Symlink("a", home+"/note"); err != nil {
-				t.Fatal(err)
-			}
 			in := policy.Input{HookEventName: "PreToolUse", Cwd: home, WorkspacePaths: []string{home}, Session: transcript.Session{ConversationID: id, TranscriptPath: log}, ToolCall: policy.Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": json.RawMessage(`"cat note"`)}}}
 			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -99,7 +91,7 @@ func TestEscalatedFreshness(t *testing.T) {
 			}))
 			defer srv.Close()
 			path := filepath.Join(home, config.Dir, "config.json")
-			cfg := fmt.Sprintf(`{"api":{"provider":"openrouter-decisions","baseUrl":%q,"model":"primary-model","apiKey":"private-key","timeoutMs":6000,"maxDenyProbability":0.35},"escalation":{"enabled":true,"provider":"openai-responses","model":"gpt-6.1-terra","apiKey":"private-secondary","baseUrl":%q,"timeoutMs":3000,"minRemainingBudgetMs":500,"escalateAboveDenyProbability":0.05,"escalateBelowDenyProbability":0.85},"policy":{"trustedRuleFiles":["~/rule"],"maxUserHistoryBytes":4096},"audit":{"enabled":true,"path":"~/audit"}}`, srv.URL, srv.URL)
+			cfg := fmt.Sprintf(`{"api":{"provider":"openrouter-decisions","baseUrl":%q,"model":"primary-model","apiKey":"private-key","timeoutMs":6000,"maxDenyProbability":0.35},"escalation":{"enabled":true,"provider":"openai-responses","model":"gpt-6.1-terra","apiKey":"private-secondary","baseUrl":%q,"timeoutMs":3000,"minRemainingBudgetMs":500,"escalateAboveDenyProbability":0.05,"escalateBelowDenyProbability":0.85},"policy":{"standingRules":["Permit inspection."],"maxUserHistoryBytes":4096},"audit":{"enabled":true,"path":"~/audit"}}`, srv.URL, srv.URL)
 			if tc.name == "google" {
 				cfg = strings.NewReplacer("openrouter-decisions", "google-decisions", "primary-model", "gemini-decision-1").Replace(cfg)
 			}
@@ -113,22 +105,13 @@ func TestEscalatedFreshness(t *testing.T) {
 					case "fast first", "retry exhausted", "transcript", "second drift", "fast on retry", "unknown first", "malformed last":
 						write(log, strings.Repeat(turn+"\n", loads))
 					case "rule":
-						write(home+"/rule", "Inspect only.")
+						write(path, strings.Replace(cfg, "Permit inspection.", "Inspect only.", 1))
 					case "sandbox":
 						write(home+"/.gemini/antigravity-cli/settings.json", `{"enableTerminalSandbox":true}`)
 					case "switch provider":
 						write(path, `{"api":{"provider":"openai-responses","model":"gpt-6.1-terra","apiKey":"third-key","baseUrl":"`+srv.URL+`","timeoutMs":6000},`+cfg[strings.Index(cfg, `"policy":`):])
 					case "invalid config":
 						write(path, "{}")
-					case "protected":
-						write(path, strings.Replace(cfg, `"policy":{`, `"policy":{"protectedPaths":["~/note"],`, 1))
-					case "target":
-						if err := os.Remove(home + "/note"); err != nil {
-							t.Fatal(err)
-						}
-						if err := os.Symlink("b", home+"/note"); err != nil {
-							t.Fatal(err)
-						}
 					}
 				}
 				c, err := config.Load(dir)
