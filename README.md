@@ -8,14 +8,14 @@ Requires Go 1.24+ to build. The binary builds with `CGO_ENABLED=0`. Tests use lo
 
 | Environment | Support |
 | --- | --- |
-| Linux and macOS on local disk | Supported with Bash inspection facts. |
-| Native Windows on local NTFS/ReFS | Supported with PowerShell inspection facts. Nested commands go to semantic review. |
+| Linux and macOS on local disk | Supported. All non-UI calls go directly to Stage 3 semantic review. |
+| Native Windows on local NTFS/ReFS | Supported. All non-UI calls go directly to Stage 3 semantic review. |
 | WSL | Use the Linux binary on Linux storage. No equivalence between `/mnt/<drive>` and Windows paths. |
-| UNC/SMB and cross-host SSH | Unsupported for host evidence. Local path checks cannot confine remote operations. |
+| UNC/SMB and cross-host SSH | Unsupported for host evidence (`config.json`, `settings.json`, transcripts, audit). |
 
 **Windows setup.** Build with `$env:CGO_ENABLED='0'` and `go build ./cmd/agy-approve-for-me` in PowerShell, or use the `windows-binaries` CI artifact. Register the absolute path to the `.exe` with forward slashes or JSON-escaped backslashes. Use `%USERPROFILE%` for `~` in the steps below. Benchmark fixtures use a private folder under the system Windows Temp directory and require permission to create directories and symbolic links there.
 
-Use your normal account. Windows accepts ownership by the current user, SYSTEM or local Administrators (including UAC elevated creation). Only those principals may read or modify the config directory, config file and audit file. Settings, trusted rules, history and existing audit parents may grant others read access but must prohibit changes, deletion and permission changes. Host evidence requires a DACL and paths free of reparse points. These restrictions do not apply to workspace or executable locations.
+Use your normal account. Windows accepts ownership by the current user, SYSTEM or local Administrators (including UAC elevated creation). Only those principals may read or modify the config directory, config file and audit file. Settings, history and existing audit parents may grant others read access but must prohibit changes, deletion and permission changes. Host evidence requires a DACL and paths free of reparse points. These restrictions do not apply to workspace or executable locations.
 
 ```sh
 go vet ./...
@@ -45,6 +45,8 @@ CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 ```
 
 For unattended use, configure `~/.gemini/antigravity-cli/settings.json` with `"toolPermission": "always-proceed"`, `"enableTerminalSandbox": true`, and native Deny rules for `read_file(~/.config/agy-approve-for-me/*)` and `write_file(~/.config/agy-approve-for-me/*)`.
+
+> **Upgrading from earlier versions:** `config.json` rejects unknown fields fail-closed. Remove the retired `policy` fields (`protectedPaths`, `protectedBasenames`, `trustedRuleFiles`, `sanctionedRemotes`) and move any rules from external rule files into `policy.standingRules`.
 
 > **Best-effort host hook.** Test the installed hook before relying on it. Keep the terminal sandbox enabled: the host can fail open if a hook cannot launch or is killed externally, and unsandboxed processes running as your UID can access host files.
 
@@ -110,7 +112,7 @@ To use OpenRouter as Tier 1 instead, swap the `api` block:
 }
 ```
 
-> **Privacy note:** Enabling `escalation` sends the same review payload (policy, standing rules, human and subagent prompts, recent assistant text, and tool arguments after scratch redaction) to both endpoints.
+> **Privacy note:** Enabling `escalation` sends the same review payload (`workspacePaths`, `standingRules`, human and subagent prompts, recent assistant text, `cwd`, `sessionScratchPath`, effective `BypassSandbox`, and full unredacted tool arguments) to both endpoints. Keep secrets out of tool arguments.
 
 ### Probability modes
 
