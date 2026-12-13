@@ -3,31 +3,78 @@
 package policy
 
 import (
-	"regexp"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
 )
 
-// Keep the proof language smaller than shell syntax. Only a single complete
-// literal command is eligible. Never strip an unrecognized suffix or operator.
-var literalLine = regexp.MustCompile(`^[ \t]*[a-z]+(?:[ \t]+(?:[a-zA-Z0-9_./%:+,-]+|'[a-zA-Z0-9_./%:+, -]*'|"[a-zA-Z0-9_./%:+, -]*"|'%s\\n'))*[ \t]*$`)
-
-func inspectionOperands(line string, file *syntax.File) ([]string, bool) {
-	if len(file.Stmts) != 1 || !literalLine.MatchString(line) {
+func inspectionOperands(line string) ([]string, bool) {
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(line), "")
+	if err != nil {
 		return nil, false
 	}
-	stmt := file.Stmts[0]
-	call, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok || stmt.Background || stmt.Negated || len(stmt.Redirs) != 0 || len(call.Assigns) != 0 || len(call.Args) == 0 {
+	var operands []string
+	single := false
+	// Follow lists and pipelines, without entering substitutions or scripts.
+	syntax.Walk(file, func(node syntax.Node) bool {
+		switch n := node.(type) {
+		case *syntax.File, *syntax.BinaryCmd:
+			return true
+		case *syntax.Stmt:
+			call, ok := n.Cmd.(*syntax.CallExpr)
+			if !ok {
+				return true
+			}
+			if paths, ok := bashOperands(line, call); ok {
+				operands = append(operands, paths...)
+				single = len(file.Stmts) == 1 && n == file.Stmts[0] &&
+					!n.Background && !n.Negated && len(n.Redirs) == 0 &&
+					strings.Trim(line[:call.Pos().Offset()], " \t") == "" &&
+					strings.Trim(line[call.End().Offset():], " \t") == ""
+			}
+		}
+		return false
+	})
+	return operands, single
+}
+
+// Verify gaps as well as parsed words so escaped newlines cannot disappear.
+func bashOperands(line string, call *syntax.CallExpr) ([]string, bool) {
+	if len(call.Assigns) != 0 || len(call.Args) == 0 {
 		return nil, false
 	}
 	words := make([]string, len(call.Args))
+	end := call.Pos().Offset()
 	for i, arg := range call.Args {
-		words[i], ok = shellWord(arg, "")
-		if !ok {
+		if len(arg.Parts) != 1 || strings.Trim(line[end:arg.Pos().Offset()], " \t") != "" {
 			return nil, false
 		}
+		end = arg.End().Offset()
+		value := line[arg.Pos().Offset():end]
+		switch part := arg.Parts[0].(type) {
+		case *syntax.Lit:
+		case *syntax.SglQuoted:
+			if i == 0 || part.Dollar {
+				return nil, false
+			}
+			value = part.Value
+			if value == "%s\\n" {
+				words[i] = value
+				continue
+			}
+		case *syntax.DblQuoted:
+			if i == 0 || part.Dollar {
+				return nil, false
+			}
+			value = value[1 : len(value)-1]
+		default:
+			return nil, false
+		}
+		const literalChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./%:+,- "
+		if strings.Trim(value, literalChars) != "" {
+			return nil, false
+		}
+		words[i] = value
 	}
 	args := words[1:]
 	switch words[0] {

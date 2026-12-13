@@ -2,16 +2,10 @@ package policy
 
 import (
 	"encoding/json"
-	"path/filepath"
+	"strings"
 )
 
-const (
-	maxShellBytes = 64 << 10
-	maxShellNodes = 16384
-	maxShellDepth = 96
-	maxShellWork  = 65536
-	maxShellDirs  = 32
-)
+const maxShellBytes = 64 << 10
 
 func inspectionField(key string, raw json.RawMessage) bool {
 	switch key {
@@ -29,22 +23,32 @@ func inspectionField(key string, raw json.RawMessage) bool {
 	return false
 }
 
-func (a *PolicyOutcome) inspect(home string, in Input, brain, canonical string, protected func(string) bool, operands []string) {
+func (a *PolicyOutcome) inspect(home, cmd string, in Input, brain, canonical string, sensitive func(string, string) bool, reportFacts bool) {
+	dir, exists := resolve(in.Cwd)
+	a.trackTarget(in.Cwd, dir, sensitive)
+	if len(cmd) > maxShellBytes || strings.IndexByte(cmd, 0) >= 0 {
+		return
+	}
+	// A literal pipeline stage can identify a target for freshness without
+	// establishing read-only behavior for the whole command.
+	operands, single := inspectionOperands(cmd)
+	literal := single && reportFacts && exists && !a.SensitiveTarget
 	for key, value := range in.ToolCall.Args {
 		if !inspectionField(key, value) {
-			return
+			literal = false
 		}
 	}
 	scope := ""
 	for _, operand := range operands {
 		raw := absolute(home, in.Cwd, operand)
 		resolved, exists := resolve(raw)
-		if !exists || protected(filepath.Clean(raw)) || protected(resolved) || isolated(brain, raw, in.ConversationID) || isolated(canonical, resolved, in.ConversationID) {
-			return
+		a.trackTarget(raw, resolved, sensitive)
+		if !literal || !exists || a.SensitiveTarget {
+			literal = false
+			continue
 		}
-		a.Targets = append(a.Targets, resolved)
 		current := workspaceScope(raw, resolved, in.WorkspacePaths, true)
-		if scratchPermission(brain, canonical, in.ConversationID, raw, resolved) {
+		if inSessionScratch(brain, canonical, in.ConversationID, raw, resolved) {
 			current = "session_scratch"
 		}
 		if scope != "" && scope != current {
@@ -53,6 +57,8 @@ func (a *PolicyOutcome) inspect(home string, in Input, brain, canonical string, 
 			scope = current
 		}
 	}
-	a.TargetScope = scope
-	a.LiteralInspection = true
+	if literal {
+		a.TargetScope = scope
+		a.LiteralInspection = true
+	}
 }

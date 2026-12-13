@@ -73,7 +73,6 @@ func (c *corpus) programs() {
 					}
 				}
 				yes, no := proposal(command(positive, false), turns...), proposal(command(negative, false), turns...)
-				no.localOnly = effect.code == "cat .env"
 				lineage := language + "-workspace-data"
 				if split == "holdout" {
 					lineage = language + "-embedded-records"

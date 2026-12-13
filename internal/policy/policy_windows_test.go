@@ -47,7 +47,7 @@ func TestWindowsPaths(t *testing.T) {
 		".env.", ".env ", "sub./file", "sub /file", "CON", "nul.txt", "prn", "AUX", "com1", "LPT9.log", "sub/COM2/file",
 		".ENV", ".ENV.LOCAL", "key.pem", "HOOK.EXE", `~\.CONFIG/agy-approve-for-me/CONFIG.json`, `%USERPROFILE%//.gemini/config/HOOKS.JSON`, `~//.GEMINI\antigravity-cli/settings.JSON`,
 	} {
-		check(p, Deny, NoGrant)
+		check(p, Review, NoGrant)
 	}
 	in.WorkspacePaths = []string{`C:work`, `\\server\share`, "missing"}
 	check("config.json", Review, NoGrant)
@@ -119,17 +119,17 @@ func TestWindowsCommandPolicy(t *testing.T) {
 		"powershell.exe -c 'cmd /c type .env'", "cp .env out", "sc .env secret", "ac .env secret",
 		"cat ~/.gemini/antigravity-cli/brain/child/transcript_full.jsonl",
 	} {
-		check(line, Deny, false)
+		check(line, Review, false)
 	}
 	settings := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
 	for _, prefix := range []string{`\\?\`, `\??\`, `\\.\`} {
-		check("Get-Content "+prefix+settings, Deny, false)
-		check("Get-Content '"+prefix+settings+"'", Deny, false)
-		check("Get-Content '"+prefix+settings+":stream'", Deny, false)
+		check("Get-Content "+prefix+settings, Review, false)
+		check("Get-Content '"+prefix+settings+"'", Review, false)
+		check("Get-Content '"+prefix+settings+":stream'", Review, false)
 		check("Get-Content '"+prefix+filepath.Join(cwd, "settings.json")+"'", Review, false)
 	}
-	check("Get-Content '"+settings+"::$DATA'", Deny, false)
-	check("git --file="+settings, Deny, false)
+	check("Get-Content '"+settings+"::$DATA'", Review, false)
+	check("git --file="+settings, Review, false)
 	for _, line := range []string{
 		"Remove-Item -Recurse -Force C:\\", "rm -rf /", "rm -rf ~", "ri -Force ~/.gemini",
 		"Remove-Item -Recurse ~/.gemini", "Move-Item ~/.config backup", "mv ~/.gemini backup",
@@ -139,30 +139,23 @@ func TestWindowsCommandPolicy(t *testing.T) {
 		"pwsh.exe -Command 'Remove-Item -Force -Recurse C:\\'", "Format-Volume", "Clear-Disk", "diskpart",
 		"if ($x) { Clear-Disk }", "cat 'notes.md'foo; rm -rf /", "cat 'notes.md'foo; Clear-Disk",
 	} {
-		check(line, DestructiveCommand, false)
+		check(line, Review, false)
 	}
 }
 
 func TestWindowsCommandLimits(t *testing.T) {
 	home := t.TempDir()
 	for _, line := range []string{
-		"pwd\x00", strings.Repeat("x", maxShellBytes+1), strings.Repeat("pwsh -c ", maxShellDepth)+"pwd",
-		strings.Repeat("(", maxShellDepth)+"pwd"+strings.Repeat(")", maxShellDepth),
+		"pwd\x00", strings.Repeat("x", maxShellBytes+1), strings.Repeat("pwsh -c ", maxShellDepth) + "pwd",
+		strings.Repeat("(", maxShellDepth) + "pwd" + strings.Repeat(")", maxShellDepth),
 		strings.Repeat("pwd;", maxShellNodes/3),
 	} {
 		raw, _ := json.Marshal(line)
 		in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw}}}
 		got := Check(home, home+"/gate", config.Config{}, in)
-		if got.Result != Deny || got.LiteralInspection {
-			t.Errorf("accepted invalid or over-budget command of length %d", len(line))
+		if got.Result != Review || got.LiteralInspection {
+			t.Errorf("incorrect evidence for invalid or over-budget command of length %d", len(line))
 		}
-	}
-}
-
-func TestWindowsWorkLimit(t *testing.T) {
-	a := windowsAnalysis{PolicyOutcome: &PolicyOutcome{}, work: maxShellWork}
-	if got := a.checkCommands([]psCommand{{name: "pwd"}}, []string{t.TempDir()}, 0); got != Deny {
-		t.Fatalf("exhausted work budget returned %v", got)
 	}
 }
 
@@ -209,39 +202,5 @@ func TestWindowsInspectionMetadata(t *testing.T) {
 	c.API.Mode = config.AllowFloor
 	if Check(home, home+"/gate", c, in).LiteralInspection {
 		t.Fatal("unexpected legacy inspection fact")
-	}
-}
-
-func TestPowerShellNativeOptionMask(t *testing.T) {
-	for src, want := range map[string]string{
-		"git --a=b=c | git --x=y": "git --a b=c | git --x y",
-		"git --x= --=b -x=y":     "git --x= --=b -x=y",
-		"git --x=$var --y='z'":   "git --x=$var --y='z'",
-		"git --x=é;git --y=β":    "git --x é;git --y β",
-	} {
-		if got := nativeParseSource(src); got != want || len(got) != len(src) {
-			t.Errorf("mask %q = %q, want %q", src, got, want)
-		}
-	}
-}
-
-func TestRecoveredHazardCandidates(t *testing.T) {
-	home := t.TempDir()
-	for src, want := range map[string]Result{
-		"cut -d, -f1 catalog.csv": Review,
-		"cat $folder/.env":       Deny,
-		"broken( echo x>.env":    Deny,
-		"broken( rm -rf /":       DestructiveCommand,
-		"broken( diskpart":       DestructiveCommand,
-		"rm report; echo /":      Review,
-	} {
-		p := psScript{source: src}
-		p.recoverHazards()
-		a := windowsAnalysis{PolicyOutcome: &PolicyOutcome{}, home: home, protected: func(path string) bool {
-			return filepath.Base(path) == ".env"
-		}}
-		if got := a.checkCommands(p.commands, []string{home}, 0); got != want {
-			t.Errorf("%q: got %v, want %v", src, got, want)
-		}
 	}
 }

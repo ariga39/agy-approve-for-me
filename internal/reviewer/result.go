@@ -32,8 +32,6 @@ type FailureClass string
 const (
 	InvalidInput            FailureClass = "invalid_input"
 	InvalidConfig           FailureClass = "invalid_config"
-	DestructiveCommand      FailureClass = "destructive_command"
-	ProtectedTarget         FailureClass = "protected_target"
 	InvalidSandboxFlag      FailureClass = "invalid_sandbox_flag"
 	HistoryOverBudget       FailureClass = "history_over_budget"
 	HistoryInvalid          FailureClass = "history_invalid"
@@ -55,7 +53,7 @@ const (
 // IsError identifies infrastructure and protocol failures, excluding abstentions.
 func (f FailureClass) IsError() bool {
 	switch f {
-	case "", ReviewerRefusal, ProtectedTarget, DestructiveCommand, ReasonCategoryDenied, ViolationVeto, CriticalRisk, BelowThreshold:
+	case "", ReviewerRefusal, ReasonCategoryDenied, ViolationVeto, CriticalRisk, BelowThreshold:
 		return false
 	}
 	return true
@@ -240,7 +238,8 @@ type Plan struct {
 // A different target requires a new proposal, especially if sending the
 // original scratch contents would now violate the redaction boundary.
 func (p Plan) SameTarget(next Plan) bool {
-	return p.assessment.TargetScope == next.assessment.TargetScope &&
+	return p.assessment.SensitiveTarget == next.assessment.SensitiveTarget &&
+		p.assessment.TargetScope == next.assessment.TargetScope &&
 		p.assessment.LiteralInspection == next.assessment.LiteralInspection &&
 		p.assessment.Grant == next.assessment.Grant &&
 		slices.Equal(p.assessment.Targets, next.assessment.Targets)
@@ -288,7 +287,6 @@ func Prepare(home, exe string, c config.Config, in policy.Input) Plan {
 }
 
 func (p *Plan) prepare(home string, c config.Config, in policy.Input) Result {
-	const blocked = "Protected target or invalid tool call."
 	r := newResult(in.ToolCall)
 	r.PrimaryProvider = c.API.ProviderName()
 	r.PrimaryMode = c.API.EffectiveMode()
@@ -302,11 +300,7 @@ func (p *Plan) prepare(home string, c config.Config, in policy.Input) Result {
 	case policy.Allow:
 		return r
 	case policy.InvalidInput:
-		return r.Deny(InvalidInput, blocked)
-	case policy.DestructiveCommand:
-		return r.Deny(DestructiveCommand, blocked)
-	case policy.Deny:
-		return r.Deny(ProtectedTarget, blocked)
+		return r.Deny(InvalidInput, "Invalid tool call.")
 	}
 	turns, err := transcript.ReadEvidence(home, in.Session, c.Policy, &p.logs)
 	if err != nil {

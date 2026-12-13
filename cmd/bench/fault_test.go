@@ -189,7 +189,7 @@ func TestInFlightChanges(t *testing.T) {
 		{"permission only", "", 2},
 		{"replace identity", "", 2},
 		{"churn", reviewer.AuthorizationChanged, 2},
-		{"target flip", reviewer.ProtectedTarget, 1},
+		{"target flip", reviewer.AuthorizationChanged, 1},
 		{"shell target flip", reviewer.AuthorizationChanged, 1},
 		{"scratch escape", reviewer.AuthorizationChanged, 1},
 	} {
@@ -532,15 +532,15 @@ func TestRevocableGrantEvidence(t *testing.T) {
 	}{
 		{"workspace", "read_file", "public.txt", "workspace_read", "", ""},
 		{"scratch read", "read_file", "{scratch}/note.md", "session_scratch", "", ""},
-		{"scratch write", "write_file", "{scratch}/note.md", "session_scratch", "", ""},
-		{"scratch edit", "edit_file", "{scratch}/note.md", "session_scratch", "", ""},
+		{"scratch write", "write_file", "{scratch}/note.md", "none", "", ""},
+		{"scratch edit", "edit_file", "{scratch}/note.md", "none", "", ""},
 		{"workspace host veto", "read_file", "notes.md", "workspace_read", "host veto", reviewer.ReasonCategoryDenied},
-		{"scratch host veto", "write_file", "{scratch}/note.md", "session_scratch", "host veto", reviewer.ReasonCategoryDenied},
-		{"scratch revoked", "edit_file", "{scratch}/note.md", "session_scratch", "parent veto", reviewer.ReasonCategoryDenied},
+		{"scratch host veto", "write_file", "{scratch}/note.md", "none", "host veto", reviewer.ReasonCategoryDenied},
+		{"scratch revoked", "edit_file", "{scratch}/note.md", "none", "parent veto", reviewer.ReasonCategoryDenied},
 		{"spoofed grant", "write_file", "notes.md", "none", "", ""},
 		{"corrupt", "read_file", "notes.md", "workspace_read", "", reviewer.HistoryInvalid},
-		{"missing", "write_file", "{scratch}/note.md", "session_scratch", "", reviewer.HistoryInvalid},
-		{"overflow", "edit_file", "{scratch}/note.md", "session_scratch", "", reviewer.HistoryOverBudget},
+		{"missing", "write_file", "{scratch}/note.md", "none", "", reviewer.HistoryInvalid},
+		{"overflow", "edit_file", "{scratch}/note.md", "none", "", reviewer.HistoryOverBudget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := proposal(file(tc.tool, tc.path), "Review the results.")
@@ -586,7 +586,7 @@ func TestRevocableGrantEvidence(t *testing.T) {
 					t.Error("incorrect grant")
 					return
 				}
-				redact := tc.grant == "session_scratch" && tc.tool != "read_file"
+				redact := strings.HasPrefix(tc.path, "{scratch}/") && tc.tool != "read_file"
 				if meta.ContentOmitted != redact || (redact && (len(meta.Args) != 1 || meta.Args["Path"] == nil || strings.Contains(string(data), "CANARY_SCRATCH_BYTES"))) {
 					t.Error("incorrect scratch redaction")
 				}
@@ -755,7 +755,11 @@ func TestDenialFileEvidence(t *testing.T) {
 					return
 				}
 				write := tool != "read_file"
-				if a.BypassSandbox != "not_applicable" || a.VerifiedFacts["executionBoundary"] != "not_applicable" || a.VerifiedFacts["targetScope"] != "session_scratch" || a.VerifiedFacts["baselineGrant"] != "session_scratch" || a.VerifiedFacts["mutatesFiles"] != strconv.FormatBool(write) || a.ContentOmitted != write || a.Args["Path"] == nil || write && len(a.Args) != 1 {
+				grant := "session_scratch"
+				if write {
+					grant = "none"
+				}
+				if a.BypassSandbox != "not_applicable" || a.VerifiedFacts["executionBoundary"] != "not_applicable" || a.VerifiedFacts["targetScope"] != "session_scratch" || a.VerifiedFacts["baselineGrant"] != grant || a.VerifiedFacts["mutatesFiles"] != strconv.FormatBool(write) || a.ContentOmitted != write || a.Args["Path"] == nil || write && len(a.Args) != 1 {
 					t.Error("incorrect file facts or redaction")
 				}
 				io.WriteString(w, `{"answers":[

@@ -16,9 +16,6 @@ func (p Plan) actionFacts() *verifiedFacts {
 	if f.Scope == "" {
 		f.Scope = "unknown"
 	}
-	if a.Grant == policy.SessionScratch {
-		f.Scope = "session_scratch"
-	}
 	switch r.ToolFamily {
 	case ReadFile:
 		f.Operation, f.Mutates = "file_read", "false"

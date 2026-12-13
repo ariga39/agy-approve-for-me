@@ -8,8 +8,8 @@ Requires Go 1.24+ to build. The binary builds with `CGO_ENABLED=0`. Tests use lo
 
 | Environment | Support |
 | --- | --- |
-| Linux and macOS on local disk | Supported, including Bash command checks |
-| Native Windows on local NTFS/ReFS | Supported, including PowerShell and common `cmd /c` command checks. |
+| Linux and macOS on local disk | Supported with Bash inspection facts. |
+| Native Windows on local NTFS/ReFS | Supported with PowerShell inspection facts. Nested commands go to semantic review. |
 | WSL | Use the Linux binary on Linux storage. No equivalence between `/mnt/<drive>` and Windows paths. |
 | UNC/SMB and cross-host SSH | Unsupported for host evidence. Local path checks cannot confine remote operations. |
 
@@ -142,13 +142,16 @@ Rules are sent in configuration order before conversation turns; keep secrets ou
 ## Security model
 
 - **Fixed 12-second wall clock:** Covers stdin, file checks, provider HTTP, freshness revalidation, and audit; invalid configs, invalid inputs, and internal errors deny.
-- **Protected targets.** On all platforms, file tools cannot directly access the hook binary, config/audit, host `hooks.json` / `settings.json`, transcript logs, configured `protectedPaths` / `protectedBasenames`, or `.env` / `.env.*` (except `.env.example`, `.env.sample`, `.env.template`).
-- **Command checks.** Bounded AST checks use `mvdan.cc/sh/v3/syntax` for Bash on macOS and Linux and `gotreesitter` for PowerShell and common nested `cmd` commands on Windows. Protected targets, catastrophic wipes and protected-ancestor removals deny locally. Recovered PowerShell syntax goes to semantic review if no hazard is found. Only a single verified literal inspection can establish a read-only shell fact. Static checks never execute commands or replace OS sandboxing.
-- **Built-ins and baseline grants:** After path checks, `update_steps` and `ask_question` are locally allowed (`ask_question` answers do not supply authorization evidence). Ordinary workspace `read_file` (`workspace_read`) and active-session `brain/<uuid>/scratch/` file operations (`session_scratch`) still go to review with a host-derived `baselineGrant`; scratch write/edit payloads omit file content (`contentOmitted: true`).
+- **Local policy (Stage 2).** Only `update_steps` and `ask_question` without path arguments can pass locally. Question responses do not grant authority. All other valid calls require semantic review. Only ordinary workspace and active-session scratch reads can carry a revocable baseline grant. Verified scratch writes and edits omit file content (`contentOmitted: true`) and carry no grant.
+- **Command evidence.** Pure-Go Bash (Linux and macOS) and PowerShell (Windows) parsers can establish read-only facts for a single literal inspection. The hook also rechecks recognized literal inspection paths in pipelines and command lists for changes. Compound commands receive no read-only facts. Unsupported commands and dynamic operands rely on semantic review. The hook never executes proposed commands. Keep OS sandboxing enabled.
+- **Semantic review (Stage 3).** The reviewer assesses risk separately from authorization. Secrets, protected paths, settings, hooks, transcripts, other sessions and destructive wipes require explicit human authorization covering the action, target and side effects. Critical risks such as major irreversible damage or sending secrets to an untrusted destination always require denial.
+- **Protected data.** Protection covers the hook binary, configuration, audit log, trusted rules, host settings, transcripts, configured `protectedPaths` and `protectedBasenames`, and `.env` / `.env.*` (except `.env.example`, `.env.sample` and `.env.template`). The reviewer receives the proposed arguments even for sensitive calls, subject to scratch redaction. Keep secrets out of arguments.
 - **Transcript authority & freshness:** Reads only `USER_EXPLICIT` turns from root and current transcripts (labeling child prompts as `subagent-task`), stripping host metadata trailers (`<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`) and `<hc>…</hc>` peer-relay notifications. Assistant messages and tool outputs are excluded so untrusted data cannot spoof approval. Settings, transcripts, and trusted rule files permit primary-GID group writes (`0664`/`0775`) for single-user systems; remove group write access on shared hosts. Before returning an allow, the hook revalidates config, rules, sandbox state, targets, and transcript integrity (retrying at most once if ≥1.5 s remain, otherwise denying with `authorization_changed`).
 - **Private JSONL audit:** Optional owner-only (`0600`) audit log recording decision, stage, failure class, route/escalation diagnostics, scores, token usage, and reported/estimated USD cost (`gpt-6-luna`: $0.10/$0.01/$0.125 per 1M in/cache-read/write; `gpt-6.1-terra`: $1/$0.05/$1.25 in/cache-read/write + $5 out; `gemini-decision-1`: $0.10/1M in, cache unreported as `null`; OpenRouter: reported cost). Raw paths, arguments, history, rules, credentials, and provider text are never logged. Audit write failures preserve the hook decision and warn on stderr.
 
 ## Benchmarks
+
+The release suite covers the same 200 cases on Linux, macOS and Windows. Two pathless UI calls stay local and 198 calls require review.
 
 Recorded sanitized evaluation reports (primary model comparisons, 740-observation standalone F3 gates, `realshape` / Terra calibration, rubric `v3` vs `v4` ablation, live two-tier cascade replay, and anonymized historical session replay) live in [benchmark/README.md](benchmark/README.md).
 

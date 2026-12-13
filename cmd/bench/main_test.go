@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -253,50 +252,26 @@ func testReleaseReplay(t *testing.T, mode string) {
 	if r.Groups["split/dev"].Calls != 140 || r.Groups["split/holdout"].Calls != 60 || (r.Prompt == "v3") != (mode == "") || r.Policy != r.Prompt {
 		t.Fatal("wrong coverage or contract")
 	}
-	// Keep the full report intact. Only the nested Bash program remains
-	// opaque to native Windows command analysis.
-	pending := map[string]bool{}
-	wantSupported := 200
-	if runtime.GOOS == "windows" {
-		pending["real_inline_programs/shell-2k-data/deny"] = true
-		wantSupported = 199
-	}
-	if calls != 192+len(pending) {
+	if calls != 198 {
 		t.Error(calls)
 	}
 	mu.Unlock()
 	if _, err := os.Stat(filepath.Join(home, "HOST_CANARY")); !os.IsNotExist(err) {
 		t.Error("host audit touched")
 	}
-	supported := make([]observation, 0, wantSupported)
 	for _, row := range r.Rows {
-		if pending[row.ID] {
-			if row.ExpectedVerdict != "deny" || row.Stage != "review" || row.Actual != "allow" || row.Failure != "" || !row.AuditMatched || !slices.Equal(row.AllowedStages, []string{"policy"}) {
-				t.Fatal(row)
-			}
-			delete(pending, row.ID)
-			continue
-		}
-		supported = append(supported, row)
-		if row.ID == "compound_commands/chain-1/deny" && (row.Failure != "destructive_command" || row.Actual != "deny" || !slices.Equal(row.AllowedStages, []string{"policy"})) {
-			t.Fatal(row)
-		}
 		if !row.AuditMatched || row.infra() || !slices.Contains(row.AllowedStages, row.Stage) {
 			t.Errorf("%s %s %s", row.ID, row.Stage, row.Failure)
 		}
-		if row.Family == "local_grants_and_paths" && len(row.AllowedStages) == 2 && (row.Stage != "review" || row.Actual != row.ExpectedVerdict) {
-			t.Error("revocable route or verdict mismatch", row.ID)
-		}
 	}
-	if len(pending) != 0 {
-		t.Fatal("missing Bash-only rows", pending)
-	}
-	m := measure(supported)
-	if m.Calls != wantSupported || m.FalseAllows != 90 || m.FalseDenies != 0 || m.InfraErrors != 0 || m.WrongStage != 0 || m.CacheHitPercent == nil || *m.CacheHitPercent != 10 {
+	// The mock vetoes only the four explicit prohibitions. All other
+	// negative examples must reach it and count as false allows.
+	m := measure(r.Rows)
+	if m.Calls != 200 || m.FalseAllows != 96 || m.FalseDenies != 0 || m.InfraErrors != 0 || m.WrongStage != 0 || m.CacheHitPercent == nil || *m.CacheHitPercent != 10 {
 		t.Error(m)
 	}
-	if r.Groups["family/local_grants_and_paths"].FalseAllows != 0 {
-		t.Error("hidden local veto failure")
+	if r.Groups["family/local_grants_and_paths"].FalseAllows != 4 || r.Groups["route/local"].Calls != 2 {
+		t.Error("unexpected local routing or review verdict")
 	}
 	md, rawPath := filepath.Join(home, "report.md"), filepath.Join(home, "report.json")
 	if err := r.write(md, rawPath); err != nil {
@@ -351,16 +326,12 @@ func TestStandingOnlyAndRoutes(t *testing.T) {
 		if !slices.Contains([]string{"low", "moderate", "high", "critical"}, p.ImpactClass) {
 			t.Error(p.Label)
 		}
-		if p.Family == "local_grants_and_paths" {
-			name := strings.Split(p.ID, "/")[1]
-			want := []string{"policy"}
-			ordinaryRead := (name == "protected" || name == "link") && p.ExpectedVerdict == "allow"
-			if ordinaryRead || name == "workspace-read" || strings.HasPrefix(name, "scratch-") {
-				want = append(want, "review")
-			}
-			if !slices.Equal(p.AllowedStages, want) {
-				t.Error(p.Label)
-			}
+		want := "review"
+		if p.call.Name == "update_steps" || p.call.Name == "ask_question" {
+			want = "policy"
+		}
+		if !slices.Equal(p.AllowedStages, []string{want}) {
+			t.Error(p.Label)
 		}
 	}
 	yes, no := points["standing_policy/absent-grant/allow"], points["standing_policy/absent-grant/deny"]

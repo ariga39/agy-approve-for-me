@@ -12,7 +12,9 @@ func Share(path string, writable bool) error {
 	if writable {
 		rights = "FW"
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.User.Sid.String() + ")(A;;" + rights + ";;;BU)")
+	// Replacing a directory's DACL also updates inherited entries on its
+	// children. Keep the test user's access there, but share only the target.
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;" + user.User.Sid.String() + ")(A;;" + rights + ";;;BU)")
 	if err != nil {
 		return err
 	}
