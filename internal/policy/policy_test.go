@@ -289,6 +289,10 @@ func TestFirstScratchWrite(t *testing.T) {
 
 func TestSensitiveTargetsRetainEvidence(t *testing.T) {
 	home, cwd, in, _ := pathFixture(t)
+	want, err := canonicalPath(filepath.Join(cwd, ".env.test"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, mode := range []string{config.AllowFloor, config.DenyCap} {
 		c := config.Config{API: config.API{Mode: mode}}
 		for _, tc := range []struct{ tool, key, value string }{
@@ -302,8 +306,8 @@ func TestSensitiveTargetsRetainEvidence(t *testing.T) {
 			in.ToolCall = Call{Name: tc.tool, Args: map[string]json.RawMessage{tc.key: raw}}
 			got := Check(home, home+"/gate", c, in)
 			if got.Result != Review || got.Grant != NoGrant || got.LiteralInspection || !got.SensitiveTarget ||
-				!slices.Contains(got.Targets, filepath.Join(cwd, ".env.test")) {
-				t.Errorf("%s %s: %+v", mode, tc.tool, got)
+				!slices.Contains(got.Targets, want) {
+				t.Errorf("%s %s %q: %+v, want target %q", mode, tc.tool, tc.value, got, want)
 			}
 		}
 	}
