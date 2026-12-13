@@ -184,6 +184,8 @@ The hook creates missing audit directories with mode `0700` under an owned paren
 
 ## Opt-in live benchmark
 
+Recorded sanitized benchmark evaluations across providers, rubric revisions, and two-tier cascades are archived in [benchmark/README.md](benchmark/README.md).
+
 The Go tests use loopback mocks. Running `go run ./cmd/bench` **can incur API charges**. It reads the primary reviewer settings and any enabled escalation from `~/.config/agy-approve-for-me/config.json`, then passes them to the child over a private stdin pipe. It ignores host policy and never opens host rule files. Each scenario uses disposable policy, settings, rules, workspace, transcripts and audit files. A child process runs the production hook evaluation and checks its one-line output against the audit. Proposed actions never execute.
 
 - `-suite legacy` (default) keeps the 43 original points. `release` has 100 allow and 100 deny labels across ten families. `sentinel` selects 20 development points including four reconstructed incident pairs.
