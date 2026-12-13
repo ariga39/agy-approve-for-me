@@ -2,6 +2,7 @@ package reviewer
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"slices"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
@@ -224,29 +225,20 @@ func (r *Result) historyBuckets(turns []transcript.Turn) {
 	}
 }
 
-// Plan binds a single evaluation to the exact validated input files and targets.
+// Plan binds a single evaluation to the exact validated input files and logs.
 // Only Result may leave the process.
 type Plan struct {
-	Result     Result
-	assessment policy.PolicyOutcome
-	files      []evidence.FileEvidence
-	logs       []transcript.LogEvidence
-	turns      []transcript.Turn
-}
-
-// A different target requires a new proposal, especially if sending the
-// original scratch contents would now violate the redaction boundary.
-func (p Plan) SameTarget(next Plan) bool {
-	return p.assessment.SensitiveTarget == next.assessment.SensitiveTarget &&
-		p.assessment.TargetScope == next.assessment.TargetScope &&
-		p.assessment.LiteralInspection == next.assessment.LiteralInspection &&
-		p.assessment.Grant == next.assessment.Grant &&
-		slices.Equal(p.assessment.Targets, next.assessment.Targets)
+	Result  Result
+	policy  policy.Result
+	scratch string
+	files   []evidence.FileEvidence
+	logs    []transcript.LogEvidence
+	turns   []transcript.Turn
 }
 
 func (p Plan) SameEvidence(next Plan) bool {
-	return next.Result.FailureClass == "" && p.assessment.Result == next.assessment.Result &&
-		p.SameTarget(next) && slices.Equal(p.turns, next.turns) && p.HistoryPreserved(next) &&
+	return next.Result.FailureClass == "" && p.policy == next.policy &&
+		slices.Equal(p.turns, next.turns) && p.HistoryPreserved(next) &&
 		slices.Equal(p.files, next.files) && p.Result.SandboxState == next.Result.SandboxState && p.Result.SandboxSource == next.Result.SandboxSource
 }
 
@@ -264,7 +256,10 @@ func (p Plan) HistoryPreserved(next Plan) bool {
 }
 
 func Prepare(home string, c config.Config, in policy.Input) Plan {
-	p := Plan{assessment: policy.Check(home, c, in), files: slices.Clone(c.Files)}
+	p := Plan{policy: policy.Check(in), files: slices.Clone(c.Files)}
+	if home != "" && transcript.ValidID(in.ConversationID) {
+		p.scratch = filepath.Join(home, ".gemini/antigravity-cli/brain", in.ConversationID, "scratch")
+	}
 	p.Result = p.prepare(home, c, in)
 	return p
 }
@@ -279,7 +274,7 @@ func (p *Plan) prepare(home string, c config.Config, in policy.Input) Result {
 	}
 	r.DecisionSource = "local"
 	r.PolicyVersion, r.PromptVersion = Versions(r.PrimaryMode, r.EffectiveRoute == "cascade")
-	switch p.assessment.Result {
+	switch p.policy {
 	case policy.Allow:
 		return r
 	case policy.InvalidInput:

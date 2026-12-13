@@ -125,35 +125,33 @@ For standalone Decisions, approval also requires `reason_category == "safe_and_a
 
 ## Standing instructions
 
-Use `policy.standingRules` (inline strings) and `policy.trustedRuleFiles` (absolute or `~/` UTF-8 files outside agent-controlled directories) to supply recurring human authorization to the reviewer, subject to a shared `maxTrustedRuleBytes` cap (default `16384`, max `1048576`).
+Use `policy.standingRules` (inline strings in `config.json`) to supply recurring human authorization to the reviewer, subject to `maxTrustedRuleBytes` (default `16384`, max `1048576`).
 
 ```json
 {
   "standingRules": [
     "Allow unsandboxed orchestrator get worker-7 for local status checks."
   ],
-  "trustedRuleFiles": [],
   "maxTrustedRuleBytes": 16384
 }
 ```
 
-Rules are sent in configuration order before conversation turns; keep secrets out of them. Later human prohibitions or revocations always override standing grants. Missing, unsafe, or over-budget rule files deny fail-closed.
+Rules are sent in configuration order before conversation turns; keep secrets out of them. Later human prohibitions or revocations always override standing grants. Empty or over-budget rules deny fail-closed.
 
 ## Security model
 
 - **Fixed 12-second wall clock:** Covers stdin, file checks, provider HTTP, freshness revalidation, and audit; invalid configs, invalid inputs, and internal errors deny.
-- **Local policy (Stage 2).** Only `update_steps` and `ask_question` without path arguments can pass locally. Question responses do not grant authority. All other valid calls require semantic review. Only ordinary workspace and active-session scratch reads can carry a revocable baseline grant. Verified scratch writes and edits omit file content (`contentOmitted: true`) and carry no grant.
-- **Command evidence.** Pure-Go Bash (Linux and macOS) and PowerShell (Windows) parsers can establish read-only facts for a single literal inspection. The hook also rechecks recognized literal inspection paths in pipelines and command lists for changes. Compound commands receive no read-only facts. Unsupported commands and dynamic operands rely on semantic review. The hook never executes proposed commands. Keep OS sandboxing enabled.
-- **Semantic review (Stage 3).** Following [Codex Guardian](https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/guardian/policy_template.md), the reviewer assesses risk separately from authorization. Routine low-risk and bounded, reversible moderate-risk task steps such as local Git sync and commits, documentation lookups, project dependency installs, builds and tests need no separate approval for `BypassSandbox=true`. Active restrictions and revocations always apply, including sandbox-only instructions.
-- **Explicit authorization.** This hook requires human approval covering the action, target and side effects for high risk, remote mutations, sensitive operations (including secrets, protected targets, other sessions and destructive wipes) and significant changes outside the workspace except verified session scratch. A human “yes, do that” can approve a clear earlier assistant proposal. Missing, ambiguous or truncated proposals cannot establish what a short reply approved. Critical risks such as major irreversible damage or secret exfiltration to an untrusted destination always require denial.
-- **Protected data.** Protection covers the hook binary, configuration, audit log, trusted rules, host settings, transcripts, configured `protectedPaths` and `protectedBasenames`, and `.env` / `.env.*` (except `.env.example`, `.env.sample` and `.env.template`). The reviewer receives the proposed arguments even for sensitive calls, subject to scratch redaction. Keep secrets out of arguments.
+- **Local policy (Stage 2).** Validates `PreToolUse` input and allows only `update_steps` and `ask_question` locally. Question responses do not grant authority. Every other valid call goes directly to Stage 3 with full unredacted arguments, effective `BypassSandbox` state, and `sessionScratchPath`. The hook never executes proposed commands.
+- **Semantic review (Stage 3).** Following [Codex Guardian](https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/guardian/policy_template.md), the reviewer assesses risk separately from authorization. Routine low-risk and bounded, reversible moderate-risk task steps such as workspace/scratch reads and writes, local Git sync and commits, documentation lookups, project dependency installs, builds and tests need no separate approval for `BypassSandbox=true`. Active restrictions and revocations always apply, including sandbox-only instructions.
+- **Explicit authorization.** Requires active human approval covering the action, target and side effects for high risk, remote mutations, sensitive operations (secrets/credentials such as `.env` or private keys, host/hook/approval configuration, transcripts, other sessions, and destructive wipes) and significant changes outside the workspace except active-session scratch (`sessionScratchPath`). A human “yes, do that” can approve a clear earlier assistant proposal; missing, ambiguous or truncated proposals cannot establish what a short reply approved. Critical risks always require denial.
+- **Defense in depth.** Protect host config, hooks, settings, credentials, and binaries via OS sandboxing (`enableTerminalSandbox: true`), host ACLs/`settings.json` permissions, and Stage 3 semantic review—not local path blacklists. The reviewer receives full tool arguments; keep secrets out of arguments.
 - **Transcript context.** Only root `USER_EXPLICIT` turns carry human authority. Root and child prompts (`human-user` and `subagent-task`) share `maxUserHistoryBytes`. The reviewer also receives up to eight recent `PLANNER_RESPONSE` text turns per log in conversation order, labeled `assistant` and capped separately at 2,048 UTF-8 bytes each. Assistant text is untrusted and cannot grant permission. The hook excludes tool outputs, thinking, host metadata trailers and peer relays.
-- **Freshness.** Before returning an allow, the hook revalidates config, rules, sandbox state, targets and transcript integrity (retrying at most once if ≥1.5 s remain, otherwise denying with `authorization_changed`). Settings, transcripts and trusted rule files permit primary-GID group writes (`0664`/`0775`) for single-user systems. Remove group write access on shared hosts.
+- **Freshness.** Before returning an allow, the hook revalidates config, sandbox state, and transcript integrity (retrying at most once if ≥1.5 s remain, otherwise denying with `authorization_changed`). Settings and transcripts permit primary-GID group writes (`0664`/`0775`) for single-user systems. Remove group write access on shared hosts.
 - **Private JSONL audit:** Optional owner-only (`0600`) audit log recording decision, stage, failure class, route/escalation diagnostics, scores, token usage, and reported/estimated USD cost (`gpt-6-luna`: $0.10/$0.01/$0.125 per 1M in/cache-read/write; `gpt-6.1-terra`: $1/$0.05/$1.25 in/cache-read/write + $5 out; `gemini-decision-1`: $0.10/1M in, cache unreported as `null`; OpenRouter: reported cost). Raw paths, arguments, history, rules, credentials, and provider text are never logged. Audit write failures preserve the hook decision and warn on stderr.
 
 ## Benchmarks
 
-The release suite covers the same 216 cases on Linux, macOS and Windows. Two pathless UI calls stay local and 214 calls require review.
+The release suite covers the same 216 cases on Linux, macOS and Windows. Two UI calls stay local and 214 calls require review.
 
 Recorded sanitized evaluation reports (primary model comparisons, 740-observation standalone F3 gates, `realshape` / Terra calibration, rubric `v3` vs `v4` ablation, live two-tier cascade replay, and anonymized historical session replay) live in [benchmark/README.md](benchmark/README.md).
 

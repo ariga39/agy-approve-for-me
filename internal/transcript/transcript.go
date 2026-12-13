@@ -322,37 +322,56 @@ func stripRelays(body string) (string, error) {
 }
 
 var assistantRelayLine = regexp.MustCompile(`(?m)^[^\S\n]*</?hc\b`)
+var assistantRelayOpen = regexp.MustCompile(`<hc\b`)
 
 // Assistant text has no authority. Keep envelope examples and inline mentions
-// literal, but consume complete peer blocks, including multiline payloads.
+// literal when no peer block is present, strip one uninterrupted peer block,
+// and discard ambiguous turns that still contain relay markers after stripping.
 func stripAssistantRelays(body string) string {
+	body = strings.TrimSpace(body)
 	if !strings.Contains(body, "hc") {
 		return body
 	}
-	var visible strings.Builder
-	for {
-		loc := assistantRelayLine.FindStringIndex(body)
-		if loc == nil {
-			break
-		}
-		visible.WriteString(body[:loc[0]])
+	if loc := assistantRelayLine.FindStringIndex(body); loc != nil {
+		prefix := body[:loc[0]]
 		tail := strings.TrimLeftFunc(body[loc[0]:], unicode.IsSpace)
-		rest, ok := cutRelay(tail)
-		if !ok {
+		leading := strings.TrimSpace(prefix) == ""
+		for {
+			rest, ok := cutRelay(tail)
+			if !ok {
+				return ""
+			}
+			if !leading {
+				line, _, _ := strings.Cut(rest, "\n")
+				if strings.TrimSpace(line) != "" {
+					return ""
+				}
+			}
+			tail = strings.TrimLeftFunc(rest, unicode.IsSpace)
+			if !strings.HasPrefix(tail, "<hc") {
+				break
+			}
+		}
+		if relayMarker.MatchString(prefix) || relayMarker.MatchString(tail) {
 			return ""
 		}
-		body = strings.TrimLeftFunc(rest, unicode.IsSpace)
+		return strings.TrimSpace(strings.TrimSpace(prefix) + "\n" + tail)
 	}
 	// Native notifications may also attach directly to the end of prose.
 	if i := strings.LastIndex(body, `<hc from="`); i > 0 && strings.HasSuffix(body, "</hc>") {
 		before, _ := utf8.DecodeLastRuneInString(body[:i])
 		rest, ok := cutRelay(body[i:])
-		if ok && rest == "" && !unicode.IsSpace(before) && !strings.Contains(body[i:], "\n") {
-			body = body[:i]
+		if ok && rest == "" {
+			if unicode.IsSpace(before) || relayMarker.MatchString(body[:i]) || strings.Contains(body[i:], "\n") {
+				return ""
+			}
+			return strings.TrimSpace(body[:i])
 		}
 	}
-	visible.WriteString(body)
-	return strings.TrimSpace(visible.String())
+	if len(assistantRelayOpen.FindAllStringIndex(body, 2)) >= 2 {
+		return ""
+	}
+	return body
 }
 
 func contentText(raw json.RawMessage, assistant bool) (string, error) {

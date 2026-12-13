@@ -8,22 +8,8 @@
     "timeoutMs": 10000
   },
   "policy": {
-    "sanctionedRemotes": [
-      "github.com/my-org/",
-      "registry.npmjs.org"
-    ],
-    "protectedPaths": [
-      "~/.config/agy-approve-for-me",
-      "~/.gemini/config/hooks.json",
-      "~/.gemini/antigravity-cli/settings.json",
-      "~/.ssh",
-      "~/.aws",
-      "~/.gnupg"
-    ],
-    "protectedBasenames": [],
     "peerRelayPatterns": [],
     "standingRules": [],
-    "trustedRuleFiles": [],
     "maxTrustedRuleBytes": 16384,
     "maxUserHistoryBytes": 131072
   },

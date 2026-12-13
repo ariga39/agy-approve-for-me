@@ -150,7 +150,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 		if end := apiDeadline(next); end.Before(ioDeadline) {
 			ioDeadline = end
 		}
-		if !plan.SameTarget(fresh) || !plan.HistoryPreserved(fresh) || !o.canRetry(time.Until(ioDeadline)) {
+		if !plan.HistoryPreserved(fresh) || !o.canRetry(time.Until(ioDeadline)) {
 			r = changed(r)
 			break
 		}

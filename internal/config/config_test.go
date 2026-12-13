@@ -3,7 +3,6 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -59,7 +58,7 @@ func TestHostConfig(t *testing.T) {
 	checkModes(t, home, dir, path, must, reject)
 }
 
-func TestTrustedRules(t *testing.T) {
+func TestStandingRules(t *testing.T) {
 	home := testhost.Home(t)
 	must := func(e error) {
 		t.Helper()
@@ -68,9 +67,6 @@ func TestTrustedRules(t *testing.T) {
 		}
 	}
 	must(os.MkdirAll(filepath.Join(home, Dir), 0700))
-	file := filepath.Join(home, "rules")
-	must(os.WriteFile(file, []byte("紺"), 0600))
-	must(os.Symlink(file, home+"/link"))
 	load := func(fields string, valid bool) Policy {
 		t.Helper()
 		body := `{"api":{"baseUrl":"https://example.org","apiKey":"test","timeoutMs":1000},"policy":{"maxUserHistoryBytes":10,` + fields + `}}`
@@ -81,27 +77,24 @@ func TestTrustedRules(t *testing.T) {
 		}
 		return c.Policy
 	}
-	const rules = `"standingRules":["ab"],"trustedRuleFiles":["~/rules"]`
-	if p := load(rules, true); p.MaxTrustedRuleBytes != 16384 || len(p.RuleTexts) != 1 || p.RuleTexts[0] != "紺" {
+	const rules = `"standingRules":["ab","紺"]`
+	if p := load(rules, true); p.MaxTrustedRuleBytes != 16384 || len(p.StandingRules) != 2 || p.StandingRules[1] != "紺" {
 		t.Fatal("missing rule or default")
 	}
 	load(rules+`,"maxTrustedRuleBytes":5`, true)
 	for _, limit := range []string{"null", "4", "0", "-1", "1048577"} {
 		load(rules+`,"maxTrustedRuleBytes":`+limit, false)
 	}
-	for _, bad := range []string{`"standingRules":["  "]`, `"standingRules":["ab"],"maxTrustedRuleBytes":1`, `"trustedRuleFiles":["relative"]`, `"trustedRuleFiles":["~/missing"]`, `"trustedRuleFiles":["~/link"]`, `"trustedRuleFiles":["~/"]`} {
+	for _, bad := range []string{
+		`"standingRules":["  "]`,
+		`"standingRules":["ab"],"maxTrustedRuleBytes":1`,
+		`"trustedRuleFiles":["~/rules"]`,
+		`"protectedPaths":["~/.ssh"]`,
+		`"protectedBasenames":["*.pem"]`,
+		`"sanctionedRemotes":["github.com/my-org/"]`,
+	} {
 		load(bad, false)
 	}
-	if runtime.GOOS != "windows" {
-		must(os.Chmod(file, 0664))
-		load(rules, true)
-	}
-	must(testhost.Share(file, true))
-	load(rules, false)
-	must(testhost.Share(file, false))
-	load(rules, true)
-	must(os.WriteFile(file, []byte{0xff}, 0600))
-	load(rules, false)
 }
 
 func TestProbabilityModes(t *testing.T) {
