@@ -16,6 +16,7 @@ import (
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/hook"
+	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
 	"github.com/ariga39/agy-approve-for-me/internal/testhost"
 )
 
@@ -71,6 +72,26 @@ func startServer(home, path string, idle time.Duration) <-chan error {
 	done := make(chan error, 1)
 	go func() { done <- serve(home, path, idle) }()
 	return done
+}
+
+func TestInspectionBudget(t *testing.T) {
+	home, input := fixture(t)
+	path, err := os.Executable()
+	must(t, err)
+	cfg := fmt.Sprintf(`{"api":{"baseUrl":"https://example.invalid","apiKey":"fixture","provider":"openai-responses","model":"fixture","timeoutMs":29000},"inspection":{"enabled":true,"allowedRoots":[%q],"hookBudgetMs":30000},"policy":{"maxUserHistoryBytes":100}}`, home)
+	must(t, os.WriteFile(filepath.Join(home, config.Dir, "config.json"), []byte(cfg), 0600))
+	done := startServer(home, path, 500*time.Millisecond)
+	start := time.Now()
+	r := hook.RunConfigured(start, func() string { return home }, func(end time.Time, dir string) reviewer.Result {
+		if end.Sub(start) != 30*time.Second {
+			t.Error("wrong hook deadline")
+		}
+		return call(start, end, dir, strings.NewReader(input), func(string) error { return nil })
+	})
+	if r.Decision() != "allow" {
+		t.Fatal(r)
+	}
+	wait(t, done)
 }
 
 func TestStartConcurrentIdle(t *testing.T) {

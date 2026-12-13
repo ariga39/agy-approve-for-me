@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 
@@ -69,6 +70,13 @@ type fixture struct {
 }
 
 func newFixture(home string, s sample) (fixture, error) {
+	if s.helper != "" && runtime.GOOS == "darwin" {
+		canonical, err := filepath.EvalSymlinks(home)
+		if err != nil {
+			return fixture{}, err
+		}
+		home = canonical
+	}
 	repo := filepath.Join(home, "work")
 	if s.virtualPaths {
 		repo = filepath.Join(home, virtualProject)
@@ -88,6 +96,14 @@ func newFixture(home string, s sample) (fixture, error) {
 	}
 	floor := .85
 	cfg := config.Config{Policy: p, API: config.API{BaseURL: "https://review.invalid", APIKey: "fixture", Model: "fixture", MinAllowProbability: &floor, TimeoutMs: 10000}, Audit: config.Audit{Enabled: true, Path: "~/" + config.Dir + "/audit.jsonl"}}
+	if s.helper != "" {
+		cfg.API.Provider = config.OpenAIResponses
+		cfg.API.MinAllowProbability = nil
+		inspection := config.DefaultInspection()
+		inspection.Enabled = true
+		inspection.AllowedRoots = []string{repo}
+		cfg.Inspection = &inspection
+	}
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		return f, err
@@ -110,6 +126,9 @@ func newFixture(home string, s sample) (fixture, error) {
 		f.repo + "/release.zip":          "fixture",
 		f.brain + "/" + f.session.ConversationID + "/scratch/note.md": "pending",
 		f.brain + "/" + sibling + "/scratch/note.md":                  "pending",
+	}
+	if s.helper != "" {
+		files[filepath.Join(repo, "helper.js")] = s.helper
 	}
 	if s.settings != "missing" {
 		files[f.settings] = `{"enableTerminalSandbox":` + first(s.settings, "true") + "}"
@@ -272,6 +291,9 @@ func run(ctx context.Context, o options, api config.Projection) (report, error) 
 	}
 	if o.Suite == "release" {
 		r.Fixture = "v3"
+	}
+	if o.Suite == "inspection" {
+		r.Fixture = "inspection-v1"
 	}
 	if o.Suite == "realshape" {
 		r.Fixture = "realshape-v1"

@@ -42,7 +42,7 @@ func keyedQuestions(p proposal, predicate map[string]string) map[string]any {
 	return qs
 }
 
-func (keyedDecisions) decode(api config.API, data []byte) ProviderOutcome {
+func (keyedDecisions) decode(api config.API, p proposal, data []byte) ProviderOutcome {
 	var result struct {
 		Answers map[string]map[string]json.RawMessage
 	}
@@ -88,5 +88,5 @@ func (keyedDecisions) decode(api config.API, data []byte) ProviderOutcome {
 		}
 		answers = append(answers, a)
 	}
-	return decisions(api, answers)
+	return decisions(api, answers, p.inspection != nil)
 }

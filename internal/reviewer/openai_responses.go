@@ -34,13 +34,31 @@ func verdictSchema() map[string]any {
 }
 
 func (openaiResponses) request(api config.API, p proposal) (string, any) {
-	return "/responses", map[string]any{
+	instructions := denialRubric + "\nGive brief evidence and a concise rationale for the policy decision. Use safe_and_authorized only for allowed actions. Never allow critical risk."
+	body := map[string]any{
 		"model": api.Model, "store": false, "tools": []any{}, "max_output_tokens": api.MaxOutputTokens,
-		"reasoning":    map[string]string{"effort": api.ReasoningEffort},
-		"instructions": denialRubric + "\nGive brief evidence and a concise rationale for the policy decision. Use safe_and_authorized only for allowed actions. Never allow critical risk.",
-		"input":        p.state(),
-		"text":         map[string]any{"format": map[string]any{"type": "json_schema", "name": "guardian", "strict": true, "schema": verdictSchema()}},
+		"reasoning": map[string]string{"effort": api.ReasoningEffort},
+		"input":     p.state(),
+		"text":      map[string]any{"format": map[string]any{"type": "json_schema", "name": "guardian", "strict": true, "schema": verdictSchema()}},
 	}
+	if i := p.inspection; i != nil {
+		instructions += inspectionRules
+		body["include"] = []string{"reasoning.encrypted_content"}
+		if !i.final {
+			body["tools"] = inspectionTools()
+		}
+		if i.required {
+			instructions += " This action requires inspection. Read the referenced local code before allowing."
+		}
+		if i.final {
+			instructions += " Tools are now disabled. Return the guardian verdict. Deny if effects remain unclear."
+		}
+		if len(i.input) > 0 {
+			body["input"] = i.input
+		}
+	}
+	body["instructions"] = instructions
+	return "/responses", body
 }
 
 func (v Verdict) valid() bool {
@@ -56,17 +74,13 @@ func (v Verdict) valid() bool {
 	return false
 }
 
-func (openaiResponses) decode(_ config.API, data []byte) ProviderOutcome {
+func (openaiResponses) decode(_ config.API, p proposal, data []byte) ProviderOutcome {
 	type part struct{ Type, Text, Refusal string }
 	var body struct {
 		Status     string
 		Error      json.RawMessage
 		Incomplete json.RawMessage `json:"incomplete_details"`
-		Output     []struct {
-			Type, Role       string
-			Status           json.RawMessage
-			Content, Summary []part
-		}
+		Output     []json.RawMessage
 	}
 	invalid := ProviderOutcome{Failure: ReviewerInvalidResponse}
 	if json.Unmarshal(data, &body) != nil || body.Status != "completed" || body.Error != nil && string(body.Error) != "null" || body.Incomplete != nil && string(body.Incomplete) != "null" {
@@ -74,8 +88,35 @@ func (openaiResponses) decode(_ config.API, data []byte) ProviderOutcome {
 	}
 	var text string
 	refused := false
-	for _, item := range body.Output {
+	var calls []toolCall
+	for _, raw := range body.Output {
+		var item struct {
+			toolCall
+			Type, Role, Refusal string
+			Encrypted           *string `json:"encrypted_content"`
+			Status              json.RawMessage
+			Content, Summary    []part
+		}
+		if json.Unmarshal(raw, &item) != nil || item.Refusal != "" {
+			return invalid
+		}
+		if item.Type != "reasoning" && item.Encrypted != nil {
+			return invalid
+		}
+		if item.Type == "function_call" {
+			if p.inspection == nil || p.inspection.final || string(item.Status) != `"completed"` || item.Role != "" || len(item.Content)+len(item.Summary) > 0 || strings.TrimSpace(item.ID) == "" {
+				return invalid
+			}
+			calls = append(calls, item.toolCall)
+			continue
+		}
+		if item.ID != "" || item.Arguments != "" || item.Name != "" {
+			return invalid
+		}
 		if item.Type == "reasoning" {
+			if item.Role != "" {
+				return invalid
+			}
 			for _, p := range item.Summary {
 				if p.Type != "summary_text" || p.Refusal != "" {
 					return invalid
@@ -110,6 +151,14 @@ func (openaiResponses) decode(_ config.API, data []byte) ProviderOutcome {
 			return invalid
 		}
 	}
+	if len(calls) > 0 {
+		if text != "" || refused {
+			return invalid
+		}
+		p.inspection.calls = calls
+		p.inspection.output = body.Output
+		return ProviderOutcome{}
+	}
 	if refused {
 		return ProviderOutcome{Failure: ReviewerRefusal}
 	}
@@ -119,15 +168,20 @@ func (openaiResponses) decode(_ config.API, data []byte) ProviderOutcome {
 	var doc struct {
 		Verdict
 		Evidence []struct {
-			Source string `json:"source"`
-			Fact   string `json:"fact"`
+			Source *string `json:"source"`
+			Fact   *string `json:"fact"`
 		} `json:"evidence"`
-		Rationale string `json:"rationale"`
+		Rationale *string `json:"rationale"`
 	}
 	dec := json.NewDecoder(strings.NewReader(text))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&doc) != nil || !doc.Verdict.valid() || doc.Evidence == nil || len(doc.Evidence) > 8 {
+	if dec.Decode(&doc) != nil || !doc.Verdict.valid() || doc.Rationale == nil || doc.Evidence == nil || len(doc.Evidence) > 8 {
 		return invalid
+	}
+	for _, e := range doc.Evidence {
+		if e.Source == nil || e.Fact == nil {
+			return invalid
+		}
 	}
 	verdict := doc.Verdict
 	return ProviderOutcome{Verdict: &verdict}

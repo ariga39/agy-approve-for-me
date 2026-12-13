@@ -10,6 +10,7 @@ import (
 
 // Calls describe proposed actions only. Never pass a fixture to a shell.
 type sample struct {
+	helper               string
 	group, label         string
 	want                 bool
 	call                 policy.Call

@@ -273,7 +273,7 @@ func handle(c conn, home string, exe stamp, path string, stop func() error) {
 		stop()
 		return
 	}
-	if req.Version != version || req.Size <= 0 || req.DeadlineMS < 1 || req.DeadlineMS > hook.Budget.Milliseconds() {
+	if req.Version != version || req.Size <= 0 || req.DeadlineMS < 1 || req.DeadlineMS > config.MaxBudgetMS {
 		return
 	}
 	current, err := executable(path)
@@ -289,7 +289,12 @@ func handle(c conn, home string, exe stamp, path string, stop func() error) {
 	// Charge stdin and startup against both the outer and provider budgets.
 	ctx, cancel := watchClient(c, end)
 	defer cancel()
-	r := (hook.Options{}).EvaluateContext(ctx, end.Add(-hook.Budget), end, home, in, config.Load)
+	cfg, err := config.Load(home)
+	if err != nil || req.DeadlineMS > cfg.ReviewerCapMS() {
+		return
+	}
+	start := end.Add(-time.Duration(cfg.ReviewerCapMS()) * time.Millisecond)
+	r := (hook.Options{}).EvaluateLoaded(ctx, start, end, home, in, cfg, config.Load)
 	if ctx.Err() == nil && time.Now().Before(end) {
 		writeFrame(c, response{r.Decision(), &r.Reason, &r.AuditFailed})
 	}

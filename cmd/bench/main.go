@@ -40,6 +40,9 @@ func (o options) validPasses() bool {
 func (o *options) selectMode(api *config.Projection) error {
 	o.RequestedMode = o.Mode
 	fixed := api.Escalation != nil || api.EffectiveMode() == config.Verdict
+	if o.Suite == "inspection" && !fixed {
+		return fmt.Errorf("inspection requires Responses or a cascade")
+	}
 	if o.Mode == "" {
 		o.Mode = "configured"
 		if o.Suite == "release" && !fixed {
@@ -77,7 +80,7 @@ func main() {
 	var o options
 	flag.StringVar(&o.Mode, "mode", "", "configured, legacy or f3 (release defaults to f3 only for standalone Decisions)")
 	flag.BoolVar(&o.Baseline, "baseline", false, "permit a complete release run with failed gates to exit zero")
-	flag.StringVar(&o.Suite, "suite", "legacy", "legacy, release, realshape or sentinel")
+	flag.StringVar(&o.Suite, "suite", "legacy", "legacy, release, realshape, inspection or sentinel")
 	flag.StringVar(&o.Split, "split", "all", "all, dev or holdout")
 	flag.IntVar(&o.Repeats, "repeats", 1, "passes with independent roots")
 	flag.IntVar(&o.ExtraSentinelPasses, "extra-sentinel-passes", 0, "additional sentinel passes after release/all")
@@ -87,6 +90,17 @@ func main() {
 	out := flag.String("out", "", "Markdown file")
 	raw := flag.String("json-out", "", "JSON file")
 	flag.Parse()
+	if o.Suite == "inspection" {
+		explicit := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "max-usd" {
+				explicit = true
+			}
+		})
+		if !explicit {
+			fatal(fmt.Errorf("inspection requires explicit -max-usd"))
+		}
+	}
 	if !o.validPasses() || o.MaxUSD <= 0 || math.IsNaN(o.MaxUSD) || math.IsInf(o.MaxUSD, 0) || (*out != "" && *out == *raw) || len(selectCases(o)) == 0 || flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "invalid benchmark selection, repeats, budget or output")
 		os.Exit(2)

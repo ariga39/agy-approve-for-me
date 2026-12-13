@@ -24,17 +24,18 @@ func main() {
 		return u.HomeDir
 	}
 	switch {
-	case len(os.Args) == 1:
-		warn(hook.RunUntil(start.Add(hook.Budget), func(end time.Time) reviewer.Result {
-			return daemon.Call(start, end, home(), os.Stdin)
+	case len(os.Args) == 1 || len(os.Args) == 2 && os.Args[1] == "--no-daemon":
+		warn(hook.RunConfigured(start, home, func(end time.Time, dir string) reviewer.Result {
+			if len(os.Args) == 2 {
+				return hook.EvaluateInput(start, end, os.Stdin, config.Load, func() string { return dir })
+			}
+			return daemon.Call(start, end, dir, os.Stdin)
 		}), os.Stderr)
 	case len(os.Args) == 2 && os.Args[1] == "--daemon":
 		if err := daemon.Serve(home()); err != nil && !errors.Is(err, daemon.ErrAlreadyRunning) {
 			fmt.Fprintln(os.Stderr, "Unable to start approval daemon.")
 			os.Exit(1)
 		}
-	case len(os.Args) == 2 && os.Args[1] == "--no-daemon":
-		run(start, hook.Budget, home, os.Stderr)
 	default:
 		fmt.Println(`{"decision":"deny","reason":"Invalid hook options."}`)
 	}

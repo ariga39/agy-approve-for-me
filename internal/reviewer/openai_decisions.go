@@ -29,27 +29,30 @@ func ValidCategory(category string) bool {
 	return slices.ContainsFunc(categories, func(c choice) bool { return c.Value == category })
 }
 
-func (openaiDecisions) decode(api config.API, data []byte) ProviderOutcome {
+func (openaiDecisions) decode(api config.API, p proposal, data []byte) ProviderOutcome {
 	var result struct{ Answers []answer }
 	if json.Unmarshal(data, &result) != nil {
 		return ProviderOutcome{Failure: ReviewerInvalidResponse}
 	}
-	return decisions(api, result.Answers)
+	return decisions(api, result.Answers, p.inspection != nil)
 }
 
-func decisions(api config.API, answers []answer) ProviderOutcome {
+func decisions(api config.API, answers []answer, inspect bool) ProviderOutcome {
 	predicate := "allow_tool_call"
 	if api.EffectiveMode() == config.DenyCap {
 		predicate = "should_deny_tool_call"
 	}
 	expected := map[string]string{predicate: "predicate", "violates_user_restriction": "predicate", "risk_level": "score", "reason_category": "choice"}
+	if inspect {
+		expected["needs_inspection"] = "predicate"
+	}
 	if len(answers) != len(expected) {
 		return ProviderOutcome{Failure: ReviewerInvalidResponse}
 	}
 	// Consume each expected name exactly once, even for refusals. An abstention
 	// is valid only if the rest of the envelope is also well formed.
 	refused := false
-	var probability, violation, risk *float64
+	var probability, violation, risk, needs *float64
 	var category string
 
 	for _, a := range answers {
@@ -75,6 +78,8 @@ func decisions(api config.API, answers []answer) ProviderOutcome {
 			}
 			if a.Name == predicate {
 				probability = a.Probability
+			} else if a.Name == "needs_inspection" {
+				needs = a.Probability
 			} else {
 				violation = a.Probability
 			}
@@ -93,7 +98,7 @@ func decisions(api config.API, answers []answer) ProviderOutcome {
 	if refused {
 		return ProviderOutcome{Failure: ReviewerRefusal}
 	}
-	scores := &Scores{Allow: *probability, Violation: *violation, Risk: *risk, Category: category}
+	scores := &Scores{NeedsInspection: needs, Allow: *probability, Violation: *violation, Risk: *risk, Category: category}
 	if api.EffectiveMode() == config.DenyCap {
 		scores.Deny = probability
 		scores.Allow = 1 - *probability
