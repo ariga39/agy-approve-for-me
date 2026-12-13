@@ -34,7 +34,7 @@ func TestWindowsPaths(t *testing.T) {
 		t.Helper()
 		raw, _ := json.Marshal(path)
 		in.ToolCall = Call{Name: "read_file", Args: map[string]json.RawMessage{"Path": raw}}
-		got := Check(home+"\\", filepath.Join(alias, "hook.exe"), c, in)
+		got := Check(home+"\\", c, in)
 		if got.Result != result || got.Grant != grant {
 			t.Errorf("%q: %+v", path, got)
 		}
@@ -68,7 +68,7 @@ func TestWindowsCommandPolicy(t *testing.T) {
 		t.Helper()
 		raw, _ := json.Marshal(line)
 		in.ToolCall = Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw}}
-		got := Check(home, filepath.Join(home, "bin/gate"), c, in)
+		got := Check(home, c, in)
 		if got.Result != want || got.LiteralInspection != literal || got.Grant != NoGrant {
 			lang := powershell.Language()
 			tree, err := gotreesitter.NewParser(lang).Parse([]byte(line))
@@ -152,7 +152,7 @@ func TestWindowsCommandLimits(t *testing.T) {
 	} {
 		raw, _ := json.Marshal(line)
 		in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw}}}
-		got := Check(home, home+"/gate", config.Config{}, in)
+		got := Check(home, config.Config{}, in)
 		if got.Result != Review || got.LiteralInspection {
 			t.Errorf("incorrect evidence for invalid or over-budget command of length %d", len(line))
 		}
@@ -173,13 +173,13 @@ func TestWindowsInspectionAtWorkspaceRoot(t *testing.T) {
 	} {
 		raw, _ := json.Marshal(line)
 		in.ToolCall = Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw}}
-		got := Check(home, home+"/gate", c, in)
+		got := Check(home, c, in)
 		if got.Result != Review || !got.LiteralInspection || got.TargetScope != scope || got.Grant != NoGrant {
 			t.Errorf("%q: %+v", line, got)
 		}
 	}
 	in.ToolCall = Call{Name: "read_file", Args: map[string]json.RawMessage{"Path": json.RawMessage(`"."`)}}
-	if got := Check(home, home+"/gate", c, in); got.Result != Review || got.Grant != NoGrant {
+	if got := Check(home, c, in); got.Result != Review || got.Grant != NoGrant {
 		t.Errorf("workspace root read: %+v", got)
 	}
 }
@@ -189,18 +189,18 @@ func TestWindowsInspectionMetadata(t *testing.T) {
 	args := map[string]json.RawMessage{"CommandLine": json.RawMessage(`"cat a"`)}
 	in.ToolCall = Call{Name: "run_command", Args: args}
 	c := config.Config{API: config.API{Mode: config.Verdict}}
-	if got := Check(home, home+"/gate", c, in); !got.LiteralInspection || got.TargetScope != "workspace" {
+	if got := Check(home, c, in); !got.LiteralInspection || got.TargetScope != "workspace" {
 		t.Fatal(got)
 	}
 	for key, value := range map[string]string{"IsDaemon": "true", "Unknown": "false", "toolSummary": "1", "WaitMsBeforeAsync": "null"} {
 		args[key] = json.RawMessage(value)
-		if got := Check(home, home+"/gate", c, in); got.LiteralInspection {
+		if got := Check(home, c, in); got.LiteralInspection {
 			t.Error(key)
 		}
 		delete(args, key)
 	}
 	c.API.Mode = config.AllowFloor
-	if Check(home, home+"/gate", c, in).LiteralInspection {
+	if Check(home, c, in).LiteralInspection {
 		t.Fatal("unexpected legacy inspection fact")
 	}
 }

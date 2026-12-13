@@ -263,8 +263,8 @@ func (p Plan) HistoryPreserved(next Plan) bool {
 	return true
 }
 
-func Prepare(home, exe string, c config.Config, in policy.Input) Plan {
-	p := Plan{assessment: policy.Check(home, exe, c, in), files: slices.Clone(c.Files)}
+func Prepare(home string, c config.Config, in policy.Input) Plan {
+	p := Plan{assessment: policy.Check(home, c, in), files: slices.Clone(c.Files)}
 	p.Result = p.prepare(home, c, in)
 	return p
 }

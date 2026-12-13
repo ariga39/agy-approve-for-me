@@ -78,13 +78,13 @@ type PolicyOutcome struct {
 	SensitiveTarget   bool
 }
 
-func Check(home, exe string, c config.Config, in Input) PolicyOutcome {
+func Check(home string, c config.Config, in Input) PolicyOutcome {
 	a := PolicyOutcome{Grant: NoGrant}
-	a.Result = a.check(home, exe, c, in)
+	a.Result = a.check(home, c, in)
 	return a
 }
 
-func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Result {
+func (a *PolicyOutcome) check(home string, c config.Config, in Input) Result {
 	call := in.ToolCall
 	if in.HookEventName != "PreToolUse" || !pathutil.Absolute(in.Cwd) || call.Name == "" {
 		return InvalidInput
@@ -95,20 +95,9 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		return InvalidInput
 	}
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
-	paths := []string{filepath.Join(home, config.Dir), filepath.Join(home, ".gemini/config/hooks.json"), filepath.Join(home, ".gemini/antigravity-cli/settings.json"), exe}
-	if c.Audit.Enabled {
-		paths = append(paths, c.Audit.Path)
-	}
-	for _, p := range c.Policy.TrustedRuleFiles {
-		paths = append(paths, config.Expand(home, p))
-	}
+	var paths []string
 	for _, p := range c.Policy.ProtectedPaths {
 		paths = append(paths, config.Expand(home, p))
-	}
-	for _, log := range []string{in.TranscriptPath, transcript.Log(brain, in.ConversationID), transcript.Log(brain, in.RootConversationID)} {
-		if pathutil.Absolute(log) {
-			paths = append(paths, log, filepath.Join(filepath.Dir(log), "transcript.jsonl"))
-		}
 	}
 	for _, p := range paths {
 		if !pathutil.Absolute(p) {

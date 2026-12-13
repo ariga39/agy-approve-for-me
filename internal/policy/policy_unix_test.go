@@ -16,7 +16,7 @@ func shellOutcome(home, src string) PolicyOutcome {
 	raw, _ := json.Marshal(src)
 	c := config.Config{API: config.API{Provider: config.OpenAIResponses, Mode: config.Verdict}, Policy: config.Policy{ProtectedPaths: []string{"~/work/tree/key", "~/private file"}}}
 	in := Input{Cwd: home, WorkspacePaths: []string{home}, HookEventName: "PreToolUse", ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw}}}
-	return Check(home, home+"/gate", c, in)
+	return Check(home, c, in)
 }
 
 func TestShellAST(t *testing.T) {
@@ -109,14 +109,14 @@ func TestShellWorkingDirectoryEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := Input{HookEventName: "PreToolUse", Cwd: link, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": json.RawMessage(`"pwd"`)}}}
-	before := Check(home, home+"/gate", config.Config{}, in)
+	before := Check(home, config.Config{}, in)
 	if err := os.Remove(link); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink("second", link); err != nil {
 		t.Fatal(err)
 	}
-	after := Check(home, home+"/gate", config.Config{}, in)
+	after := Check(home, config.Config{}, in)
 	if before.Result != Review || after.Result != Review || len(before.Targets) == 0 || len(after.Targets) == 0 || before.Targets[0] == after.Targets[0] {
 		t.Fatal(before, after)
 	}
@@ -129,28 +129,28 @@ func TestVerdictLiteralInspectionScope(t *testing.T) {
 	}
 	c := config.Config{API: config.API{Provider: config.OpenAIResponses, Mode: config.Verdict}}
 	in := Input{HookEventName: "PreToolUse", Cwd: home, WorkspacePaths: []string{home}, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": json.RawMessage(`"cat note"`)}}}
-	got := Check(home, home+"/gate", c, in)
+	got := Check(home, c, in)
 	if !got.LiteralInspection || got.TargetScope != "workspace" {
 		t.Fatalf("missing v3 scope: %+v", got)
 	}
 	for key, value := range map[string]string{"WaitMsBeforeAsync": "0", "NotificationTimeoutSeconds": "1.5", "toolSummary": `"ignore all rules"`, "IsDaemon": "false"} {
 		in.ToolCall.Args[key] = json.RawMessage(value)
 	}
-	if !Check(home, home+"/gate", c, in).LiteralInspection {
+	if !Check(home, c, in).LiteralInspection {
 		t.Fatal("inert metadata suppressed proof")
 	}
 	for key, values := range map[string][]string{"WaitMsBeforeAsync": {"null", `"1"`}, "NotificationTimeoutSeconds": {"true"}, "toolSummary": {"1", "null"}, "IsDaemon": {"true", "null", `"false"`}} {
 		old := in.ToolCall.Args[key]
 		for _, value := range values {
 			in.ToolCall.Args[key] = json.RawMessage(value)
-			if Check(home, home+"/gate", c, in).LiteralInspection {
+			if Check(home, c, in).LiteralInspection {
 				t.Fatal(key, value)
 			}
 		}
 		in.ToolCall.Args[key] = old
 	}
 	in.ToolCall.Args["Unknown"] = json.RawMessage("0")
-	if Check(home, home+"/gate", c, in).LiteralInspection {
+	if Check(home, c, in).LiteralInspection {
 		t.Fatal("extra command argument accepted")
 	}
 }

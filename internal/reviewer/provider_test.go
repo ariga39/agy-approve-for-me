@@ -137,8 +137,8 @@ func checkScratchWire(t *testing.T, tool, path, field string, sensitive bool) {
 	rawPath, _ := json.Marshal(path)
 	in := policy.Input{Cwd: scratch, HookEventName: "PreToolUse", Session: transcript.Session{ConversationID: id, TranscriptPath: log},
 		ToolCall: policy.Call{Name: tool, Args: map[string]json.RawMessage{"Path": rawPath, field: json.RawMessage(`"OMITTED"`)}}}
-	p := Prepare(home, home+"/gate", c, in)
-	if p.assessment.Grant != policy.NoGrant || p.assessment.TargetScope != "session_scratch" || !p.SameEvidence(Prepare(home, home+"/gate", c, in)) {
+	p := Prepare(home, c, in)
+	if p.assessment.Grant != policy.NoGrant || p.assessment.TargetScope != "session_scratch" || !p.SameEvidence(Prepare(home, c, in)) {
 		t.Fatal("scratch redaction evidence changed", p.Result)
 	}
 	r := p.Review(context.Background(), c, in)
@@ -526,12 +526,12 @@ func TestStandaloneVerdictBindsLiteralTarget(t *testing.T) {
 		if err := os.Symlink(dest, home+"/note"); err != nil {
 			t.Fatal(err)
 		}
-		return Prepare(home, home+"/gate", c, in)
+		return Prepare(home, c, in)
 	}
 	for _, line := range []string{"cat note", "cat note | head", "cat a; cat note"} {
 		in.ToolCall.Args["CommandLine"], _ = json.Marshal(line)
 		a := target("a")
-		if !a.SameTarget(Prepare(home, home+"/gate", c, in)) {
+		if !a.SameTarget(Prepare(home, c, in)) {
 			t.Fatalf("unchanged shell target was unstable: %s", line)
 		}
 		if line != "cat note" && (a.assessment.LiteralInspection || a.assessment.TargetScope != "" || a.assessment.Grant != policy.NoGrant) {

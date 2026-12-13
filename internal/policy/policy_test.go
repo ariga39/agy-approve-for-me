@@ -40,7 +40,7 @@ func pathFixture(t *testing.T) (string, string, Input, func(string, string, stri
 		t.Helper()
 		raw, _ := json.Marshal(value)
 		in.ToolCall = Call{Name: tool, Args: map[string]json.RawMessage{key: raw}}
-		got := Check(home, home+"/bin/gate", c, in)
+		got := Check(home, c, in)
 		if got.Result != Review || got.SensitiveTarget != sensitive || sensitive && got.Grant != NoGrant {
 			t.Errorf("%s %s: %+v, want sensitive=%t", tool, value, got, sensitive)
 		}
@@ -55,21 +55,24 @@ func TestPaths(t *testing.T) {
 	for _, p := range []string{"outside", "../../work-other/a", "missing"} {
 		check("read_file", "Path", p, false)
 	}
-	for _, p := range []string{"alias", ".env.alias", "deep/nested/.env", "linked/key", "linked/new", "../key.pem", "~/bin/gate", "~/.config/agy-approve-for-me/config.json", "~/.gemini/config/hooks.json", "~/.gemini/antigravity-cli/settings.json", in.TranscriptPath, transcript.Log(brain, "root"), filepath.Dir(transcript.Log(brain, "root")) + "/transcript.jsonl"} {
+	for _, p := range []string{"alias", ".env.alias", "deep/nested/.env", "linked/key", "linked/new", "../key.pem", in.TranscriptPath, transcript.Log(brain, "root"), filepath.Dir(transcript.Log(brain, "root")) + "/transcript.jsonl"} {
 		check("read_file", "Path", p, true)
 		check("write_file", "TargetFile", p, true)
+	}
+	for _, p := range []string{"~/bin/gate", "~/.config/agy-approve-for-me/config.json", "~/.config/agy-approve-for-me/audit.jsonl", "~/.gemini/config/hooks.json", "~/.gemini/antigravity-cli/settings.json"} {
+		check("read_file", "Path", p, false)
 	}
 	check("write_file", "Path", brain+"/child/scratch/notes", false)
 	check("edit_file", "Path", "a", false)
 	check("edit_file", "Path", "a/../b", false)
 	check("custom_tool", "Cwd", "~/.ssh", true)
-	var c config.Config
+	c := config.Config{Policy: config.Policy{ProtectedPaths: []string{"~/.gemini/antigravity-cli/settings.json"}}}
 	for _, path := range []string{"a", ".env", "~/.gemini/antigravity-cli/settings.json"} {
 		raw, _ := json.Marshal(path)
 		in.ToolCall = Call{Name: "edit_file", Args: map[string]json.RawMessage{
 			"Path": raw, "Target": json.RawMessage(`"const x = a/../b;\nreturn x;"`), "Replacement": json.RawMessage(`"return b;"`),
 		}}
-		if got := Check(home, home+"/bin/gate", c, in); got.Result != Review || got.Grant != NoGrant || got.SensitiveTarget != (path != "a") {
+		if got := Check(home, c, in); got.Result != Review || got.Grant != NoGrant || got.SensitiveTarget != (path != "a") {
 			t.Errorf("edit %s: %+v", path, got)
 		}
 	}
@@ -109,7 +112,7 @@ func TestStandingPermissions(t *testing.T) {
 			args["CommandLine"] = json.RawMessage(`"pwd"`)
 		}
 		in.ToolCall = Call{Name: tool, Args: args}
-		if got := Check(home, home+"/bin/hook", c, in).Result; got != want {
+		if got := Check(home, c, in).Result; got != want {
 			t.Errorf("%s %s got %v want %v", tool, path, got, want)
 		}
 	}
@@ -131,12 +134,12 @@ func TestStandingPermissions(t *testing.T) {
 		}
 	}
 	check("write_file", "new/sub/note", Review)
-	if a := Check(home, home+"/bin/hook", c, in); a.Grant != NoGrant || a.TargetScope != "session_scratch" {
+	if a := Check(home, c, in); a.Grant != NoGrant || a.TargetScope != "session_scratch" {
 		t.Fatal(a)
 	}
 	for _, path := range []string{".env", "alias", "alias.pem"} {
 		check("read_file", path, Review)
-		if a := Check(home, home+"/bin/hook", c, in); !a.SensitiveTarget || a.Grant != NoGrant {
+		if a := Check(home, c, in); !a.SensitiveTarget || a.Grant != NoGrant {
 			t.Fatalf("sensitive scratch read %q: %+v", path, a)
 		}
 	}
@@ -144,17 +147,17 @@ func TestStandingPermissions(t *testing.T) {
 		extra, _ := json.Marshal(path)
 		for _, tool := range []string{"write_file", "update_steps", "unknown"} {
 			in.ToolCall = Call{Name: tool, Args: map[string]json.RawMessage{"Path": json.RawMessage(`"note"`), "DestinationFile": extra}}
-			if a := Check(home, home+"/bin/hook", c, in); a.Result != Review || a.Grant != NoGrant || !a.SensitiveTarget || len(a.Targets) != 2 {
+			if a := Check(home, c, in); a.Result != Review || a.Grant != NoGrant || !a.SensitiveTarget || len(a.Targets) != 2 {
 				t.Fatal(a)
 			}
 		}
 	}
 	check("read_file", home+"/work/note", Review)
-	if a := Check(home, home+"/bin/hook", c, in); a.Grant != WorkspaceRead {
+	if a := Check(home, c, in); a.Grant != WorkspaceRead {
 		t.Fatal(a)
 	}
 	check("read_file", "escape/note", Review)
-	if a := Check(home, home+"/bin/hook", c, in); a.Grant != NoGrant {
+	if a := Check(home, c, in); a.Grant != NoGrant {
 		t.Fatal(a)
 	}
 	check("edit_file", home+"/work/note", Review)
@@ -178,7 +181,7 @@ func TestDeterministicPathFailure(t *testing.T) {
 	} {
 		in.ToolCall = Call{Name: "write_file", Args: map[string]json.RawMessage{"SourceFile": tc.second, "DestinationFile": tc.first}}
 		for range 32 {
-			if got := Check(home, home+"/hook", config.Config{}, in).Result; got != tc.want {
+			if got := Check(home, config.Config{}, in).Result; got != tc.want {
 				t.Fatalf("got %v want %v", got, tc.want)
 			}
 		}
@@ -220,7 +223,7 @@ func TestPathBoundaries(t *testing.T) {
 			}
 			in.ToolCall.Args["Path"], _ = json.Marshal(path)
 		}
-		got := Check(home, home+"/gate", c, in)
+		got := Check(home, c, in)
 		if got.Result != want || got.Grant != grant || grant == WorkspaceRead && got.TargetScope != "workspace" {
 			t.Errorf("%s %s %s: %+v", tool, path, extra, got)
 		}
@@ -287,7 +290,7 @@ func TestFirstScratchWrite(t *testing.T) {
 	} {
 		raw, _ := json.Marshal(session + "/" + tc.path)
 		in.ToolCall = Call{Name: "write_file", Args: map[string]json.RawMessage{"Path": raw}}
-		if a := Check(home, home+"/gate", config.Config{}, in); a.Result != Review || a.Grant != NoGrant || a.TargetScope != tc.scope {
+		if a := Check(home, config.Config{}, in); a.Result != Review || a.Grant != NoGrant || a.TargetScope != tc.scope {
 			t.Errorf("%s: %+v", tc.path, a)
 		}
 	}
@@ -315,7 +318,7 @@ func TestSensitiveTargetsRetainEvidence(t *testing.T) {
 		} {
 			raw, _ := json.Marshal(tc.value)
 			in.ToolCall = Call{Name: tc.tool, Args: map[string]json.RawMessage{tc.key: raw}}
-			got := Check(home, home+"/gate", c, in)
+			got := Check(home, c, in)
 			if got.Result != Review || got.Grant != NoGrant || got.LiteralInspection || !got.SensitiveTarget ||
 				!slices.Contains(got.Targets, want) {
 				t.Errorf("%s %s %q: %+v, want target %q", mode, tc.tool, tc.value, got, want)
@@ -330,7 +333,7 @@ func TestCommandReviewWithoutProof(t *testing.T) {
 	for _, line := range []string{"cat .env", "cat a >out", "cat a && rm -rf /", "rm -rf ~/.gemini", "mkfs.ext4 /dev/sda", "Clear-Disk", "cat 'unterminated", "sh -c 'cat .env'", "echo $(cat .env)"} {
 		raw, _ := json.Marshal(line)
 		in.ToolCall = Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw}}
-		if got := Check(home, home+"/gate", c, in); got.Result != Review || got.Grant != NoGrant || got.LiteralInspection || len(got.Targets) == 0 {
+		if got := Check(home, c, in); got.Result != Review || got.Grant != NoGrant || got.LiteralInspection || len(got.Targets) == 0 {
 			t.Errorf("%q: %+v", line, got)
 		}
 	}

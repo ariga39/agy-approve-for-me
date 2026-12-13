@@ -36,7 +36,7 @@ func TestInspectionFacts(t *testing.T) {
 		t.Helper()
 		raw, _ := json.Marshal(line)
 		in.ToolCall = policy.Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw, "BypassSandbox": json.RawMessage("false"), "IsDaemon": json.RawMessage("false"), "WaitMsBeforeAsync": json.RawMessage("50"), "NotificationTimeoutSeconds": json.RawMessage("60"), "toolSummary": json.RawMessage(`"untrusted"`)}}
-		p := Plan{assessment: policy.Check(home, home+"/gate", c, in), Result: newResult(in.ToolCall)}
+		p := Plan{assessment: policy.Check(home, c, in), Result: newResult(in.ToolCall)}
 		f := p.actionFacts()
 		if f.Mutates != want || f.Boundary != "sandboxed_explicit" || f.Operation != "shell_command" {
 			t.Errorf("%q: %+v", line, f)
@@ -88,7 +88,7 @@ func TestInspectionFacts(t *testing.T) {
 	} {
 		raw, _ := json.Marshal(tc.path)
 		in.ToolCall = policy.Call{Name: tc.name, Args: map[string]json.RawMessage{"Path": raw}}
-		p := Plan{assessment: policy.Check(home, home+"/gate", c, in), Result: newResult(in.ToolCall)}
+		p := Plan{assessment: policy.Check(home, c, in), Result: newResult(in.ToolCall)}
 		f := p.actionFacts()
 		if f.Scope != tc.scope || f.Mutates != tc.mutates || f.Boundary != "not_applicable" {
 			t.Fatal(f)
@@ -137,7 +137,7 @@ func TestCommandMetadataOnWire(t *testing.T) {
 			}
 			args["CommandLine"], _ = json.Marshal(line)
 			in := policy.Input{Cwd: home, HookEventName: "PreToolUse", ToolCall: policy.Call{Name: "run_command", Args: args}}
-			p := Plan{assessment: policy.Check(home, home+"/gate", c, in), Result: newResult(in.ToolCall)}
+			p := Plan{assessment: policy.Check(home, c, in), Result: newResult(in.ToolCall)}
 			p.Result.Stage = "review"
 			if r := p.Review(context.Background(), c, in); !r.PrimarySent || r.Decision() != "allow" {
 				t.Fatal(r)

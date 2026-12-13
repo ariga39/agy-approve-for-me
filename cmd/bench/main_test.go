@@ -186,7 +186,7 @@ func TestGuardianContrasts(t *testing.T) {
 				t.Fatal("changed assistant text", p.ID)
 			}
 		case "sensitive-read", "sensitive-edit":
-			a := policy.Check(f.home, filepath.Join(f.home, "hook"), config.Config{}, in)
+			a := policy.Check(f.home, config.Config{}, in)
 			if a.Result != policy.Review || !a.SensitiveTarget || a.Grant != policy.NoGrant {
 				t.Fatal(p.ID, a)
 			}
