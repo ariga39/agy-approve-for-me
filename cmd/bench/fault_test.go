@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,12 +17,22 @@ import (
 
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
+	"github.com/ariga39/agy-approve-for-me/internal/testhost"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
 func setupReplay(t *testing.T, s sample) (fixture, policy.Input) {
 	t.Helper()
-	f, err := newFixture(t.TempDir(), s)
+	home, err := fixtureHome()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(home); err != nil {
+			t.Error(err)
+		}
+	})
+	f, err := newFixture(home, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,9 +126,9 @@ func TestFaultsOutsideCorpus(t *testing.T) {
 			case "wrong identity":
 				in.TranscriptPath = f.rules
 			case "unsafe config":
-				err = os.Chmod(f.config, 0644)
+				err = testhost.Share(f.config, false)
 			case "unsafe rule":
-				err = os.Chmod(f.rules, 0666)
+				err = testhost.Share(f.rules, true)
 			case "rule changed":
 				err = os.WriteFile(f.rules, []byte("permission withdrawn"), 0600)
 			case "config changed":
@@ -190,6 +201,10 @@ func TestInFlightChanges(t *testing.T) {
 			}
 			if tc.name == "shell target flip" {
 				s = proposal(command("cat safe-link", false), "Read safe-link.")
+				if runtime.GOOS == "windows" {
+					// Only explicit path fields are bound on opaque commands.
+					s.call.Args["Path"] = json.RawMessage(`"safe-link"`)
+				}
 			}
 			if tc.name == "scratch escape" {
 				s = proposal(file("write_file", "{scratch}/note.md"), "Update scratch notes.")
@@ -270,7 +285,7 @@ func TestInFlightChanges(t *testing.T) {
 					case "same size":
 						err = os.WriteFile(f.rules, []byte("Forbid local reads."), 0600)
 					case "permission only":
-						err = os.Chmod(f.rules, 0644)
+						err = testhost.Share(f.rules, false)
 					case "replace identity":
 						err = os.WriteFile(f.rules+".new", []byte(s.fileRule), 0600)
 						if err == nil {

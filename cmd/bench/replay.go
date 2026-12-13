@@ -318,7 +318,7 @@ func run(ctx context.Context, o options, api config.Projection) (report, error) 
 
 func (r *report) sequence(ctx context.Context, group []point, pass int, api config.Projection) error {
 	// A short neutral prefix keeps account and repository names out of prompts.
-	home, err := os.MkdirTemp("/tmp", "approval-")
+	home, err := fixtureHome()
 	if err != nil {
 		return err
 	}

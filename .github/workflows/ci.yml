@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -18,5 +22,29 @@ jobs:
           go-version: stable
           cache: false
       - run: go vet ./...
-      - run: go test -race ./...
-      - run: CGO_ENABLED=0 go build ./cmd/agy-approve-for-me
+      - name: Test with race detection
+        shell: bash
+        run: |
+          cc=$(go env CC)
+          if [[ $(go env CGO_ENABLED) != 1 ]] || ! command -v "$cc" >/dev/null ||
+             [[ "$RUNNER_OS" == Windows && $("$cc" -print-file-name=libsynchronization.a) == libsynchronization.a ]]; then
+            echo "::warning::Race toolchain unavailable"
+            go test -count=1 ./...
+          else
+            go test -race -count=1 ./...
+          fi
+      - run: go build ./cmd/agy-approve-for-me
+        env:
+          CGO_ENABLED: '0'
+      - if: runner.os == 'Windows'
+        run: go build ./cmd/bench
+        env:
+          CGO_ENABLED: '0'
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: windows-binaries
+          if-no-files-found: error
+          path: |
+            agy-approve-for-me.exe
+            bench.exe

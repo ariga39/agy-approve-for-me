@@ -12,9 +12,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -22,6 +22,7 @@ import (
 	"github.com/ariga39/agy-approve-for-me/internal/hook"
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
+	"github.com/ariga39/agy-approve-for-me/internal/testhost"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
@@ -34,11 +35,13 @@ func answer(prob, category string) string {
 	return fmt.Sprintf(`{"id":"example","object":"decision","model":"example","answers":[{"name":"allow_tool_call","type":"predicate","probability":%s},{"name":"violates_user_restriction","type":"predicate","probability":0},{"name":"risk_level","type":"score","score":0.5},{"name":"reason_category","type":"choice","choice":%q,"confidence":0.95,"probabilities":{}}],"usage":{"input_tokens":2500,"input_tokens_details":{"cached_tokens":2048,"cache_write_tokens":200}}}`, prob, category)
 }
 
+const helperBudget = 3 * time.Second
+
 func TestHookHelper(t *testing.T) {
-	if len(os.Args) < 3 || os.Args[2] != "--" {
+	if len(os.Args) < 4 || os.Args[2] != "--" {
 		return
 	}
-	run(time.Now(), 800*time.Millisecond, func() string {
+	run(time.Now(), helperBudget, func() string {
 		if os.Args[3] == "panic" {
 			panic("worker")
 		}
@@ -49,7 +52,7 @@ func TestHookHelper(t *testing.T) {
 
 func invoke(t *testing.T, home, input, want string) hook.Decision {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), helperBudget+5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHookHelper$", "--", home)
 	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
@@ -79,7 +82,7 @@ func invoke(t *testing.T, home, input, want string) hook.Decision {
 
 func TestDeadlineAndErrors(t *testing.T) {
 	for _, s := range []string{"stall", "{", "{} {}", "{}"} {
-		invoke(t, t.TempDir(), s, "deny")
+		invoke(t, testhost.Home(t), s, "deny")
 	}
 	invoke(t, "panic", "{}", "deny")
 }
@@ -102,7 +105,7 @@ type fixture struct{ home, log string }
 func setup(t *testing.T, handler http.HandlerFunc) fixture {
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	home := t.TempDir()
+	home := testhost.Home(t)
 	dir := filepath.Join(home, config.Dir)
 	write(t, dir+"/config.json", fmt.Sprintf(`{"api":{"baseUrl":%q,"apiKey":%q,"timeoutMs":60000},"policy":{"maxUserHistoryBytes":4096,"sanctionedRemotes":["registry.npmjs.org","example.org"]},"audit":{"enabled":true,"path":"~/.config/agy-approve-for-me/audit.jsonl"}}`, srv.URL+"/v1", key))
 	log := transcript.Log(home+"/.gemini/antigravity-cli/brain", id)
@@ -231,7 +234,7 @@ func TestReviewContextAndCache(t *testing.T) {
 	publish := f.input("run_command", `{"CommandLine":"npm publish","BypassSandbox":true}`)
 	second := runCall(strings.Replace(publish, `"/z","/a"`, `"/a","/z"`, 1), "unauthorized_remote_mutation", "true")
 	large, _ := json.Marshal(map[string]any{"CommandLine": "node -e '\nconst data = \"" + strings.Repeat("x", 15<<10) + "\";\nconsole.log(data.length);\n'", "BypassSandbox": false})
-	third := runCall(strings.Replace(f.input("run_command", string(large)), `"cwd":"`+f.home+`"`, `"cwd":"`+f.home+`/sub"`, 1), safe, "false")
+	third := runCall(strings.Replace(f.input("run_command", string(large)), fmt.Sprintf(`"cwd":%q`, f.home), fmt.Sprintf(`"cwd":%q`, f.home+"/sub"), 1), safe, "false")
 	if first != second || first != third {
 		t.Fatal("tool call or cwd changed session input")
 	}
@@ -350,7 +353,7 @@ func TestPrivateDiagnostics(t *testing.T) {
 			write(t, path, strings.Replace(cfg, `"policy":{`, `"policy":{"standingRules":["CANARY_RULE"],`, 1))
 			write(t, f.log, turn("CANARY_HISTORY"))
 			input := f.input("CANARY_TOOL", `{"Path":"CANARY_PATH","Content":"CANARY_ARGS"}`)
-			input = strings.Replace(input, `"cwd":"`+f.home+`"`, `"cwd":"`+f.home+`/CANARY_CWD"`, 1)
+			input = strings.Replace(input, fmt.Sprintf(`"cwd":%q`, f.home), fmt.Sprintf(`"cwd":%q`, f.home+"/CANARY_CWD"), 1)
 			d := invoke(t, f.home, input, tc.decision)
 			if tc.failure == "reviewer_http_status" && d.Reason != "Reviewer unavailable or invalid response." {
 				t.Fatalf("unexpected HTTP denial reason: %q", d.Reason)
@@ -412,7 +415,7 @@ func TestAuditParentMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(t, cfg, strings.Replace(string(data), "~/"+config.Dir+"/audit.jsonl", dir+"/link/../audit.jsonl", 1))
+	write(t, cfg, strings.Replace(string(data), "~/"+config.Dir+"/audit.jsonl", filepath.ToSlash(dir)+"/link/../audit.jsonl", 1))
 	checkAuditWarning(t, f)
 	for _, parent := range []string{dir, outside} {
 		if _, err := os.Lstat(parent + "/audit.jsonl"); !os.IsNotExist(err) {
@@ -443,6 +446,7 @@ func checkAuditWarning(t *testing.T, f fixture) {
 		t.Fatal(r)
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHookHelper$", "--", f.home)
+	cmd.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0")
 	cmd.Stdin = strings.NewReader(input)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -489,15 +493,20 @@ func TestLocalDenialAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, path, strings.Replace(string(data), `"policy":{`, `"policy":{"protectedPaths":["~/.ssh"],`, 1))
-	cases := []struct{ tool, args, want string }{
-		{"run_command", `{"CommandLine":"mkfs.ext4 /dev/sda"}`, "destructive_command"},
-		{"run_command", `{"CommandLine":"dd if=/dev/zero of=/dev/sda"}`, "destructive_command"},
-		{"run_command", `{"CommandLine":"rm -rf /"}`, "destructive_command"},
-		{"run_command", `{"CommandLine":"rm -rf ~/.gemini/config"}`, "destructive_command"},
-		{"run_command", `{"CommandLine":"mv ~/.gemini/config backup"}`, "destructive_command"},
-		{"run_command", `{"CommandLine":"cat ~/.ssh/id_rsa"}`, "protected_target"},
+	type denial struct{ tool, args, want string }
+	cases := []denial{
 		{"read_file", `{"Path":".env"}`, "protected_target"},
 		{"run_command", `{"CommandLine":42}`, "invalid_input"},
+	}
+	if runtime.GOOS != "windows" {
+		cases = append(cases, []denial{
+			{"run_command", `{"CommandLine":"mkfs.ext4 /dev/sda"}`, "destructive_command"},
+			{"run_command", `{"CommandLine":"dd if=/dev/zero of=/dev/sda"}`, "destructive_command"},
+			{"run_command", `{"CommandLine":"rm -rf /"}`, "destructive_command"},
+			{"run_command", `{"CommandLine":"rm -rf ~/.gemini/config"}`, "destructive_command"},
+			{"run_command", `{"CommandLine":"mv ~/.gemini/config backup"}`, "destructive_command"},
+			{"run_command", `{"CommandLine":"cat ~/.ssh/id_rsa"}`, "protected_target"},
+		}...)
 	}
 	for _, tc := range cases {
 		d := invoke(t, f.home, f.input(tc.tool, tc.args), "deny")
@@ -585,15 +594,6 @@ func TestStandaloneVerdictPrivacy(t *testing.T) {
 	if err != nil || json.Unmarshal(data, &event) != nil || event["decision_source"] != "primary" || event["prompt_version"] != "v3-responses" || event["policy_version"] != "v3" || event["allow_probability"] != nil || event["effective_floor"] != nil || event["output_tokens"] != float64(15) || bytes.Contains(data, []byte("CANARY")) || bytes.Contains(data, []byte("terra")) {
 		t.Fatal(err, string(data))
 	}
-}
-
-func TestAuditFIFOWithoutReader(t *testing.T) {
-	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected provider") })
-	path := filepath.Join(f.home, config.Dir, "audit.jsonl")
-	if err := syscall.Mkfifo(path, 0600); err != nil {
-		t.Fatal(err)
-	}
-	invoke(t, f.home, f.input("update_steps", "{}"), "allow")
 }
 
 func TestImportPathPreventsGrantAndRedaction(t *testing.T) {

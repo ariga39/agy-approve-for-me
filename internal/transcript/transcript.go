@@ -10,12 +10,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/evidence"
+	"github.com/ariga39/agy-approve-for-me/internal/pathutil"
 	"github.com/ariga39/agy-approve-for-me/internal/strictjson"
 )
 
@@ -42,61 +42,54 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 	return ReadEvidence(home, s, p, nil)
 }
 
+func trustError(err error) error {
+	if os.IsNotExist(err) {
+		return ErrInvalid
+	}
+	return ErrUntrusted
+}
+
 func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) ([]Turn, error) {
-	if !ValidID(s.ConversationID) || s.RootConversationID != "" && !ValidID(s.RootConversationID) || !filepath.IsAbs(s.TranscriptPath) || filepath.Clean(s.TranscriptPath) != s.TranscriptPath {
+	if !ValidID(s.ConversationID) || s.RootConversationID != "" && !ValidID(s.RootConversationID) || !pathutil.Absolute(s.TranscriptPath) || !pathutil.Equal(filepath.Clean(s.TranscriptPath), s.TranscriptPath) {
 		return nil, ErrUntrusted
 	}
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
-	canonical, e := filepath.EvalSymlinks(brain)
+	canonical, e := evidence.BrainPath(brain)
 	if e != nil {
-		return nil, ErrInvalid
+		return nil, trustError(e)
 	}
-	info, e := os.Stat(canonical)
-	if e != nil || !info.IsDir() || !evidence.Trusted(info) {
-		return nil, ErrUntrusted
+	if _, e := evidence.Stat(canonical, evidence.Directory); e != nil {
+		return nil, trustError(e)
 	}
 	// Resolve only the prefix. Session directories and the leaf cannot redirect.
 	prefix := s.TranscriptPath
 	for range 4 {
 		prefix = filepath.Dir(prefix)
 	}
-	root, e := filepath.EvalSymlinks(prefix)
-	if e != nil || root != canonical || s.TranscriptPath != Log(prefix, s.ConversationID) {
+	root, e := evidence.BrainPath(prefix)
+	if e != nil || !pathutil.Equal(root, canonical) || !pathutil.Equal(s.TranscriptPath, Log(prefix, s.ConversationID)) {
 		return nil, ErrUntrusted
 	}
-	child := s.RootConversationID != "" && s.RootConversationID != s.ConversationID
+	child := s.RootConversationID != "" && !pathutil.Equal(s.RootConversationID, s.ConversationID)
 	var turns []Turn
 	left := p.MaxUserHistoryBytes
 	read := func(id, role string) error {
 		path := Log(canonical, id)
-		for dir := filepath.Dir(path); dir != canonical; dir = filepath.Dir(dir) {
-			d, err := os.Lstat(dir)
-			if err != nil {
-				return ErrInvalid
-			}
-			if !d.IsDir() || !evidence.Trusted(d) {
-				return ErrUntrusted
+		for dir := filepath.Dir(path); !pathutil.Equal(dir, canonical); dir = filepath.Dir(dir) {
+			if _, err := evidence.Stat(dir, evidence.Directory); err != nil {
+				return trustError(err)
 			}
 		}
-		leaf := path
-		if id == s.ConversationID {
-			leaf = s.TranscriptPath
-		}
-		supplied, err := os.Lstat(leaf)
+		f, before, err := evidence.Open(path, evidence.Regular)
 		if err != nil {
-			return ErrInvalid
-		}
-		if !supplied.Mode().IsRegular() || !evidence.Trusted(supplied) {
-			return ErrUntrusted
-		}
-		f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-		if e != nil {
-			return ErrInvalid
+			return trustError(err)
 		}
 		defer f.Close()
-		before, err := f.Stat()
-		if err != nil || !before.Mode().IsRegular() || !os.SameFile(supplied, before) || !evidence.Trusted(before) {
-			return ErrUntrusted
+		if id == s.ConversationID && !pathutil.Equal(path, s.TranscriptPath) {
+			supplied, err := evidence.Stat(s.TranscriptPath, evidence.Regular)
+			if err != nil || !os.SameFile(supplied, before) {
+				return ErrUntrusted
+			}
 		}
 		reader := bufio.NewReader(f)
 		var consumed int64
@@ -122,8 +115,8 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) 
 				}
 			}
 			if e == io.EOF {
-				file, err := os.Lstat(path)
-				if !records || err != nil || !os.SameFile(before, file) || !evidence.Trusted(file) {
+				file, err := evidence.Stat(path, evidence.Regular)
+				if !records || err != nil || !os.SameFile(before, file) {
 					return ErrInvalid
 				}
 				// Growth is normal. Consume any additional records before

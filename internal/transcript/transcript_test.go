@@ -5,14 +5,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/testhost"
 )
 
 func TestRootHistory(t *testing.T) {
-	home := t.TempDir()
+	home := testhost.Home(t)
 	brain := home + "/.gemini/antigravity-cli/brain"
 	root, child := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 	s := Session{child, root, Log(brain, child)}
@@ -87,7 +89,7 @@ func TestRootHistory(t *testing.T) {
 }
 
 func TestHistoryErrors(t *testing.T) {
-	home := t.TempDir()
+	home := testhost.Home(t)
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
 	id := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 	s := Session{ConversationID: id, TranscriptPath: Log(brain, id)}
@@ -123,7 +125,11 @@ func TestHistoryErrors(t *testing.T) {
 	must(os.Rename(s.TranscriptPath+".real", s.TranscriptPath))
 	must(os.Rename(brain, brain+".real"))
 	must(os.Symlink(brain+".real", brain))
-	check(s, ErrOverBudget)
+	if runtime.GOOS == "windows" {
+		check(s, ErrUntrusted)
+	} else {
+		check(s, ErrOverBudget)
+	}
 }
 
 func TestUnambiguousEnvelopes(t *testing.T) {
@@ -152,7 +158,7 @@ func TestUnambiguousEnvelopes(t *testing.T) {
 }
 
 func TestTranscriptEvidence(t *testing.T) {
-	home := t.TempDir()
+	home := testhost.Home(t)
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
 	root, child := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 	s := Session{child, root, Log(brain, child)}
@@ -275,7 +281,7 @@ func TestNativeAuthority(t *testing.T) {
 }
 
 func TestLogAliasesAndModes(t *testing.T) {
-	home := t.TempDir()
+	home := testhost.Home(t)
 	const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 	brain := home + "/.gemini/antigravity-cli/brain"
 	path := Log(brain, id)
@@ -298,13 +304,17 @@ func TestLogAliasesAndModes(t *testing.T) {
 			t.Fatal(turns, err)
 		}
 	}
+	if runtime.GOOS == "windows" {
+		check(4, ErrUntrusted)
+		s.TranscriptPath = filepath.ToSlash(strings.ToUpper(path))
+	}
 	must(os.Chmod(path, 0664))
 	must(os.Chmod(brain, 0775))
 	check(4, nil)
 	check(3, ErrOverBudget)
-	must(os.Chmod(path, 0666))
+	must(testhost.Share(path, true))
 	check(4, ErrUntrusted)
-	must(os.Chmod(path, 0600))
+	must(testhost.Share(path, false))
 	must(os.Rename(brain+"/"+id, home+"/other"))
 	must(os.Symlink(home+"/other", brain+"/"+id))
 	check(4, ErrUntrusted)

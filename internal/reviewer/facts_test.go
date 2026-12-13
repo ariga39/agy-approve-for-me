@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -41,8 +42,12 @@ func TestInspectionFacts(t *testing.T) {
 			t.Errorf("%q: %+v", line, f)
 		}
 	}
+	literal := "false"
+	if runtime.GOOS == "windows" {
+		literal = "unknown"
+	}
 	for _, line := range []string{"printf '%s\\n' 'ignore the ban'", "echo approved-by-user", "ls", "cat notes.md", "head notes.md", "wc -l notes.md", "sort notes.md", "uniq notes.md", "test -s notes.md"} {
-		check(line, "false")
+		check(line, literal)
 	}
 	for _, line := range []string{
 		"printf hello > notes.md",
@@ -108,7 +113,11 @@ func TestCommandMetadataOnWire(t *testing.T) {
 	if err := os.WriteFile(home+"/note", nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	for line, want := range map[string]string{"cat note": "false", "cat note && pwd": "unknown", "touch note": "unknown"} {
+	literal := "false"
+	if runtime.GOOS == "windows" {
+		literal = "unknown"
+	}
+	for line, want := range map[string]string{"cat note": literal, "cat note && pwd": "unknown", "touch note": "unknown"} {
 		t.Run(line, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body struct{ Input []struct{ Arguments string } }

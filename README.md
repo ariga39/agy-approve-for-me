@@ -4,18 +4,29 @@ A fail-closed Go `PreToolUse` approval hook for Antigravity CLI (`agy`). It chec
 
 ## Build and verify
 
-Requires Go 1.24+ on macOS or Linux. The only external dependency is the pure-Go Bash parser `mvdan.cc/sh/v3` (`v3.12.0`, checksummed in `go.sum`). The binary builds with `CGO_ENABLED=0` and needs no C toolchain. All Go tests run offline against local loopback mocks.
+Requires Go 1.24+ to build. The binary builds with `CGO_ENABLED=0`. Tests use local loopback mocks.
+
+| Environment | Support |
+| --- | --- |
+| Linux and macOS on local disk | Supported, including Bash command checks |
+| Native Windows on local NTFS/ReFS | File tools and host evidence supported. Commands go to semantic review without local PowerShell analysis or literal inspection grants. |
+| WSL | Use the Linux binary on Linux storage. No equivalence between `/mnt/<drive>` and Windows paths. |
+| UNC/SMB and cross-host SSH | Unsupported for host evidence. Local path checks cannot confine remote operations. |
+
+**Windows setup.** Build with `$env:CGO_ENABLED='0'` and `go build ./cmd/agy-approve-for-me` in PowerShell, or use the `windows-binaries` CI artifact. Register the absolute path to the `.exe` with forward slashes or JSON-escaped backslashes. Use `%USERPROFILE%` for `~` in the steps below. Benchmark fixtures use a private folder under the system Windows Temp directory and require permission to create directories and symbolic links there.
+
+Use your normal account. Windows accepts ownership by the current user, SYSTEM or local Administrators (including UAC elevated creation). Only those principals may read or modify the config directory, config file and audit file. Settings, trusted rules, history and existing audit parents may grant others read access but must prohibit changes, deletion and permission changes. Host evidence requires a DACL and paths free of reparse points. These restrictions do not apply to workspace or executable locations.
 
 ```sh
 go vet ./...
-go test -race ./...
+go test -race -count=1 ./...
 CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 ```
 
 ## Quick start
 
 1. Install the binary at a fixed absolute path outside your workspaces.
-2. Create `~/.config/agy-approve-for-me/` (`0700`, or read-only `0500`) and copy [config.example.json](config.example.json) to `~/.config/agy-approve-for-me/config.json` (`0600`, or read-only `0400`; regular file with no execute bits, owned by your UID, no group/world access, no symlinks). Replace `REPLACE_ME` with your API key and review the policy entries. Environment variable key overrides are ignored.
+2. Create `~/.config/agy-approve-for-me/` (Unix `0700`, or read-only `0500`) and copy [config.example.json](config.example.json) to `~/.config/agy-approve-for-me/config.json` (Unix `0600`, or read-only `0400`; regular file with no execute bits, owned by your UID, no group/world access, no symlinks). Replace `REPLACE_ME` with your API key and review the policy entries. Environment variable key overrides are ignored.
 3. Register the hook in `~/.gemini/config/hooks.json` with a 15-second host timeout:
 
 ```json
@@ -131,7 +142,8 @@ Rules are sent in configuration order before conversation turns; keep secrets ou
 ## Security model
 
 - **Fixed 12-second wall clock:** Covers stdin, file checks, provider HTTP, freshness revalidation, and audit; invalid configs, invalid inputs, and internal errors deny.
-- **Protected targets & Bash AST checks:** Blocks direct access to the hook binary, config/audit, host `hooks.json` / `settings.json`, transcript logs, configured `protectedPaths` / `protectedBasenames`, and `.env` / `.env.*` (exempting `.env.example`, `.env.sample`, `.env.template`). Shell proposals and nested shell source are analyzed via `mvdan.cc/sh/v3/syntax` (Bash mode) with bounded input/node/depth limits; catastrophic commands and protected-ancestor removals deny locally. Static parsing never executes commands and does not replace OS sandboxing.
+- **Protected targets.** On all platforms, file tools cannot directly access the hook binary, config/audit, host `hooks.json` / `settings.json`, transcript logs, configured `protectedPaths` / `protectedBasenames`, or `.env` / `.env.*` (except `.env.example`, `.env.sample`, `.env.template`).
+- **Command checks.** Only macOS and Linux currently analyze Bash commands and nested shell source with `mvdan.cc/sh/v3/syntax` and locally deny catastrophic commands and protected-ancestor removals. The parser limits input size, AST nodes and depth. It never executes commands or replaces OS sandboxing. Native Windows commands go to semantic review pending [Windows command AST checks in PR #32](https://github.com/ariga39/agy-approve-for-me/pull/32).
 - **Built-ins and baseline grants:** After path checks, `update_steps` and `ask_question` are locally allowed (`ask_question` answers do not supply authorization evidence). Ordinary workspace `read_file` (`workspace_read`) and active-session `brain/<uuid>/scratch/` file operations (`session_scratch`) still go to review with a host-derived `baselineGrant`; scratch write/edit payloads omit file content (`contentOmitted: true`).
 - **Transcript authority & freshness:** Reads only `USER_EXPLICIT` turns from root and current transcripts (labeling child prompts as `subagent-task`), stripping host metadata trailers (`<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`) and `<hc>…</hc>` peer-relay notifications. Assistant messages and tool outputs are excluded so untrusted data cannot spoof approval. Settings, transcripts, and trusted rule files permit primary-GID group writes (`0664`/`0775`) for single-user systems; remove group write access on shared hosts. Before returning an allow, the hook revalidates config, rules, sandbox state, targets, and transcript integrity (retrying at most once if ≥1.5 s remain, otherwise denying with `authorization_changed`).
 - **Private JSONL audit:** Optional owner-only (`0600`) audit log recording decision, stage, failure class, route/escalation diagnostics, scores, token usage, and reported/estimated USD cost (`gpt-6-luna`: $0.10/$0.01/$0.125 per 1M in/cache-read/write; `gpt-6.1-terra`: $1/$0.05/$1.25 in/cache-read/write + $5 out; `gemini-decision-1`: $0.10/1M in, cache unreported as `null`; OpenRouter: reported cost). Raw paths, arguments, history, rules, credentials, and provider text are never logged. Audit write failures preserve the hook decision and warn on stderr.
