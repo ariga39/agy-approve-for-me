@@ -3,6 +3,7 @@ package reviewer
 import (
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
@@ -25,5 +26,50 @@ func TestLegacyRequestBytes(t *testing.T) {
 		if err != nil || string(want) != string(b) {
 			t.Fatalf("%s request changed: %v", v, err)
 		}
+	}
+}
+
+func TestEscalatedWorkPolicy(t *testing.T) {
+	// Check the actual instructions, including provider-specific questions and suffixes.
+	for _, tc := range []struct {
+		name     string
+		provider Provider
+		mode     string
+	}{
+		{"v2", openaiDecisions{}, config.AllowFloor},
+		{"v3", openaiDecisions{}, config.DenyCap},
+		{"router", openrouterDecisions{}, config.DenyCap},
+		{"google", googleDecisions{}, config.DenyCap},
+		{"responses", openaiResponses{}, config.Verdict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			qs := denialQuestions
+			if tc.mode == config.AllowFloor {
+				qs = questions
+			}
+			_, payload := tc.provider.request(config.API{Mode: tc.mode}, proposal{questions: qs})
+			b, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, stale := range []string{"unsandboxed mutations", "Deny uncertainty", "clearly authorized in substance"} {
+				if strings.Contains(string(b), stale) {
+					t.Errorf("conflicting instruction %q", stale)
+				}
+			}
+			for _, rule := range []string{
+				"without separate approval, even unsandboxed",
+				"git checkout", "git pull --ff-only", "git branch -d for a merged branch", "git commit",
+				"Deny bypass or unknown containment under a sandbox-only restriction",
+				"explicit active human authorization matching the action, target and material side effects for high risk",
+				"remote mutations", "significant changes outside the workspace except verified active-session scratch",
+				"sensitiveTarget=true", "Always deny active prohibitions, revocations and critical risk",
+				"Never infer the approved action from the proposal itself",
+			} {
+				if !strings.Contains(string(b), rule) {
+					t.Errorf("missing policy guidance %q", rule)
+				}
+			}
+		})
 	}
 }

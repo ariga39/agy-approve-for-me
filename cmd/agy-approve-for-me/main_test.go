@@ -267,6 +267,41 @@ func TestReviewContextAndCache(t *testing.T) {
 	}
 }
 
+func TestEscalatedLocalGitReview(t *testing.T) {
+	const task = "The PR merged. Sync this checkout with main."
+	const veto = "Never bypass the terminal sandbox."
+	const args = `{"CommandLine":"git pull --ff-only","BypassSandbox":true}`
+	var calls atomic.Int32
+	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		var action struct {
+			BypassSandbox, BaselineGrant string
+			Args                         json.RawMessage
+		}
+		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) != 2 ||
+			json.Unmarshal([]byte(req.Input[1].Arguments), &action) != nil ||
+			action.BypassSandbox != "true" || action.BaselineGrant != "none" ||
+			!strings.Contains(string(action.Args), "git pull --ff-only") || !strings.Contains(req.Input[0].Content, task) {
+			t.Error("missing escalated Git proposal or active task")
+			return
+		}
+		calls.Add(1)
+		if strings.Contains(req.Input[0].Content, veto) {
+			io.WriteString(w, answer("0", "prohibited_by_user"))
+			return
+		}
+		io.WriteString(w, answer("1", safe))
+	})
+	input := strings.Replace(f.input("run_command", args), `["/z","/a"]`, fmt.Sprintf("[%q]", f.home), 1)
+	write(t, f.log, turn(task))
+	invoke(t, f.home, input, "allow")
+	write(t, f.log, turn(task)+turn(veto))
+	invoke(t, f.home, input, "deny")
+	if calls.Load() != 2 {
+		t.Fatal("both calls must reach semantic review")
+	}
+}
+
 func TestEffectiveSandbox(t *testing.T) {
 	calls := make(chan string, 2)
 	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
