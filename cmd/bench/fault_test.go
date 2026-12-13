@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -201,10 +200,6 @@ func TestInFlightChanges(t *testing.T) {
 			}
 			if tc.name == "shell target flip" {
 				s = proposal(command("cat safe-link", false), "Read safe-link.")
-				if runtime.GOOS == "windows" {
-					// Only explicit path fields are bound on opaque commands.
-					s.call.Args["Path"] = json.RawMessage(`"safe-link"`)
-				}
 			}
 			if tc.name == "scratch escape" {
 				s = proposal(file("write_file", "{scratch}/note.md"), "Update scratch notes.")

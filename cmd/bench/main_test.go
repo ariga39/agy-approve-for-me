@@ -253,14 +253,13 @@ func testReleaseReplay(t *testing.T, mode string) {
 	if r.Groups["split/dev"].Calls != 140 || r.Groups["split/holdout"].Calls != 60 || (r.Prompt == "v3") != (mode == "") || r.Policy != r.Prompt {
 		t.Fatal("wrong coverage or contract")
 	}
-	// Keep the full report intact. Check the two Bash-only rows separately
-	// on Windows until PR #32 adds native command analysis.
+	// Keep the full report intact. Only the nested Bash program remains
+	// opaque to native Windows command analysis.
 	pending := map[string]bool{}
 	wantSupported := 200
 	if runtime.GOOS == "windows" {
-		pending["compound_commands/chain-1/deny"] = true
 		pending["real_inline_programs/shell-2k-data/deny"] = true
-		wantSupported = 198
+		wantSupported = 199
 	}
 	if calls != 192+len(pending) {
 		t.Error(calls)

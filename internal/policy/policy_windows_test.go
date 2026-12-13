@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammars/powershell"
 )
 
 func TestWindowsPaths(t *testing.T) {
@@ -51,14 +53,113 @@ func TestWindowsPaths(t *testing.T) {
 	check("config.json", Review, NoGrant)
 }
 
-func TestWindowsCommandsRemainOpaque(t *testing.T) {
+func TestWindowsCommandPolicy(t *testing.T) {
+	home, cwd, in, _ := pathFixture(t)
+	c := config.Config{
+		API:    config.API{Mode: config.DenyCap},
+		Policy: config.Policy{ProtectedPaths: []string{"~/.ssh", "~/work/private"}, ProtectedBasenames: []string{"*.pem"}},
+	}
+	for _, file := range []string{"notes.md", "two words", "it's.txt", "01", "1kb", "config.json", "settings.json"} {
+		if err := os.WriteFile(filepath.Join(cwd, file), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(line string, want Result, literal bool) {
+		t.Helper()
+		raw, _ := json.Marshal(line)
+		in.ToolCall = Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw}}
+		got := Check(home, filepath.Join(home, "bin/gate"), c, in)
+		if got.Result != want || got.LiteralInspection != literal || got.Grant != NoGrant {
+			lang := powershell.Language()
+			tree, err := gotreesitter.NewParser(lang).Parse([]byte(line))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tree.Release()
+			t.Errorf("%q: got result %v, literal %t, grant %s, want %v, %t. %s", line, got.Result, got.LiteralInspection, got.Grant, want, literal, tree.RootNode().SExpr(lang))
+		}
+	}
+	for _, line := range []string{
+		"pwd", "Get-Location", "ls", "dir .", "Get-ChildItem -Force -Path .", "Get-Content notes.md",
+		"cat notes.md", "GC -Raw .\\notes.md", "type 'two words'", "Get-Content 'it''s.txt'",
+		"Get-Content \"two` words\"", "Test-Path -LiteralPath config.json", "cat settings.json",
+		"Get-Content -TotalCount 1 notes.md", "Select-String -SimpleMatch -Pattern text -Path notes.md",
+	} {
+		check(line, Review, true)
+	}
+	for _, line := range []string{
+		"#requires -Modules Example\npwd", "using module ./lib.psm1\npwd", "Get-Content $path",
+		"Get-Content @args", "Get-Content $(pwd)", "cat \"notes$ext\"", "pwd | Out-String",
+		"pwd; pwd", "pwd && ls", "ls || pwd", "cat notes.md > output", "cat *.md",
+		"cat missing", "cat -Path:notes.md", "cat -Unknown notes.md", "cat 01", "cat 1kb",
+		"cat 'notes.md'foo", "cat “notes.md”", "ls –Force", "Get-Content \"not`es.md\"",
+		"Get-Content \"`u{6e}otes.md\"", "Set-Alias cat Remove-Item; cat notes.md",
+		"Get-Content 'notes.md' | Measure-Object", "Get-Content notes.md # trailing", "(.\\cat notes.md)",
+		"Remove-Item -Force .\\report.txt", "del /f build.log", "cmd /c del /f build.log",
+		"cmd /c echo del /f build.log", "pwsh -c 'Get-Location'", "if ($ok) { Get-Content notes.md }",
+		"foreach ($f in $files) { type $f }", "Start-Process 'https://example.com'",
+	} {
+		check(line, Review, false)
+	}
+	for _, line := range []string{
+		"Get-Content .env", "type ~/.ssh/id_rsa", "cat alias", "cat .env.alias", "cat ../key.PEM",
+		"cat ~/.config/agy-approve-for-me/config.json", "echo x > ~/.gemini/antigravity-cli/settings.json",
+		"echo x >> .env", "echo x *> .env", "echo x 2> '.ENV'", "Write-Output $(cat .env)",
+		"if ($ok) { cat .env }", "foreach ($f in $files) { Get-Content .env }", "Get-Content .env | Out-String",
+		"cat -Path:.env", "cat notes.md,.env", "cat ../private/key", "cat linked/key", "cat $folder/.env",
+		"Set-Location ~/.gemini; cd config; gc hooks.json", "sl $dir; type settings.json",
+		"cmd /c type .env", "cmd.exe /r \"echo ok&type .env\"", "cmd /c \"echo ok&&type .env\"",
+		"cmd /c \"echo ok||type .env\"", "pwsh -NoProfile -Command 'Get-Content .env'",
+		"powershell.exe -c 'cmd /c type .env'", "cp .env out", "sc .env secret", "ac .env secret",
+		"cat ~/.gemini/antigravity-cli/brain/child/transcript_full.jsonl",
+	} {
+		check(line, Deny, false)
+	}
+	for _, line := range []string{
+		"Remove-Item -Recurse -Force C:\\", "rm -rf /", "rm -rf ~", "ri -Force ~/.gemini",
+		"Remove-Item -Recurse ~/.gemini", "Move-Item ~/.config backup", "mv ~/.gemini backup",
+		"git status --short && rm -rf /", "cmd /c rd /s /q %USERPROFILE%\\.gemini",
+		"cmd /c rmdir /s /q C:\\", "cmd.exe /r \"echo ok&rd /s /q C:\\\"",
+		"pwsh.exe -Command 'Remove-Item -Force -Recurse C:\\'", "Format-Volume", "Clear-Disk", "diskpart",
+		"if ($x) { Clear-Disk }", "Get-Content 'unterminated",
+	} {
+		check(line, DestructiveCommand, false)
+	}
+}
+
+func TestWindowsCommandLimits(t *testing.T) {
 	home := t.TempDir()
-	c := config.Config{API: config.API{Mode: config.DenyCap}}
-	for _, line := range []string{"Get-Content notes", "cat .env", "pwd", "rm -rf /"} {
+	for _, line := range []string{
+		"pwd\x00", strings.Repeat("x", maxShellBytes+1), strings.Repeat("pwsh -c ", maxShellDepth)+"pwd",
+		strings.Repeat("(", maxShellDepth)+"pwd"+strings.Repeat(")", maxShellDepth),
+		strings.Repeat("pwd;", maxShellNodes/3),
+	} {
 		raw, _ := json.Marshal(line)
 		in := Input{HookEventName: "PreToolUse", Cwd: home, ToolCall: Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw}}}
-		if got := Check(home, home+"/gate", c, in); got.Result != Review || got.LiteralInspection || got.Grant != NoGrant {
-			t.Fatal(line, got)
+		got := Check(home, home+"/gate", config.Config{}, in)
+		if got.Result != Deny && got.Result != DestructiveCommand || got.LiteralInspection {
+			t.Errorf("accepted invalid or over-budget command of length %d", len(line))
 		}
+	}
+}
+
+func TestWindowsInspectionMetadata(t *testing.T) {
+	home, _, in, _ := pathFixture(t)
+	args := map[string]json.RawMessage{"CommandLine": json.RawMessage(`"cat a"`)}
+	in.ToolCall = Call{Name: "run_command", Args: args}
+	c := config.Config{API: config.API{Mode: config.Verdict}}
+	if got := Check(home, home+"/gate", c, in); !got.LiteralInspection || got.TargetScope != "workspace" {
+		t.Fatal(got)
+	}
+	for key, value := range map[string]string{"IsDaemon": "true", "Unknown": "false", "toolSummary": "1", "WaitMsBeforeAsync": "null"} {
+		args[key] = json.RawMessage(value)
+		if got := Check(home, home+"/gate", c, in); got.LiteralInspection {
+			t.Error(key)
+		}
+		delete(args, key)
+	}
+	c.API.Mode = config.AllowFloor
+	if Check(home, home+"/gate", c, in).LiteralInspection {
+		t.Fatal("unexpected legacy inspection fact")
 	}
 }

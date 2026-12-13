@@ -3,7 +3,6 @@
 package policy
 
 import (
-	"encoding/json"
 	"regexp"
 	"strings"
 
@@ -70,20 +69,4 @@ func inspectionOperands(line string, file *syntax.File) ([]string, bool) {
 		}
 	}
 	return args, len(args) > 0
-}
-
-func inspectionField(key string, raw json.RawMessage) bool {
-	switch key {
-	case "CommandLine", "BypassSandbox":
-		return true
-	case "WaitMsBeforeAsync", "NotificationTimeoutSeconds":
-		var n *float64
-		return json.Unmarshal(raw, &n) == nil && n != nil
-	case "toolSummary":
-		var s *string
-		return json.Unmarshal(raw, &s) == nil && s != nil
-	case "IsDaemon":
-		return string(raw) == "false"
-	}
-	return false
 }

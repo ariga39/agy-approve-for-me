@@ -11,7 +11,7 @@ This document defines the active conventions and engineering principles for `agy
 ## Pragmatic Engineering & Simplicity
 
 - **Prefer simple, maintainable solutions over defensive bloat.** Avoid speculative threat-model machinery (such as hand-rolled `unsafe` OS ACL engines, exotic filesystem edge-case matrices, or elaborate cross-host certification harnesses) when OS sandboxing and Stage 3 semantic review already cover the risk.
-- **Prefer standard or community-maintained parsers** over handwritten syntax scanners (for example, `mvdan.cc/sh/v3/syntax` for Bash). Do not chase PowerShell, `cmd.exe`, WSL, or SSH syntax variants with Stage 1 regexes.
+- **Use maintained pure-Go parsers** for command analysis. Use `mvdan.cc/sh/v3/syntax` for Bash and `github.com/odvcencio/gotreesitter/grammars/powershell` for PowerShell. Avoid handwritten lexers, regex scanners, shell subprocesses, and hand-rolled Windows ACL engines.
 - **Keep `README.md` concise and user-focused.** Document how to build, configure, operate, and evaluate the hook. Do not append PR-by-PR implementation diaries or low-level parser micro-specs to `README.md`; keep edge-case details in code and tests.
 - **Preserve core security invariants:**
   - Fail closed on unsafe configuration, invalid input, protected targets, and reviewer/protocol errors.

@@ -85,35 +85,9 @@ func (a *PolicyOutcome) command(home, cmd string, c config.Config, in Input, bra
 		return analysis.result
 	}
 	if c.API.UsesV3Policy() {
-		for key, value := range in.ToolCall.Args {
-			if !inspectionField(key, value) {
-				return Review
-			}
+		if operands, ok := inspectionOperands(cmd, file); ok {
+			a.inspect(home, in, brain, canonical, protected, operands)
 		}
-		operands, ok := inspectionOperands(cmd, file)
-		if !ok {
-			return Review
-		}
-		scope := ""
-		for _, operand := range operands {
-			raw := absolute(home, in.Cwd, operand)
-			resolved, exists := resolve(raw)
-			if !exists || protected(filepath.Clean(raw)) || protected(resolved) || isolated(brain, raw, in.ConversationID) || isolated(canonical, resolved, in.ConversationID) {
-				return Review
-			}
-			a.Targets = append(a.Targets, resolved)
-			current := workspaceScope(raw, resolved, in.WorkspacePaths)
-			if scratchPermission(brain, canonical, in.ConversationID, raw, resolved) {
-				current = "session_scratch"
-			}
-			if scope != "" && scope != current {
-				scope = "unknown"
-			} else {
-				scope = current
-			}
-		}
-		a.TargetScope = scope
-		a.LiteralInspection = true
 	}
 	return Review
 }
