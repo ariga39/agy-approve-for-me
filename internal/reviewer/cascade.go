@@ -112,6 +112,7 @@ func cascade(ctx context.Context, c config.Config, p proposal, r Result) Result 
 	}
 	r.EscalationTriggered = true
 	r.EscalationProvider = e.Provider
+	r.EscalationModel = e.Model
 	r.DecisionSource = "escalation"
 	start := time.Now()
 	l2Ctx, cancel := context.WithTimeout(ctx, time.Duration(min(e.TimeoutMs, c.ReviewerCapMS()))*time.Millisecond)
