@@ -134,6 +134,12 @@ func TestStandingPermissions(t *testing.T) {
 	if a := Check(home, home+"/bin/hook", c, in); a.Grant != NoGrant || a.TargetScope != "session_scratch" {
 		t.Fatal(a)
 	}
+	for _, path := range []string{".env", "alias", "alias.pem"} {
+		check("read_file", path, Review)
+		if a := Check(home, home+"/bin/hook", c, in); !a.SensitiveTarget || a.Grant != NoGrant {
+			t.Fatalf("sensitive scratch read %q: %+v", path, a)
+		}
+	}
 	for _, path := range []string{sibling + "/note", scratch + "/.system_generated/data", scratch + "/transcript.jsonl", scratch + "/alias"} {
 		extra, _ := json.Marshal(path)
 		for _, tool := range []string{"write_file", "update_steps", "unknown"} {

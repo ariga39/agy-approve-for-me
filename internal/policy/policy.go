@@ -198,16 +198,20 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 	if call.Name == "read_file" && call.Args["Path"] == nil {
 		return InvalidInput
 	}
-	if !fileTool || !pathutil.Absolute(real) || len(a.Targets) != 1 || a.SensitiveTarget {
+	if !fileTool || !pathutil.Absolute(real) || len(a.Targets) != 1 {
 		return Review
 	}
+	// Scratch scope controls redaction even when sensitivity rules out a grant.
 	if below(target, brain) || within(target, brain) || (canonical != "" && within(real, canonical)) {
 		if !traversal && inSessionScratch(brain, canonical, in.ConversationID, target, real) {
 			a.TargetScope = "session_scratch"
-			if call.Name == "read_file" && exists {
+			if call.Name == "read_file" && exists && !a.SensitiveTarget {
 				a.Grant = SessionScratch
 			}
 		}
+		return Review
+	}
+	if a.SensitiveTarget {
 		return Review
 	}
 	if c.API.UsesV3Policy() {

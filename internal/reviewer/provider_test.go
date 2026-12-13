@@ -36,6 +36,21 @@ func cascadeConfig(url string) config.Config {
 		Escalation: &config.Escalation{Enabled: true, Provider: config.OpenAIResponses, Model: "gpt-6.1-terra", BaseURL: url + "/v1", APIKey: "secondary", Above: .2, Below: .85, MinRemainingBudgetMs: 500, TimeoutMs: 2000, MaxOutputTokens: 512, ReasoningEffort: "low"}}
 }
 func TestCascadeWire(t *testing.T) {
+	for _, tc := range []struct {
+		tool, path, field string
+		sensitive         bool
+	}{
+		{"write_file", "note", "Content", false},
+		{"write_file", ".env", "Content", true},
+		{"edit_file", ".env", "Replacement", true},
+	} {
+		t.Run(tc.tool+"/"+tc.path, func(t *testing.T) {
+			checkScratchWire(t, tc.tool, tc.path, tc.field, tc.sensitive)
+		})
+	}
+}
+
+func checkScratchWire(t *testing.T, tool, path, field string, sensitive bool) {
 	var calls atomic.Int32
 	var state string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -73,7 +88,10 @@ func TestCascadeWire(t *testing.T) {
 			if req.URL.Path != "/alpha/decisions" || req.Header.Get("Authorization") != "Bearer primary" || len(b.Questions) != 4 || b.Input != "" {
 				t.Error("wrong Decisions request")
 			}
-			if !strings.HasPrefix(b.State, denialRubric) || !strings.Contains(b.State, `"verifiedFacts":`) || !strings.Contains(b.State, `"role":"proposed_function_call","name":"write_file","arguments":{`) || !strings.Contains(b.State, `"contentOmitted":true`) {
+			if !strings.HasPrefix(b.State, denialRubric) || !strings.Contains(b.State, `"verifiedFacts":`) ||
+				!strings.Contains(b.State, `"role":"proposed_function_call","name":"`+tool+`","arguments":{`) ||
+				!strings.Contains(b.State, `"contentOmitted":true`) || !strings.Contains(b.State, `"args":{"Path":"`+path+`"}`) ||
+				!strings.Contains(b.State, `"baselineGrant":"none"`) || strings.Contains(b.State, `"sensitiveTarget":true`) != sensitive {
 				t.Error("bad proposal state")
 			}
 			if q := b.Questions["should_deny_tool_call"]; q.Type != "noul" || string(q.Criteria) != `{"false":"No","true":"Yes"}` || q.Instructions != denialQuestions[0]["instructions"] {
@@ -116,8 +134,9 @@ func TestCascadeWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Policy.MaxUserHistoryBytes = 1024
+	rawPath, _ := json.Marshal(path)
 	in := policy.Input{Cwd: scratch, HookEventName: "PreToolUse", Session: transcript.Session{ConversationID: id, TranscriptPath: log},
-		ToolCall: policy.Call{Name: "write_file", Args: map[string]json.RawMessage{"Path": json.RawMessage(`"note"`), "Content": json.RawMessage(`"OMITTED"`)}}}
+		ToolCall: policy.Call{Name: tool, Args: map[string]json.RawMessage{"Path": rawPath, field: json.RawMessage(`"OMITTED"`)}}}
 	p := Prepare(home, home+"/gate", c, in)
 	if p.assessment.Grant != policy.NoGrant || p.assessment.TargetScope != "session_scratch" || !p.SameEvidence(Prepare(home, home+"/gate", c, in)) {
 		t.Fatal("scratch redaction evidence changed", p.Result)
