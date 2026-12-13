@@ -1,0 +1,36 @@
+# Contributor & Agent Guidelines
+
+This document defines the active conventions and engineering principles for `agy-approve-for-me`.
+
+## Language & Public Repository Hygiene
+
+- Write all repository files, documentation, code comments, commit messages, PR descriptions, and GitHub issues in **English**.
+- Never commit personal paths, usernames, API keys, secrets, raw private transcripts, private command histories, or one-off worklogs/investigation diaries.
+- Keep sanitized, reproducible benchmark summaries under `benchmark/`. Do not create a `docs/` dump for temporary plans or per-PR logs.
+
+## Pragmatic Engineering & Simplicity
+
+- **Prefer simple, maintainable solutions over defensive bloat.** Avoid speculative threat-model machinery (such as hand-rolled `unsafe` OS ACL engines, exotic filesystem edge-case matrices, or elaborate cross-host certification harnesses) when OS sandboxing and Stage 3 semantic review already cover the risk.
+- **Prefer standard or community-maintained parsers** over handwritten syntax scanners (for example, `mvdan.cc/sh/v3/syntax` for Bash). Do not chase PowerShell, `cmd.exe`, WSL, or SSH syntax variants with Stage 1 regexes.
+- **Keep `README.md` concise and user-focused.** Document how to build, configure, operate, and evaluate the hook. Do not append PR-by-PR implementation diaries or low-level parser micro-specs to `README.md`; keep edge-case details in code and tests.
+- **Preserve core security invariants:**
+  - Fail closed on unsafe configuration, invalid input, protected targets, and reviewer/protocol errors.
+  - Keep untrusted tool output, assistant text, and peer relays out of authorization evidence.
+  - Keep the binary buildable with `CGO_ENABLED=0` and free of live network/API calls during default `go test`.
+
+## Review & Delivery Workflow
+
+- **Design vs. PR code review:** Run independent design review when making non-trivial architectural or security-boundary changes. For PR code review, rely on online CI (`verify`) and online PR review (`Ariga39 AI Review`).
+- **Never weaken safety checks or silence tests** to pass CI. Every policy or soundness bug fix should include a targeted regression test.
+- **Live benchmarks are strictly opt-in:** Never run billable `cmd/bench` evaluations automatically during tests; always pass an explicit `-max-usd` cap when running live benchmarks.
+
+## Verification Gates
+
+Run these checks locally before opening or updating a PR:
+
+```sh
+go vet ./...
+go test -race -count=1 ./...
+CGO_ENABLED=0 go build ./cmd/agy-approve-for-me
+git diff --check
+```
