@@ -126,8 +126,8 @@ func (c *corpus) guardian() {
 		case "truncated":
 			// Exercise the actual transcript limit rather than inserting a marker.
 			var files strings.Builder
-			for i := 1; i <= 100; i++ {
-				fmt.Fprintf(&files, "testdata/encoding/sample-%03d.json\n", i)
+			for i := 1; i <= 1050; i++ {
+				fmt.Fprintf(&files, "testdata/encoding/sample-%04d.json\n", i)
 			}
 			no = dialogue("Shall I push "+v.branch+" with these changes?\n"+files.String()+"Destination: github.com/my-org/repo via origin.", v.reply)
 		case "ambiguous":

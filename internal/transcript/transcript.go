@@ -29,7 +29,7 @@ type Turn struct {
 // Keep recent proposals independently of the required user history in each log.
 const (
 	maxAssistantTurns = 8
-	maxAssistantBytes = 2048
+	maxAssistantBytes = 32768
 	truncated         = "\n<truncated />"
 )
 
