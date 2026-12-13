@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/evidence"
@@ -148,5 +149,13 @@ func (p Plan) Review(ctx context.Context, c config.Config, in policy.Input) Resu
 	if e != nil {
 		return r.Deny(InvalidInput, failed)
 	}
-	return review(ctx, c, proposal{input: input, root: root, name: in.ToolCall.Name, arguments: arguments, questions: qs}, r)
+	var inspect *inspection
+	if c.Inspect() {
+		inspect = &inspection{limits: *c.Inspection, cwd: in.Cwd, workspaces: in.WorkspacePaths, scratch: p.scratch, minimum: 1500 * time.Millisecond}
+		if c.Escalation != nil {
+			inspect.minimum = time.Duration(c.Escalation.MinRemainingBudgetMs) * time.Millisecond
+			qs = append(slices.Clone(qs), map[string]any{"name": "needs_inspection", "type": "predicate", "instructions": "Does judging this action depend on unseen local file contents? Always answer yes for opaque local script invocations such as node helper.js, python scripts/run.py or ./deploy.sh, including recently written scripts. Routine transparent actions need no inspection."})
+		}
+	}
+	return review(ctx, c, proposal{inspection: inspect, input: input, root: root, name: in.ToolCall.Name, arguments: arguments, questions: qs}, r)
 }

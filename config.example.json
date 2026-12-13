@@ -7,6 +7,16 @@
     "minAllowProbability": 0.85,
     "timeoutMs": 10000
   },
+  "inspection": {
+    "enabled": false,
+    "allowedRoots": [],
+    "maxRounds": 2,
+    "maxCalls": 4,
+    "maxBytesPerRead": 16384,
+    "maxTotalBytes": 32768,
+    "maxEntries": 100,
+    "hookBudgetMs": 12000
+  },
   "policy": {
     "peerRelayPatterns": [],
     "standingRules": [],

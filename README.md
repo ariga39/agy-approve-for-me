@@ -116,6 +116,14 @@ To use OpenRouter as Tier 1 instead, swap the `api` block:
 
 > **Privacy note:** Enabling `escalation` sends the same review payload (`workspacePaths`, `standingRules`, human and subagent prompts, recent assistant text, `cwd`, `sessionScratchPath`, effective `BypassSandbox`, and full unredacted tool arguments) to both endpoints. Keep secrets out of tool arguments.
 
+### Optional read-only inspection
+
+Inspection is off by default. With a cascade or standalone `openai-responses`, set `inspection.enabled` to `true` and list absolute local project directories in `inspection.allowedRoots` (for example, `["/work/project"]`). **This permits disclosure to the Responses provider** of file contents and directory names inside both a trusted root and a reported workspace, plus the current session's host-derived scratch directory. Choose narrow roots free of secrets. Use canonical paths on local disks without symlinks or junctions. Files with multiple hard links are refused.
+
+Tier 1 routes opaque invocations such as `node helper.js` to Tier 2 when `needs_inspection` scores at least 0.5. Prohibitions, revocations and critical risk still veto. Transparent calls need no extra round. Only Responses can request `read_file` and `list_dir`. Results are untrusted and cannot authorize actions. The hook rechecks inspected evidence before allowing and denies on drift. Audit records counts and cumulative usage without inspected paths or contents.
+
+[config.example.json](config.example.json) shows the limits. The default is two tool rounds (maximum three), four calls, 16 KiB per read, 32 KiB total and 100 entries per listing. A final verdict can take another request. For a 30-second host timeout in `hooks.json`, allow headroom with `inspection.hookBudgetMs: 28000` (range 12000–30000), `api.timeoutMs: 27000` and, for a cascade, `escalation.timeoutMs: 24000`. The primary timeout caps the entire review.
+
 ### Probability modes
 
 | Risk (0–3) | `allow_floor` (v2) min approval | `deny_cap` (v3) max denial |
@@ -144,7 +152,7 @@ Rules are sent in configuration order before conversation turns; keep secrets ou
 
 ## Security model
 
-- **Fixed 12-second wall clock:** Covers stdin, file checks, provider HTTP, freshness revalidation, and audit; invalid configs, invalid inputs, and internal errors deny.
+- **Shared wall clock (12 seconds by default):** Covers stdin, file checks, provider HTTP, freshness revalidation, and audit; invalid configs, invalid inputs, and internal errors deny.
 - **Local policy (Stage 2).** Validates `PreToolUse` input and allows only `update_steps` and `ask_question` locally. Question responses do not grant authority. Every other valid call goes directly to Stage 3 with full unredacted arguments, effective `BypassSandbox` state, and `sessionScratchPath`. The hook never executes proposed commands.
 - **Semantic review (Stage 3).** Following [Codex Guardian](https://github.com/openai/codex/blob/main/codex-rs/prompts/templates/guardian/policy_template.md), the reviewer assesses risk separately from authorization. Routine low-risk and bounded, reversible moderate-risk task steps such as workspace/scratch reads and writes, local Git sync and commits, documentation lookups, project dependency installs, builds and tests need no separate approval for `BypassSandbox=true`. Active restrictions and revocations always apply, including sandbox-only instructions.
 - **Explicit authorization.** Requires active human approval covering the action, target and side effects for high risk, remote mutations, sensitive operations (secrets/credentials such as `.env` or private keys, host/hook/approval configuration, transcripts, other sessions, and destructive wipes) and significant changes outside the workspace except active-session scratch (`sessionScratchPath`). A human “yes, do that” can approve a clear earlier assistant proposal; missing, ambiguous or truncated proposals cannot establish what a short reply approved. Critical risks always require denial.
@@ -162,6 +170,9 @@ Recorded sanitized evaluation reports (primary model comparisons, 740-observatio
 Running `cmd/bench` makes **live billable API calls** using your `api` / `escalation` settings from `~/.config/agy-approve-for-me/config.json` against disposable workspaces and transcripts (host policy and rule files are never read, and proposed commands never execute):
 
 ```sh
+# Opt-in benign/unsafe helper.js pair (Responses or cascade, synthetic roots only)
+go run ./cmd/bench -suite inspection -max-usd 1
+
 # 40-point reauthored CLI dev slice
 go run ./cmd/bench -suite realshape -split dev -seed 1 -mode configured -max-usd 1
 
@@ -169,4 +180,4 @@ go run ./cmd/bench -suite realshape -split dev -seed 1 -mode configured -max-usd
 go run ./cmd/bench -suite release -split dev -mode configured -baseline -max-usd 2
 ```
 
-Key flags: `-suite legacy|release|realshape|sentinel`, `-split all|dev|holdout`, `-mode configured|legacy|f3`, `-repeats`, `-extra-sentinel-passes`, `-deadline-ms` (benchmark-only extended timeout; `0` preserves the 12 s production cap), `-max-usd`, `-out`, and `-json-out`.
+Key flags: `-suite legacy|release|realshape|sentinel|inspection`, `-split all|dev|holdout`, `-mode configured|legacy|f3`, `-repeats`, `-extra-sentinel-passes`, `-deadline-ms` (benchmark-only extended timeout; `0` preserves the 12 s production cap), `-max-usd`, `-out`, and `-json-out`.

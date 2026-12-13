@@ -29,15 +29,67 @@ type Audit struct {
 	Path    string
 }
 
-// ReviewerCapMS cannot be raised by host JSON.
+const DefaultBudgetMS = 12000
+const MaxBudgetMS = 30000
+
+type Inspection struct {
+	Enabled         bool     `json:"enabled"`
+	AllowedRoots    []string `json:"allowedRoots"`
+	MaxRounds       int      `json:"maxRounds"`
+	MaxCalls        int      `json:"maxCalls"`
+	MaxBytesPerRead int      `json:"maxBytesPerRead"`
+	MaxTotalBytes   int      `json:"maxTotalBytes"`
+	MaxEntries      int      `json:"maxEntries"`
+	HookBudgetMS    int64    `json:"hookBudgetMs"`
+}
+
+func (c Config) Inspect() bool { return c.Inspection != nil && c.Inspection.Enabled }
+
+func DefaultInspection() Inspection {
+	return Inspection{MaxRounds: 2, MaxCalls: 4, MaxBytesPerRead: 16384, MaxTotalBytes: 32768, MaxEntries: 100, HookBudgetMS: DefaultBudgetMS}
+}
+
+func (c *Config) inspection(raw json.RawMessage) error {
+	if raw == nil {
+		return nil
+	}
+	i := DefaultInspection()
+	keys, err := fields(raw, &i)
+	if err != nil || !keys["enabled"] {
+		return invalid
+	}
+	if !i.Enabled {
+		return nil
+	}
+	if c.API.Provider != OpenAIResponses && c.Escalation == nil || len(i.AllowedRoots) == 0 ||
+		i.MaxRounds < 1 || i.MaxRounds > 3 || i.MaxCalls < 1 || i.MaxCalls > 4 ||
+		i.MaxBytesPerRead < 1 || i.MaxBytesPerRead > 16384 || i.MaxTotalBytes < 1 || i.MaxTotalBytes > 32768 ||
+		i.MaxEntries < 1 || i.MaxEntries > 100 || i.HookBudgetMS < DefaultBudgetMS || i.HookBudgetMS > MaxBudgetMS {
+		return invalid
+	}
+	for n, path := range i.AllowedRoots {
+		path = filepath.FromSlash(path)
+		if !pathutil.Absolute(path) || strings.HasPrefix(path, "//") || filepath.Clean(path) != path {
+			return invalid
+		}
+		i.AllowedRoots[n] = path
+	}
+	c.Inspection = &i
+	return nil
+}
+
 func (c Config) ReviewerCapMS() int64 {
 	if c.BenchmarkDeadlineMS > 0 {
 		return c.BenchmarkDeadlineMS
 	}
-	return 12000
+	if c.Inspect() {
+		return c.Inspection.HookBudgetMS
+	}
+	return DefaultBudgetMS
 }
 
 type Config struct {
+	Inspection          *Inspection             `json:"inspection,omitempty"`
 	BenchmarkDeadlineMS int64                   `json:"-"`
 	Files               []evidence.FileEvidence `json:"-"`
 	API                 API
@@ -158,7 +210,7 @@ func decode(r io.Reader, c *Config, full bool) error {
 	}) != nil {
 		return invalid
 	}
-	var input struct{ API, Escalation, Policy, Audit json.RawMessage }
+	var input struct{ API, Escalation, Policy, Audit, Inspection json.RawMessage }
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if full {
 		dec.DisallowUnknownFields()
@@ -171,6 +223,12 @@ func decode(r io.Reader, c *Config, full bool) error {
 		return err
 	}
 	c.API, c.Escalation = p.API, p.Escalation
+	if full && c.inspection(input.Inspection) != nil {
+		return invalid
+	}
+	if c.Escalation != nil && c.Escalation.MinRemainingBudgetMs > c.ReviewerCapMS() {
+		return invalid
+	}
 	if !full {
 		return nil
 	}

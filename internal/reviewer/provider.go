@@ -18,6 +18,7 @@ import (
 const MaxResponseBytes = 1 << 20
 
 type proposal struct {
+	inspection        *inspection
 	input, root, name string
 	arguments         json.RawMessage
 	questions         []map[string]any
@@ -37,7 +38,7 @@ func (p proposal) state() string {
 
 type Provider interface {
 	request(config.API, proposal) (string, any)
-	decode(config.API, []byte) ProviderOutcome
+	decode(config.API, proposal, []byte) ProviderOutcome
 }
 
 type Verdict struct {
@@ -160,11 +161,11 @@ func send(ctx context.Context, api config.API, p proposal, latestStart time.Time
 		out.Failure = ReviewerInvalidResponse
 		return out
 	}
-	if api.ProviderName() == config.GoogleDecisions && envelope.Refusal != nil && string(envelope.Refusal) != "null" {
+	if (api.ProviderName() == config.GoogleDecisions || api.ProviderName() == config.OpenAIResponses) && envelope.Refusal != nil && string(envelope.Refusal) != "null" {
 		out.Failure = ReviewerInvalidResponse
 		return out
 	}
-	decoded := provider.decode(api, data)
+	decoded := provider.decode(api, p, data)
 	decoded.Accounting = out.Accounting
 	decoded.Sent = true
 	return decoded
@@ -180,7 +181,7 @@ var usageFields = strictjson.Fields{
 // Only fields actually read by the selected adapter have wire semantics.
 func envelopeFields(provider string) strictjson.Fields {
 	fields := strictjson.Fields{"error": {}}
-	if provider == config.GoogleDecisions {
+	if provider == config.GoogleDecisions || provider == config.OpenAIResponses {
 		fields["refusal"] = strictjson.Fields{}
 	}
 	switch provider {
@@ -188,7 +189,7 @@ func envelopeFields(provider string) strictjson.Fields {
 		part := strictjson.Fields{"type": {}, "text": {}, "refusal": {}}
 		fields["status"] = strictjson.Fields{}
 		fields["incomplete_details"] = strictjson.Fields{}
-		fields["output"] = strictjson.Fields{"type": {}, "role": {}, "status": {}, "content": part, "summary": part}
+		fields["output"] = strictjson.Fields{"type": {}, "role": {}, "status": {}, "content": part, "summary": part, "call_id": {}, "name": {}, "arguments": {}, "encrypted_content": {}, "refusal": {}}
 	case config.OpenRouterDecisions, config.GoogleDecisions:
 		fields["answers"] = strictjson.Fields{"*": {"type": {}, "noul": {}, "score": {}, "choice": {}, "refusal": {}, "probability": {}}}
 	default:

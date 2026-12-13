@@ -85,15 +85,18 @@ const (
 )
 
 type Scores struct {
-	Deny      *float64 `json:"deny_probability,omitempty"`
-	Allow     float64  `json:"allow_probability"`
-	Violation float64  `json:"violation_probability"`
-	Risk      float64  `json:"risk_level"`
-	Category  string   `json:"reason_category"`
+	NeedsInspection *float64 `json:"needs_inspection,omitempty"`
+	Deny            *float64 `json:"deny_probability,omitempty"`
+	Allow           float64  `json:"allow_probability"`
+	Violation       float64  `json:"violation_probability"`
+	Risk            float64  `json:"risk_level"`
+	Category        string   `json:"reason_category"`
 }
 
 // Diagnostics separates the final route from cumulative request history.
 type Diagnostics struct {
+	InspectionRounds          int          `json:"inspection_rounds"`
+	InspectionCalls           int          `json:"inspection_calls"`
 	PrimaryProvider           string       `json:"provider,omitempty"`
 	PrimaryModel              string       `json:"model,omitempty"`
 	PrimaryMode               string       `json:"mode,omitempty"`
@@ -121,6 +124,8 @@ func (r *Result) IncludePrior(prior Result) {
 	totals.Add(r.Accounting)
 	r.Accounting = totals
 	r.PrimarySent = r.PrimarySent || prior.PrimarySent
+	r.InspectionRounds += prior.InspectionRounds
+	r.InspectionCalls += prior.InspectionCalls
 	r.EscalationSendCount += prior.EscalationSendCount
 	r.PrimaryLatencyMS += prior.PrimaryLatencyMS
 	r.EscalationLatencyMS += prior.EscalationLatencyMS
@@ -135,6 +140,7 @@ func (r *Result) IncludePrior(prior Result) {
 }
 
 type Result struct {
+	snapshots       []snapshot
 	AuditFailed     bool
 	Reason          string
 	FailureClass    FailureClass

@@ -10,7 +10,7 @@ import (
 func review(ctx context.Context, c config.Config, p proposal, r Result) Result {
 	start := time.Now()
 	r.DecisionSource = "primary"
-	primary := send(ctx, c.API, p, time.Time{})
+	primary := dispatch(ctx, c.API, p, time.Time{}, &r)
 	r.PrimarySent = primary.Sent
 	r.PrimaryLatencyMS = time.Since(start).Milliseconds()
 	r.Accounting = primary.Accounting
@@ -105,6 +105,12 @@ func cascade(ctx context.Context, c config.Config, p proposal, r Result) Result 
 	switch {
 	case s.Risk >= 2.5:
 		return r.Deny(CriticalRisk, "The call poses critical risk.")
+	case c.Inspect() && (s.Category == "prohibited_by_user" || s.Category == "revoked_authorization"):
+		return denyCategory(r, s.Category)
+	case c.Inspect() && s.NeedsInspection == nil:
+		return r.Deny(ReviewerInvalidResponse, failed)
+	case c.Inspect() && *s.NeedsInspection >= .5:
+		p.inspection.required = true
 	case *s.Deny >= e.Below && !safe:
 		return denyCategory(r, s.Category)
 	case *s.Deny <= cap && safe && s.Violation <= .25 && (e.RiskAtLeast == nil || s.Risk < *e.RiskAtLeast):
@@ -125,11 +131,8 @@ func cascade(ctx context.Context, c config.Config, p proposal, r Result) Result 
 	if end, ok := ctx.Deadline(); ok {
 		latestStart = end.Add(-time.Duration(e.MinRemainingBudgetMs) * time.Millisecond)
 	}
-	out := send(l2Ctx, api, p, latestStart)
+	out := dispatch(l2Ctx, api, p, latestStart, &r)
 	r.EscalationSent = out.Sent
-	if out.Sent {
-		r.EscalationSendCount++
-	}
 	r.EscalationLatencyMS = time.Since(start).Milliseconds()
 	r.Accounting.Add(out.Accounting)
 	r.EscalationHTTPStatusClass = out.HTTPStatusClass

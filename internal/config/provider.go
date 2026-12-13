@@ -212,7 +212,7 @@ func resolve(primary, secondary json.RawMessage) (Projection, error) {
 	if a.Mode != DenyCap || e.Provider != OpenAIResponses || !connection(e.BaseURL, e.APIKey, e.Model) || !responseOptions(e.ReasoningEffort, e.MaxOutputTokens) {
 		return p, invalid
 	}
-	if e.TimeoutMs <= 0 || e.MinRemainingBudgetMs < 500 || e.MinRemainingBudgetMs > min(e.TimeoutMs, a.TimeoutMs, 12000) {
+	if e.TimeoutMs <= 0 || e.MinRemainingBudgetMs < 500 || e.MinRemainingBudgetMs > min(e.TimeoutMs, a.TimeoutMs, MaxBudgetMS) {
 		return p, invalid
 	}
 	if e.Above <= 0 || e.Above > *a.MaxDenyProbability || *a.MaxDenyProbability >= e.Below || e.Below >= 1 {
