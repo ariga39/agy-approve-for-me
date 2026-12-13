@@ -38,9 +38,10 @@ func oneOf[T ~string](value T, allowed ...T) bool {
 func validDiagnostics(r reviewer.Result, decision string) bool {
 	policy, prompt := reviewer.Versions(r.PrimaryMode, r.EffectiveRoute == "cascade")
 	return oneOf(r.PrimaryProvider, config.OpenAIDecisions, config.OpenRouterDecisions, config.GoogleDecisions, config.OpenAIResponses) &&
+		config.ValidModel(r.PrimaryModel) &&
 		oneOf(r.PrimaryMode, config.AllowFloor, config.DenyCap, config.Verdict) &&
 		oneOf(r.EffectiveRoute, "single", "cascade") && oneOf(r.DecisionSource, "local", "primary", "escalation") &&
-		oneOf(r.EscalationProvider, "", config.OpenAIResponses) &&
+		(r.EscalationProvider == "" && r.EscalationModel == "" || r.EscalationProvider == config.OpenAIResponses && config.ValidModel(r.EscalationModel)) &&
 		oneOf(r.EscalationFailureClass, "", reviewer.ReviewerDeadline, reviewer.ReviewerHTTPStatus, reviewer.ReviewerTransport, reviewer.ReviewerInvalidResponse, reviewer.ReviewerRefusal, reviewer.ReasonCategoryDenied, reviewer.InvalidConfig, reviewer.InvalidInput) &&
 		oneOf(r.EscalationHTTPStatusClass, "", "1xx", "2xx", "3xx", "4xx", "5xx") &&
 		(r.VerdictCategory == "" || reviewer.ValidCategory(r.VerdictCategory)) &&

@@ -177,8 +177,15 @@ func TestEscalatedFreshness(t *testing.T) {
 			if r.PolicyVersion != "v3" || r.PromptVersion != prompt || tc.failure == reviewer.AuthorizationChanged && (r.VerdictRisk != "" || r.VerdictCategory != "" || !strings.Contains(string(data), `"first_failing_check":"authorization_changed"`)) {
 				t.Fatal(string(data))
 			}
+			wantPrimaryModel := "primary-model"
+			switch tc.name {
+			case "google":
+				wantPrimaryModel = "gemini-decision-1"
+			case "switch provider":
+				wantPrimaryModel = "gpt-6.1-terra"
+			}
 			var event reviewer.Diagnostics
-			if err != nil || json.Unmarshal(data, &event) != nil || event != r.Diagnostics || strings.Contains(string(data), "PRIVATE") || strings.Contains(string(data), "private-") || strings.Contains(string(data), "terra") {
+			if err != nil || json.Unmarshal(data, &event) != nil || event != r.Diagnostics || event.PrimaryModel != wantPrimaryModel || event.EscalationModel != "gpt-6.1-terra" || strings.Contains(string(data), "PRIVATE") || strings.Contains(string(data), "private-") {
 				t.Fatal(err, string(data))
 			}
 		})

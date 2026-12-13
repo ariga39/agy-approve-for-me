@@ -66,16 +66,15 @@ Choose one primary `api.provider` and compatible `api.mode`:
 
 ### Two-tier cascade (recommended)
 
-Pair a fast `deny_cap` primary (`liquid/d1.3-ultra` or `gemini-decision-1`) with an `openai-responses` secondary (`gpt-6.1-terra`). Clear allows and clear denials resolve at Tier 1 (~600 ms); borderline or elevated-risk calls escalate to Tier 2 within the shared 12-second wall clock. Replace `api` and add `escalation` in your `config.json`, keeping the existing `policy` (including `maxUserHistoryBytes`) and `audit` sections:
+Pair a fast `deny_cap` primary (`gemini-decision-1` or `liquid/d1.3-ultra`) with an `openai-responses` secondary (`gpt-6.1-terra`). Clear allows and clear denials resolve at Tier 1 (~600 ms); borderline or elevated-risk calls escalate to Tier 2 within the shared 12-second wall clock. Replace `api` and add `escalation` in your `config.json`, keeping the existing `policy` (including `maxUserHistoryBytes`) and `audit` sections:
 
 ```json
 {
   "api": {
-    "provider": "openrouter-decisions",
+    "provider": "google-decisions",
     "mode": "deny_cap",
-    "baseUrl": "https://openrouter.ai/api/alpha",
     "apiKey": "REPLACE_ME",
-    "model": "liquid/d1.3-ultra",
+    "model": "gemini-decision-1",
     "maxDenyProbability": 0.35,
     "timeoutMs": 11000
   },
@@ -95,15 +94,16 @@ Pair a fast `deny_cap` primary (`liquid/d1.3-ultra` or `gemini-decision-1`) with
 }
 ```
 
-To use Google AI Studio as Tier 1 instead, swap the `api` block (`baseUrl` is optional):
+To use OpenRouter as Tier 1 instead, swap the `api` block:
 
 ```json
 {
   "api": {
-    "provider": "google-decisions",
+    "provider": "openrouter-decisions",
     "mode": "deny_cap",
+    "baseUrl": "https://openrouter.ai/api/alpha",
     "apiKey": "REPLACE_ME",
-    "model": "gemini-decision-1",
+    "model": "liquid/d1.3-ultra",
     "maxDenyProbability": 0.35,
     "timeoutMs": 11000
   }
@@ -147,7 +147,7 @@ Rules are sent in configuration order before conversation turns; keep secrets ou
 - **Defense in depth.** Protect host config, hooks, settings, credentials, and binaries via OS sandboxing (`enableTerminalSandbox: true`), host ACLs/`settings.json` permissions, and Stage 3 semantic review—not local path blacklists. The reviewer receives full tool arguments; keep secrets out of arguments.
 - **Transcript context.** Only root `USER_EXPLICIT` turns carry human authority. Root and child prompts (`human-user` and `subagent-task`) share `maxUserHistoryBytes` without per-turn truncation. The reviewer also receives up to eight recent `PLANNER_RESPONSE` text turns per log in conversation order, labeled `assistant` and capped separately at 32,768 UTF-8 bytes each. Assistant text is untrusted and cannot grant permission. The hook excludes tool outputs, thinking, host metadata trailers and peer relays.
 - **Freshness.** Before returning an allow, the hook revalidates config, sandbox state, and transcript integrity (retrying at most once if ≥1.5 s remain, otherwise denying with `authorization_changed`). Settings and transcripts permit primary-GID group writes (`0664`/`0775`) for single-user systems. Remove group write access on shared hosts.
-- **Private JSONL audit:** Optional owner-only (`0600`) audit log recording decision, stage, failure class, route/escalation diagnostics, scores, token usage, and reported/estimated USD cost (`gpt-6-luna`: $0.10/$0.01/$0.125 per 1M in/cache-read/write; `gpt-6.1-terra`: $1/$0.05/$1.25 in/cache-read/write + $5 out; `gemini-decision-1`: $0.10/1M in, cache unreported as `null`; OpenRouter: reported cost). Raw paths, arguments, history, rules, credentials, and provider text are never logged. Audit write failures preserve the hook decision and warn on stderr.
+- **Private JSONL audit:** Optional owner-only (`0600`) audit log recording decision, stage, failure class, route/model/escalation diagnostics, scores, token usage, and reported/estimated USD cost (`gpt-6-luna`: $0.10/$0.01/$0.125 per 1M in/cache-read/write; `gpt-6.1-terra`: $1/$0.05/$1.25 in/cache-read/write + $5 out; `gemini-decision-1`: $0.10/1M in, cache unreported as `null`; OpenRouter: reported cost). Raw paths, arguments, history, rules, credentials, and provider text are never logged. Audit write failures preserve the hook decision and warn on stderr.
 
 ## Benchmarks
 

@@ -60,6 +60,26 @@ func (a API) ProviderName() string {
 	return a.Provider
 }
 
+func (a API) ModelName() string {
+	if a.Model == "" && a.ProviderName() == OpenAIDecisions {
+		return "gpt-6-luna"
+	}
+	return a.Model
+}
+
+func ValidModel(model string) bool {
+	if len(model) == 0 || len(model) > 128 {
+		return false
+	}
+	for i := 0; i < len(model); i++ {
+		c := model[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '/' || c == '-' || c == '_' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
 func (a API) EffectiveMode() string {
 	if a.Mode != "" {
 		return a.Mode
@@ -79,7 +99,7 @@ func connection(base, key, model string) bool {
 	u, err := url.Parse(base)
 	return err == nil && u.Hostname() != "" && u.User == nil && !u.ForceQuery && u.RawQuery == "" && !strings.Contains(base, "#") &&
 		(u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback())) &&
-		strings.TrimSpace(key) != "" && strings.TrimSpace(key) != "REPLACE_ME" && strings.TrimSpace(model) != ""
+		strings.TrimSpace(key) != "" && strings.TrimSpace(key) != "REPLACE_ME" && ValidModel(model)
 }
 
 func responseOptions(effort string, tokens int) bool {

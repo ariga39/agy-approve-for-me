@@ -121,7 +121,7 @@ func TestCascadeReplayProjection(t *testing.T) {
 				if !auditMatches(data, row, result) {
 					t.Fatal("matching audit rejected")
 				}
-				for _, bad := range []string{strings.Replace(string(data), `"reported_cost_usd":0,`, "", 1), strings.Replace(string(data), "openrouter-decisions", "openai-decisions", 1), strings.Replace(string(data), "v3+responses", "v3", 1)} {
+				for _, bad := range []string{strings.Replace(string(data), `"reported_cost_usd":0,`, "", 1), strings.Replace(string(data), "openrouter-decisions", "openai-decisions", 1), strings.Replace(string(data), "custom/model", "other/model", 1), strings.Replace(string(data), "gpt-6.1-terra", "gpt-6-luna", 1), strings.Replace(string(data), "v3+responses", "v3", 1)} {
 					if auditMatches([]byte(bad), row, result) {
 						t.Fatal("mismatched audit accepted")
 					}
@@ -219,9 +219,15 @@ func TestModeValidationAndDisplay(t *testing.T) {
 	p = mockAPI("https://example.invalid")
 	p.Model = "model\n# injected\x1b[1m`|"
 	o = options{Suite: "release", Split: "dev", Repeats: 1}
+	if o.selectMode(&p) == nil {
+		t.Fatal("unsafe model accepted")
+	}
+	p = mockAPI("https://example.invalid")
+	o = options{Suite: "release", Split: "dev", Repeats: 1}
 	if err := o.selectMode(&p); err != nil {
 		t.Fatal(err)
 	}
+	p.Model = "model\n# injected\x1b[1m`|"
 	r, err := run(context.Background(), o, p)
 	raw, _ := json.Marshal(r)
 	if err != nil || r.Stop != "unknown pricing" || r.Policy != "v3" || r.Prompt != "v3" || r.Options.RequestedMode != "" || r.Options.Mode != "f3" || strings.Contains(string(raw), "# injected") || strings.Contains(r.markdown(), "# injected") || !strings.Contains(r.markdown(), "Requested mode omitted · effective mode f3") {
