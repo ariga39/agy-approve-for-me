@@ -273,13 +273,26 @@ func TestFirstScratchWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := Input{HookEventName: "PreToolUse", Cwd: home, Session: transcript.Session{ConversationID: id}}
-	for path, want := range map[string]BaselineGrant{
-		"scratch/new/note": SessionScratch, "scratch": NoGrant, "scratch-other/note": NoGrant, "scratch/../scratch/note": NoGrant,
+	// Unix must traverse the missing directory before "..". Windows
+	// normalizes it lexically. Neither spelling confers a scratch grant.
+	traversal := Deny
+	if runtime.GOOS == "windows" {
+		traversal = Review
+	}
+	for _, tc := range []struct {
+		path   string
+		result Result
+		grant  BaselineGrant
+	}{
+		{"scratch/new/note", Review, SessionScratch},
+		{"scratch", Review, NoGrant},
+		{"scratch-other/note", Review, NoGrant},
+		{"scratch/../scratch/note", traversal, NoGrant},
 	} {
-		raw, _ := json.Marshal(session + "/" + path)
+		raw, _ := json.Marshal(session + "/" + tc.path)
 		in.ToolCall = Call{Name: "write_file", Args: map[string]json.RawMessage{"Path": raw}}
-		if a := Check(home, home+"/gate", config.Config{}, in); a.Result != Review || a.Grant != want {
-			t.Errorf("%s: %+v", path, a)
+		if a := Check(home, home+"/gate", config.Config{}, in); a.Result != tc.result || a.Grant != tc.grant {
+			t.Errorf("%s: %+v", tc.path, a)
 		}
 	}
 }

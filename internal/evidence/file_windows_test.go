@@ -64,6 +64,11 @@ func TestEvidenceHandles(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer.Close()
+	// MoveFileEx cannot overwrite an open destination, even when the
+	// reader shares delete access. Rotate the open file, then replace it.
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Rename(path+".new", path); err != nil {
 		t.Fatal(err)
 	}

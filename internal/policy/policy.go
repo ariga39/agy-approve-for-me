@@ -41,7 +41,7 @@ func within(path, root string) bool {
 
 // Resolve the existing prefix as well for writes to a new file.
 func resolve(path string) (string, bool) {
-	real, e := filepath.EvalSymlinks(path)
+	real, e := canonicalPath(path)
 	if e == nil {
 		return real, true
 	}
@@ -119,7 +119,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 			paths = append(paths, real)
 		}
 	}
-	canonical, _ := filepath.EvalSymlinks(brain)
+	canonical, _ := canonicalPath(brain)
 	protected := func(path string) bool {
 		base := pathutil.Fold(filepath.Base(path))
 		if (base == ".env" || strings.HasPrefix(base, ".env.")) && !slices.Contains(EnvironmentTemplates, base) {
@@ -221,7 +221,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 			if !pathutil.Absolute(root) {
 				continue
 			}
-			workspace, e := filepath.EvalSymlinks(root)
+			workspace, e := canonicalPath(root)
 			if e == nil && pathutil.Absolute(workspace) && !pathutil.Equal(real, workspace) && within(real, workspace) && workspaceName(target, root, workspace) {
 				a.Targets = append(a.Targets, workspace)
 				a.Grant = WorkspaceRead
@@ -296,7 +296,7 @@ func workspaceName(raw, root, resolved string) bool {
 		return true
 	}
 	for parent := filepath.Dir(raw); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
-		if alias, err := filepath.EvalSymlinks(parent); err == nil && pathutil.Equal(alias, resolved) {
+		if alias, err := canonicalPath(parent); err == nil && pathutil.Equal(alias, resolved) {
 			return true
 		}
 	}
@@ -313,7 +313,7 @@ func workspaceScope(raw, real string, roots []string) string {
 			scope = "unknown"
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(root)
+		resolved, err := canonicalPath(root)
 		if err != nil || !pathutil.Absolute(resolved) {
 			scope = "unknown"
 			continue
