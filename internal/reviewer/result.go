@@ -94,6 +94,7 @@ type Scores struct {
 // Diagnostics separates the final route from cumulative request history.
 type Diagnostics struct {
 	PrimaryProvider           string       `json:"provider,omitempty"`
+	PrimaryModel              string       `json:"model,omitempty"`
 	PrimaryMode               string       `json:"mode,omitempty"`
 	EffectiveRoute            string       `json:"effective_route,omitempty"`
 	DecisionSource            string       `json:"decision_source,omitempty"`
@@ -104,6 +105,7 @@ type Diagnostics struct {
 	EscalationTriggered       bool         `json:"escalation_triggered,omitempty"`
 	EscalationSent            bool         `json:"escalation_sent,omitempty"`
 	EscalationProvider        string       `json:"escalation_provider,omitempty"`
+	EscalationModel           string       `json:"escalation_model,omitempty"`
 	EscalationFailureClass    FailureClass `json:"escalation_failure_class,omitempty"`
 	EscalationHTTPStatusClass string       `json:"escalation_http_status_class,omitempty"`
 	VerdictCategory           string       `json:"verdict_reason_category,omitempty"`
@@ -125,6 +127,7 @@ func (r *Result) IncludePrior(prior Result) {
 	if !r.EscalationTriggered && prior.EscalationTriggered {
 		r.EscalationTriggered = true
 		r.EscalationProvider = prior.EscalationProvider
+		r.EscalationModel = prior.EscalationModel
 		r.EscalationFailureClass = prior.EscalationFailureClass
 		r.EscalationHTTPStatusClass = prior.EscalationHTTPStatusClass
 	}
@@ -272,6 +275,7 @@ func Prepare(home, exe string, c config.Config, in policy.Input) Plan {
 func (p *Plan) prepare(home string, c config.Config, in policy.Input) Result {
 	r := newResult(in.ToolCall)
 	r.PrimaryProvider = c.API.ProviderName()
+	r.PrimaryModel = c.API.ModelName()
 	r.PrimaryMode = c.API.EffectiveMode()
 	r.EffectiveRoute = "single"
 	if c.Escalation != nil && c.Escalation.Enabled {

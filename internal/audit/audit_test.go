@@ -99,7 +99,7 @@ func TestCacheUnknownAudit(t *testing.T) {
 }
 
 func validResult() reviewer.Result {
-	return reviewer.Result{Diagnostics: reviewer.Diagnostics{PrimaryProvider: "openai-decisions", PrimaryMode: "allow_floor", EffectiveRoute: "single", DecisionSource: "local"}, PolicyVersion: reviewer.LegacyVersion, PromptVersion: reviewer.LegacyVersion, Stage: "review", ToolFamily: reviewer.Other, SandboxState: reviewer.NotApplicable, SandboxSource: reviewer.None,
+	return reviewer.Result{Diagnostics: reviewer.Diagnostics{PrimaryProvider: "openai-decisions", PrimaryModel: "gpt-6-luna", PrimaryMode: "allow_floor", EffectiveRoute: "single", DecisionSource: "local"}, PolicyVersion: reviewer.LegacyVersion, PromptVersion: reviewer.LegacyVersion, Stage: "review", ToolFamily: reviewer.Other, SandboxState: reviewer.NotApplicable, SandboxSource: reviewer.None,
 		RetainedTurnBucket: "0", RetainedByteBucket: "0"}
 }
 
@@ -152,15 +152,21 @@ func TestAuthorizationChangedSchema(t *testing.T) {
 
 func TestRejectUnknownRouteFields(t *testing.T) {
 	for name, change := range map[string]func(*reviewer.Result){
-		"provider":         func(r *reviewer.Result) { r.PrimaryProvider = "PRIVATE" },
-		"mode":             func(r *reviewer.Result) { r.PrimaryMode = "PRIVATE" },
-		"source":           func(r *reviewer.Result) { r.DecisionSource = "PRIVATE" },
-		"route":            func(r *reviewer.Result) { r.EffectiveRoute = "PRIVATE" },
-		"verdict risk":     func(r *reviewer.Result) { r.VerdictRisk = "PRIVATE" },
-		"verdict category": func(r *reviewer.Result) { r.VerdictCategory = "PRIVATE" },
-		"secondary":        func(r *reviewer.Result) { r.EscalationProvider = "PRIVATE" },
-		"secondary HTTP":   func(r *reviewer.Result) { r.EscalationHTTPStatusClass = "PRIVATE" },
-		"failure":          func(r *reviewer.Result) { r.EscalationFailureClass = "PRIVATE" },
+		"provider":             func(r *reviewer.Result) { r.PrimaryProvider = "PRIVATE" },
+		"empty model":          func(r *reviewer.Result) { r.PrimaryModel = "" },
+		"unsafe model":         func(r *reviewer.Result) { r.PrimaryModel = "model with space" },
+		"overlong model":       func(r *reviewer.Result) { r.PrimaryModel = string(make([]byte, 129)) },
+		"mode":                 func(r *reviewer.Result) { r.PrimaryMode = "PRIVATE" },
+		"source":               func(r *reviewer.Result) { r.DecisionSource = "PRIVATE" },
+		"route":                func(r *reviewer.Result) { r.EffectiveRoute = "PRIVATE" },
+		"verdict risk":         func(r *reviewer.Result) { r.VerdictRisk = "PRIVATE" },
+		"verdict category":     func(r *reviewer.Result) { r.VerdictCategory = "PRIVATE" },
+		"secondary":            func(r *reviewer.Result) { r.EscalationProvider = "PRIVATE"; r.EscalationModel = "gpt-6.1-terra" },
+		"secondary no model":   func(r *reviewer.Result) { r.EscalationProvider = "openai-responses" },
+		"secondary bad model":  func(r *reviewer.Result) { r.EscalationProvider = "openai-responses"; r.EscalationModel = "bad\nmodel" },
+		"orphan secondary model": func(r *reviewer.Result) { r.EscalationModel = "gpt-6.1-terra" },
+		"secondary HTTP":       func(r *reviewer.Result) { r.EscalationHTTPStatusClass = "PRIVATE" },
+		"failure":              func(r *reviewer.Result) { r.EscalationFailureClass = "PRIVATE" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := validResult()
@@ -177,14 +183,16 @@ func TestRejectUnknownRouteFields(t *testing.T) {
 }
 
 func TestRouteIdentity(t *testing.T) {
-	for _, tc := range []struct{ provider, mode, route, policy, prompt string }{
-		{"openai-decisions", "allow_floor", "single", "v2", "v2"},
-		{"openrouter-decisions", "deny_cap", "single", "v3", "v3"},
-		{"openai-responses", "verdict", "single", "v3", "v3-responses"},
-		{"openrouter-decisions", "deny_cap", "cascade", "v3", "v3+responses"},
+	for _, tc := range []struct{ provider, model, mode, route, policy, prompt, escProvider, escModel string }{
+		{"openai-decisions", "gpt-6-luna", "allow_floor", "single", "v2", "v2", "", ""},
+		{"openrouter-decisions", "liquid/d1.3-ultra", "deny_cap", "single", "v3", "v3", "", ""},
+		{"google-decisions", "gemini-decision-1", "deny_cap", "cascade", "v3", "v3+responses", "openai-responses", "gpt-6.1-terra"},
+		{"openai-responses", "gpt-6.1-terra", "verdict", "single", "v3", "v3-responses", "", ""},
+		{"openrouter-decisions", "pplx-decider-v1.3:free", "deny_cap", "cascade", "v3", "v3+responses", "", ""},
 	} {
 		r := validResult()
-		r.PrimaryProvider, r.PrimaryMode, r.EffectiveRoute, r.DecisionSource = tc.provider, tc.mode, tc.route, "primary"
+		r.PrimaryProvider, r.PrimaryModel, r.PrimaryMode, r.EffectiveRoute, r.DecisionSource = tc.provider, tc.model, tc.mode, tc.route, "primary"
+		r.EscalationProvider, r.EscalationModel = tc.escProvider, tc.escModel
 		r.PolicyVersion, r.PromptVersion = tc.policy, tc.prompt
 		path := filepath.Join(testhost.Home(t), "audit")
 		if err := Append(path, time.Now(), r); err != nil {
@@ -192,7 +200,11 @@ func TestRouteIdentity(t *testing.T) {
 		}
 		data, err := os.ReadFile(path)
 		var row map[string]any
-		if err != nil || json.Unmarshal(data, &row) != nil || row["provider"] != tc.provider || row["mode"] != tc.mode || row["primary_provider"] != nil || row["primary_mode"] != nil || row["prompt_version"] != tc.prompt || row["policy_version"] != tc.policy {
+		wantEscModel := any(nil)
+		if tc.escModel != "" {
+			wantEscModel = tc.escModel
+		}
+		if err != nil || json.Unmarshal(data, &row) != nil || row["provider"] != tc.provider || row["model"] != tc.model || row["mode"] != tc.mode || row["primary_provider"] != nil || row["primary_model"] != nil || row["primary_mode"] != nil || row["escalation_model"] != wantEscModel || row["prompt_version"] != tc.prompt || row["policy_version"] != tc.policy {
 			t.Fatal(tc, string(data))
 		}
 		r.PromptVersion = "v3+responses"

@@ -53,6 +53,10 @@ func TestProviderResolver(t *testing.T) {
 	load(strings.Replace(cascade, OpenAIResponses, GoogleDecisions, 1), false, false)
 	load(strings.Replace(standalone, `"model":"gemini-decision-1",`, "", 1), false, false)
 	load(strings.Replace(standalone, "gemini-decision-1", " ", 1), false, false)
+	load(strings.Replace(standalone, "gemini-decision-1", "gemini decision", 1), false, false)
+	load(strings.Replace(standalone, "gemini-decision-1", "gemini\nmodel", 1), false, false)
+	load(strings.Replace(standalone, "gemini-decision-1", strings.Repeat("a", 129), 1), false, false)
+	load(strings.Replace(standalone, "gemini-decision-1", "vendor/model_v1.2:free", 1), true, true)
 	load(strings.Replace(standalone, "mock", " ", 1), false, false)
 	for _, field := range []string{`"mode":"verdict"`, `"mode":"allow_floor"`, `"reasoningEffort":"low"`, `"baseUrl":""`, `"baseUrl":"https://user@example.org"`, `"baseUrl":"https://example.org?key"`, `"baseUrl":"https://example.org#f"`} {
 		load(strings.Replace(standalone, `"api":{`, `"api":{`+field+",", 1), false, false)
@@ -88,7 +92,7 @@ func TestProviderResolver(t *testing.T) {
 		{"duplicate policy", policyFields, `"policy":{"a":1,"a":2}`}, {"unknown primary", `"apiKey":"mock"`, `"apiKey":"mock","extra":1`},
 		{"unknown secondary", `"enabled":true`, `"enabled":true,"other":1`}, {"null", secondary, `"escalation":null`}, {"missing enabled", `"enabled":true,`, ""}, {"disabled unknown", `"enabled":true`, `"enabled":false,"other":null`},
 		{"user info", "primary.test", "user@primary.test"}, {"force query", "primary.test/v1", "primary.test/v1?"}, {"fragment", "second.test/v1", "second.test/v1#"}, {"http", "https://second", "http://second"},
-		{"placeholder", `"mock"`, `" REPLACE_ME "`}, {"blank secondary", `"other"`, `" "`}, {"blank model", `"gpt-6.1-terra"`, `" "`},
+		{"placeholder", `"mock"`, `" REPLACE_ME "`}, {"blank secondary", `"other"`, `" "`}, {"blank model", `"gpt-6.1-terra"`, `" "`}, {"unsafe secondary model", `"gpt-6.1-terra"`, `"gpt 6.1"`},
 		{"provider null", `"apiKey":"mock"`, `"provider":null,"apiKey":"mock"`}, {"mode null", `"apiKey":"mock"`, `"mode":null,"apiKey":"mock"`},
 		{"threshold conflict", `"apiKey":"mock"`, `"mode":"allow_floor","apiKey":"mock"`}, {"primary response field", `"apiKey":"mock"`, `"maxOutputTokens":512,"apiKey":"mock"`},
 		{"primary legacy", `"maxDenyProbability":0.35`, `"minAllowProbability":0.85`}, {"secondary decisions", "openai-responses", "openai-decisions"},

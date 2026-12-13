@@ -400,7 +400,7 @@ func TestPrivateDiagnostics(t *testing.T) {
 			if err := json.Unmarshal(data, &row); err != nil {
 				t.Fatal(err)
 			}
-			for k, v := range map[string]string{"stage": "review", "tool_family": "other", "sandbox_state": "not_applicable", "sandbox_source": "none", "decision": tc.decision, "retained_turns_bucket": "1-5", "retained_bytes_bucket": "1-2k", "policy_version": "v2", "prompt_version": "v2"} {
+			for k, v := range map[string]string{"stage": "review", "tool_family": "other", "sandbox_state": "not_applicable", "sandbox_source": "none", "decision": tc.decision, "retained_turns_bucket": "1-5", "retained_bytes_bucket": "1-2k", "policy_version": "v2", "prompt_version": "v2", "model": "gpt-6-luna"} {
 				if row[k] != v {
 					t.Errorf("incorrect %s: %v", k, row[k])
 				}
@@ -630,7 +630,7 @@ func TestStandaloneVerdictPrivacy(t *testing.T) {
 	invoke(t, f.home, f.input("run_command", `{"CommandLine":"ls","BypassSandbox":false}`), "allow")
 	data, err := os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
 	var event map[string]any
-	if err != nil || json.Unmarshal(data, &event) != nil || event["decision_source"] != "primary" || event["prompt_version"] != "v3-responses" || event["policy_version"] != "v3" || event["allow_probability"] != nil || event["effective_floor"] != nil || event["output_tokens"] != float64(15) || bytes.Contains(data, []byte("CANARY")) || bytes.Contains(data, []byte("terra")) {
+	if err != nil || json.Unmarshal(data, &event) != nil || event["decision_source"] != "primary" || event["model"] != "gpt-6.1-terra" || event["escalation_model"] != nil || event["prompt_version"] != "v3-responses" || event["policy_version"] != "v3" || event["allow_probability"] != nil || event["effective_floor"] != nil || event["output_tokens"] != float64(15) || bytes.Contains(data, []byte("CANARY")) {
 		t.Fatal(err, string(data))
 	}
 }
