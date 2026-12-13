@@ -53,11 +53,24 @@ func trustedDescriptor(sd *windows.SECURITY_DESCRIPTOR, private bool) bool {
 
 // Protect new files and directories at creation, before any data is written.
 func privateAttributes() (*windows.SecurityAttributes, error) {
+	return attributes("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;")
+}
+
+func PipeAttributes() (*windows.SecurityAttributes, error) {
+	return attributes("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;")
+}
+
+func TrustedPipe(h windows.Handle) bool {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	return err == nil && trustedDescriptor(sd, true)
+}
+
+func attributes(prefix string) (*windows.SecurityAttributes, error) {
 	token, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return nil, err
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + token.User.Sid.String() + ")")
+	sd, err := windows.SecurityDescriptorFromString(prefix + token.User.Sid.String() + ")")
 	if err != nil {
 		return nil, err
 	}

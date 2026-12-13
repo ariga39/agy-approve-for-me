@@ -3,6 +3,7 @@ package transcript
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -126,9 +127,25 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]LogEvidence) 
 				return ErrUntrusted
 			}
 		}
-		reader := bufio.NewReader(f)
 		start, oldest := len(turns), len(turns)
-		assistants := 0
+		budget := left
+		digest := sha256.New()
+		cached, err := resume(f, before, role, p.Relays, digest)
+		if err != nil {
+			return err
+		}
+		left -= cached.humanBytes
+		if left < 0 {
+			return ErrOverBudget
+		}
+		turns = append(turns, cached.turns...)
+		assistants := cached.omitted
+		for _, t := range cached.turns {
+			if t.Role == "assistant" {
+				assistants++
+			}
+		}
+		reader := bufio.NewReader(io.TeeReader(f, digest))
 		retain := func(turn Turn) error {
 			if turn.Role == "assistant" {
 				assistants++
@@ -147,8 +164,8 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]LogEvidence) 
 			turns = append(turns, turn)
 			return nil
 		}
-		var consumed int64
-		records := false
+		consumed := cached.consumed
+		records := consumed > 0
 		for {
 			line, e := reader.ReadBytes('\n')
 			if e != nil && e != io.EOF {
@@ -178,10 +195,18 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]LogEvidence) 
 					return ErrInvalid
 				}
 				if file.Size() > consumed {
+					if len(line) > 0 {
+						return ErrInvalid
+					}
 					continue
 				}
+				log := LogEvidence{file, turns[start:], max(0, assistants-maxAssistantTurns)}
+				// An unterminated final record can still change on append.
+				if len(line) == 0 {
+					remember(path, role, p.Relays, log, consumed, budget-left, digest)
+				}
 				if logs != nil {
-					*logs = append(*logs, LogEvidence{file, turns[start:], max(0, assistants-maxAssistantTurns)})
+					*logs = append(*logs, log)
 				}
 				return nil
 			}
@@ -473,5 +498,6 @@ func parseTurn(line []byte, role string, p config.Policy) (*Turn, error) {
 		}
 		body = body[:end] + truncated
 	}
-	return &Turn{role, body}, nil
+	// A cached substring must not retain an entire metadata trailer.
+	return &Turn{role, strings.Clone(body)}, nil
 }

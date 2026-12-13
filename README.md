@@ -44,6 +44,8 @@ CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 }
 ```
 
+The hook starts a per-user background process (`--daemon`) to reuse reviewer connections and parsed history. It uses a private Unix socket or Windows named pipe, drains on upgrade, and exits after 10 minutes idle. If startup takes longer than about 200 ms, the hook runs directly. Add `--no-daemon` to the hook command for direct mode.
+
 For unattended use, configure `~/.gemini/antigravity-cli/settings.json` with `"toolPermission": "always-proceed"`, `"enableTerminalSandbox": true`, and native Deny rules for `read_file(~/.config/agy-approve-for-me/*)` and `write_file(~/.config/agy-approve-for-me/*)`.
 
 > **Upgrading from earlier versions:** `config.json` rejects unknown fields fail-closed. Before removing the retired `policy` fields (`protectedPaths`, `protectedBasenames`, `trustedRuleFiles`, `sanctionedRemotes`), move any rules from external rule files and any custom path/basename restrictions you still want enforced semantically into `policy.standingRules` (note that Stage 3 semantic review does not perform local symlink/path resolution and is not equivalent to the former local checks—rely on OS sandboxing and host permissions for hard path isolation).

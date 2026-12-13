@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/ariga39/agy-approve-for-me/internal/evidence"
@@ -52,19 +53,39 @@ func Expand(home, path string) string {
 
 var invalid = errors.New("invalid host configuration")
 
-func Load(home string) (Config, error) {
+// Cache holds the daemon's last validated configuration. Callers must treat
+// the returned configuration and its slices as immutable.
+type Cache struct {
+	mu   sync.Mutex
+	last Config
+}
+
+func Load(home string) (Config, error) { return (*Cache)(nil).Load(home) }
+
+func (cache *Cache) Load(home string) (Config, error) {
 	var c Config
 	reader, e := openConfig(home)
 	if e != nil {
 		return c, e
 	}
 	defer reader.Close()
-	if err := decode(reader, &c, true); err != nil {
-		return c, err
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return c, invalid
 	}
 	file, e := reader.Finish()
 	if e != nil {
 		return c, invalid
+	}
+	if cache != nil {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if len(cache.last.Files) == 1 && cache.last.Files[0] == file {
+			return cache.last, nil
+		}
+	}
+	if err := decodeBytes(data, &c, true); err != nil {
+		return c, err
 	}
 	c.Files = []evidence.FileEvidence{file}
 
@@ -89,6 +110,9 @@ func Load(home string) (Config, error) {
 		if !pathutil.Absolute(c.Audit.Path) {
 			return c, invalid
 		}
+	}
+	if cache != nil {
+		cache.last = c
 	}
 	return c, nil
 }
@@ -152,7 +176,14 @@ func isASCII(s string) bool {
 
 func decode(r io.Reader, c *Config, full bool) error {
 	data, err := io.ReadAll(r)
-	if err != nil || strictjson.CheckKeys(data, func(key, folded string) bool {
+	if err != nil {
+		return invalid
+	}
+	return decodeBytes(data, c, full)
+}
+
+func decodeBytes(data []byte, c *Config, full bool) error {
+	if strictjson.CheckKeys(data, func(key, folded string) bool {
 		// Preserve ASCII aliases without letting Unicode spellings bind ASCII fields.
 		return isASCII(key) || !isASCII(folded)
 	}) != nil {

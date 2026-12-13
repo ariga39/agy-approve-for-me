@@ -70,7 +70,14 @@ func providerFor(name string) Provider {
 	return nil
 }
 
-var client = http.Client{Transport: &http.Transport{IdleConnTimeout: 90 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+var client = http.Client{
+	Transport: &http.Transport{
+		ForceAttemptHTTP2:   true,
+		IdleConnTimeout:     90 * time.Second,
+		MaxIdleConnsPerHost: 8,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 func canDispatch(ctx context.Context, now, latestStart time.Time) bool {
 	end, ok := ctx.Deadline()
