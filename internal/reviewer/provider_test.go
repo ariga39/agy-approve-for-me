@@ -521,23 +521,32 @@ func TestStandaloneVerdictBindsLiteralTarget(t *testing.T) {
 		}
 	}
 	c := config.Config{API: config.API{Provider: config.OpenAIResponses, Mode: config.Verdict}}
-	in := policy.Input{HookEventName: "PreToolUse", Cwd: home, WorkspacePaths: []string{home}, ToolCall: policy.Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": json.RawMessage(`"cat note"`)}}}
+	in := policy.Input{HookEventName: "PreToolUse", Cwd: home, WorkspacePaths: []string{home}, ToolCall: policy.Call{Name: "run_command", Args: map[string]json.RawMessage{}}}
 	target := func(dest string) Plan {
 		if err := os.Symlink(dest, home+"/note"); err != nil {
 			t.Fatal(err)
 		}
 		return Prepare(home, home+"/gate", c, in)
 	}
-	a := target("a")
-	if !a.SameTarget(Prepare(home, home+"/gate", c, in)) {
-		t.Fatal("unchanged shell target was unstable")
-	}
-	if err := os.Remove(home + "/note"); err != nil {
-		t.Fatal(err)
-	}
-	b := target("b")
-	if a.SameTarget(b) || a.Result.PolicyVersion != "v3" || a.Result.PromptVersion != "v3-responses" {
-		t.Fatal("standalone verdict lost v3 target binding")
+	for _, line := range []string{"cat note", "cat note | head", "cat a; cat note"} {
+		in.ToolCall.Args["CommandLine"], _ = json.Marshal(line)
+		a := target("a")
+		if !a.SameTarget(Prepare(home, home+"/gate", c, in)) {
+			t.Fatalf("unchanged shell target was unstable: %s", line)
+		}
+		if line != "cat note" && (a.assessment.LiteralInspection || a.assessment.TargetScope != "" || a.assessment.Grant != policy.NoGrant) {
+			t.Fatalf("compound command received inspection facts: %s", line)
+		}
+		if err := os.Remove(home + "/note"); err != nil {
+			t.Fatal(err)
+		}
+		b := target("b")
+		if a.SameTarget(b) || a.Result.PolicyVersion != "v3" || a.Result.PromptVersion != "v3-responses" {
+			t.Fatalf("standalone verdict lost v3 target binding: %s", line)
+		}
+		if err := os.Remove(home + "/note"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

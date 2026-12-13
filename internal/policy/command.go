@@ -29,12 +29,10 @@ func (a *PolicyOutcome) inspect(home, cmd string, in Input, brain, canonical str
 	if len(cmd) > maxShellBytes || strings.IndexByte(cmd, 0) >= 0 {
 		return
 	}
-	operands, ok := inspectionOperands(cmd)
-	if !ok {
-		return
-	}
-	// Keep tracking literal targets even when a grant or fact is unavailable.
-	literal := reportFacts && exists && !a.SensitiveTarget
+	// A literal pipeline stage can identify a target for freshness without
+	// establishing read-only behavior for the whole command.
+	operands, single := inspectionOperands(cmd)
+	literal := single && reportFacts && exists && !a.SensitiveTarget
 	for key, value := range in.ToolCall.Args {
 		if !inspectionField(key, value) {
 			literal = false

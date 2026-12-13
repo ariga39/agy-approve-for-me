@@ -8,20 +8,43 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-// Require one complete command. Verify the gaps as well as the parsed
-// words so comments, terminators and escaped newlines cannot disappear.
 func inspectionOperands(line string) ([]string, bool) {
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(line), "")
-	if err != nil || len(file.Stmts) != 1 {
+	if err != nil {
 		return nil, false
 	}
-	stmt := file.Stmts[0]
-	call, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok || stmt.Background || stmt.Negated || len(stmt.Redirs) != 0 || len(call.Assigns) != 0 || len(call.Args) == 0 {
+	var operands []string
+	single := false
+	// Follow lists and pipelines, without entering substitutions or scripts.
+	syntax.Walk(file, func(node syntax.Node) bool {
+		switch n := node.(type) {
+		case *syntax.File, *syntax.BinaryCmd:
+			return true
+		case *syntax.Stmt:
+			call, ok := n.Cmd.(*syntax.CallExpr)
+			if !ok {
+				return true
+			}
+			if paths, ok := bashOperands(line, call); ok {
+				operands = append(operands, paths...)
+				single = len(file.Stmts) == 1 && n == file.Stmts[0] &&
+					!n.Background && !n.Negated && len(n.Redirs) == 0 &&
+					strings.Trim(line[:call.Pos().Offset()], " \t") == "" &&
+					strings.Trim(line[call.End().Offset():], " \t") == ""
+			}
+		}
+		return false
+	})
+	return operands, single
+}
+
+// Verify gaps as well as parsed words so escaped newlines cannot disappear.
+func bashOperands(line string, call *syntax.CallExpr) ([]string, bool) {
+	if len(call.Assigns) != 0 || len(call.Args) == 0 {
 		return nil, false
 	}
 	words := make([]string, len(call.Args))
-	end := uint(0)
+	end := call.Pos().Offset()
 	for i, arg := range call.Args {
 		if len(arg.Parts) != 1 || strings.Trim(line[end:arg.Pos().Offset()], " \t") != "" {
 			return nil, false
@@ -52,9 +75,6 @@ func inspectionOperands(line string) ([]string, bool) {
 			return nil, false
 		}
 		words[i] = value
-	}
-	if strings.Trim(line[end:], " \t") != "" {
-		return nil, false
 	}
 	args := words[1:]
 	switch words[0] {

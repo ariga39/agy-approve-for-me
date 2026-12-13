@@ -307,6 +307,11 @@ func TestSensitiveTargetsRetainEvidence(t *testing.T) {
 			{"edit_file", "Path", "alias"},
 			{"ask_question", "FilePath", "alias"},
 			{"run_command", "CommandLine", "cat alias"},
+			{"run_command", "CommandLine", "cat alias | head"},
+			{"run_command", "CommandLine", "cat a | cat 'alias'"},
+			{"run_command", "CommandLine", "cat alias | cat $dynamic"},
+			{"run_command", "CommandLine", "cat a; cat alias"},
+			{"run_command", "CommandLine", "cat alias && cat a"},
 		} {
 			raw, _ := json.Marshal(tc.value)
 			in.ToolCall = Call{Name: tc.tool, Args: map[string]json.RawMessage{tc.key: raw}}

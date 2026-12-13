@@ -18,14 +18,15 @@ type psCommand struct {
 }
 
 type psScript struct {
-	source string
-	lang   *ts.Language
-	cmd    psCommand
-	nodes  int
+	source   string
+	lang     *ts.Language
+	operands []string
+	commands int
+	nodes    int
 }
 
 func inspectionOperands(src string) ([]string, bool) {
-	if strings.ContainsAny(src, "‘’“”–—―|") {
+	if strings.ContainsAny(src, "‘’“”–—―") {
 		return nil, false
 	}
 	p := psScript{source: src, lang: powershell.Language()}
@@ -35,10 +36,11 @@ func inspectionOperands(src string) ([]string, bool) {
 	}
 	defer tree.Release()
 	root := tree.RootNode()
-	if tree.ParseStopReason() != ts.ParseStopAccepted || root == nil || root.HasError() || !p.walk(root, 0) {
+	if tree.ParseStopReason() != ts.ParseStopAccepted || root == nil || root.HasError() {
 		return nil, false
 	}
-	return p.cmd.inspectionOperands()
+	valid := p.walk(root, 0)
+	return p.operands, valid && p.commands == 1 && !strings.Contains(src, "|")
 }
 
 func (p *psScript) text(n *ts.Node) string {
@@ -66,26 +68,29 @@ func (p *psScript) walk(n *ts.Node, depth int) bool {
 			return false
 		}
 	}
+	// Visit sibling stages even if one cannot establish a literal inspection.
+	valid := true
 	for i := 0; i < n.ChildCount(); i++ {
 		if !p.walk(n.Child(i), depth+1) {
-			return false
+			if p.nodes > maxShellNodes {
+				return false
+			}
+			valid = false
 		}
 	}
-	return kind != "command" || p.command(n)
+	return valid && (kind != "command" || p.command(n))
 }
 
 func (p *psScript) command(n *ts.Node) bool {
+	var cmd psCommand
 	end := n.StartByte()
-	if p.cmd.name != "" || strings.TrimSpace(p.source[:end]) != "" || strings.TrimSpace(p.source[n.EndByte():]) != "" {
-		return false
-	}
 	for _, child := range n.Children() {
 		switch child.Type(p.lang) {
 		case "command_name":
 			if child.StartByte() != end {
 				return false
 			}
-			p.cmd.name = p.text(child)
+			cmd.name = p.text(child)
 			end = child.EndByte()
 		case "command_elements":
 			for _, elem := range child.Children() {
@@ -107,13 +112,19 @@ func (p *psScript) command(n *ts.Node) bool {
 					return false
 				}
 				end = elem.EndByte()
-				p.cmd.args = append(p.cmd.args, word)
+				cmd.args = append(cmd.args, word)
 			}
 		default:
 			return false
 		}
 	}
-	return end <= n.EndByte() && strings.TrimSpace(p.source[end:n.EndByte()]) == ""
+	if end > n.EndByte() || strings.TrimSpace(p.source[end:n.EndByte()]) != "" {
+		return false
+	}
+	paths, ok := cmd.inspectionOperands()
+	p.operands = append(p.operands, paths...)
+	p.commands++
+	return ok && strings.TrimSpace(p.source[:n.StartByte()]) == "" && strings.TrimSpace(p.source[n.EndByte():]) == ""
 }
 
 // Decode one CST-delimited literal without evaluating expressions.
