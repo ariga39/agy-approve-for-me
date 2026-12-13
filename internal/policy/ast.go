@@ -10,14 +10,6 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-const (
-	maxShellBytes = 64 << 10
-	maxShellNodes = 16384
-	maxShellDepth = 96
-	maxShellWork  = 65536
-	maxShellDirs  = 32
-)
-
 // Nested source, wrapper dispatch and alternate directory candidates share
 // one analysis. No parser diagnostics or fragments leave the policy.
 type shellAnalysis struct {

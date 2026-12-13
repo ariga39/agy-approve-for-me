@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -67,9 +66,6 @@ func TestEscalatedFreshness(t *testing.T) {
 				t.Fatal(err)
 			}
 			in := policy.Input{HookEventName: "PreToolUse", Cwd: home, WorkspacePaths: []string{home}, Session: transcript.Session{ConversationID: id, TranscriptPath: log}, ToolCall: policy.Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": json.RawMessage(`"cat note"`)}}}
-			if runtime.GOOS == "windows" && (tc.name == "target" || tc.name == "protected") {
-				in.ToolCall = policy.Call{Name: "read_file", Args: map[string]json.RawMessage{"Path": json.RawMessage(`"note"`)}}
-			}
 			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := calls.Add(1)
@@ -109,6 +105,7 @@ func TestEscalatedFreshness(t *testing.T) {
 			}
 			write(path, cfg)
 			loads := 0
+			start := time.Now()
 			load := func(dir string) (config.Config, error) {
 				loads++
 				if loads == 2 || tc.name == "second drift" && loads == 3 {
@@ -136,14 +133,16 @@ func TestEscalatedFreshness(t *testing.T) {
 				}
 				c, err := config.Load(dir)
 				if tc.name == "late postcheck" {
-					c.API.TimeoutMs = 1000
+					// Leave room for cold parser initialization and both requests
+					// under -race, then cross the API deadline during revalidation.
+					const timeout = 3 * time.Second
+					c.API.TimeoutMs = timeout.Milliseconds()
 					if loads == 2 {
-						time.Sleep(time.Second)
+						time.Sleep(time.Until(start.Add(timeout)))
 					}
 				}
 				return c, err
 			}
-			start := time.Now()
 			var opts Options
 			if tc.name == "retry exhausted" {
 				opts.MinimumRetryTime = Budget

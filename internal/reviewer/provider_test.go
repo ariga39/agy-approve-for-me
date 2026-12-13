@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -504,9 +503,6 @@ func TestStandaloneVerdictBindsLiteralTarget(t *testing.T) {
 	}
 	c := config.Config{API: config.API{Provider: config.OpenAIResponses, Mode: config.Verdict}}
 	in := policy.Input{HookEventName: "PreToolUse", Cwd: home, WorkspacePaths: []string{home}, ToolCall: policy.Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": json.RawMessage(`"cat note"`)}}}
-	if runtime.GOOS == "windows" {
-		in.ToolCall = policy.Call{Name: "read_file", Args: map[string]json.RawMessage{"Path": json.RawMessage(`"note"`)}}
-	}
 	target := func(dest string) Plan {
 		if err := os.Symlink(dest, home+"/note"); err != nil {
 			t.Fatal(err)
