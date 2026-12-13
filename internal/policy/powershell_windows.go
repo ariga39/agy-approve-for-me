@@ -2,116 +2,57 @@ package policy
 
 import (
 	"strings"
-	"unicode"
 
 	ts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars/powershell"
 )
 
-// The grammar owns token boundaries. Keep partially understood calls for
-// positive checks, but require full source coverage for inspection evidence.
+const (
+	maxShellNodes = 16384
+	maxShellDepth = 96
+)
+
 type psCommand struct {
-	name     string
-	args     []string
-	fallback bool
+	name string
+	args []string
 }
 
 type psScript struct {
-	source    string
-	lang      *ts.Language
-	commands  []psCommand
-	literal   bool
-	recovered bool
+	source string
+	lang   *ts.Language
+	cmd    psCommand
+	nodes  int
 }
 
-func (a *windowsAnalysis) parse(src string, depth int) (*psScript, Result) {
-	a.bytes += len(src)
-	if a.bytes > maxShellBytes || depth >= maxShellDepth || strings.IndexByte(src, 0) >= 0 {
-		return nil, Deny
+func inspectionOperands(src string) ([]string, bool) {
+	if strings.ContainsAny(src, "‘’“”–—―|") {
+		return nil, false
 	}
-	input := nativeParseSource(src)
-	p := &psScript{source: src, lang: powershell.Language(), literal: input == src && !strings.ContainsAny(src, "‘’“”–—―|")}
-	tree, err := ts.NewParser(p.lang).Parse([]byte(input))
+	p := psScript{source: src, lang: powershell.Language()}
+	tree, err := ts.NewParser(p.lang).Parse([]byte(src))
 	if err != nil || tree == nil {
-		return nil, Deny
+		return nil, false
 	}
 	defer tree.Release()
-	switch tree.ParseStopReason() {
-	case ts.ParseStopIterationLimit, ts.ParseStopStackDepthLimit, ts.ParseStopNodeLimit,
-		ts.ParseStopMemoryBudget, ts.ParseStopReuseBudget, ts.ParseStopTimeout,
-		ts.ParseStopCancelled, ts.ParseStopInvariantViolation:
-		return nil, Deny
-	}
 	root := tree.RootNode()
-	if root == nil {
-		return nil, Deny
+	if tree.ParseStopReason() != ts.ParseStopAccepted || root == nil || root.HasError() || !p.walk(root, 0) {
+		return nil, false
 	}
-	p.recovered = tree.ParseStopReason() != ts.ParseStopAccepted || root.HasError()
-	if !p.walk(root, depth, &a.nodes) {
-		return nil, Deny
-	}
-	p.literal = p.literal && !p.recovered && len(p.commands) == 1
-	if p.recovered {
-		p.recoverHazards()
-	}
-	return p, Review
-}
-
-// Mask only the first '=' of a bare native --option=value, as in Codex.
-// Preserve byte offsets and use the original spelling for all node values.
-func nativeParseSource(src string) string {
-	if !strings.Contains(src, "--") || !strings.Contains(src, "=") {
-		return src
-	}
-	input := []byte(src)
-	offset := 0
-	for _, token := range strings.FieldsFunc(src, func(r rune) bool {
-		return unicode.IsSpace(r) || strings.ContainsRune("|&;#><(){}", r)
-	}) {
-		start := offset + strings.Index(src[offset:], token)
-		offset = start + len(token)
-		if !strings.HasPrefix(token, "--") || strings.ContainsAny(token, "$@'\"[]`,") {
-			continue
-		}
-		if i := strings.IndexByte(token, '='); i > 2 && i+1 < len(token) {
-			input[start+i] = ' '
-		}
-	}
-	return string(input)
-}
-
-// Error recovery can omit a command or a redirect altogether. Check
-// additional candidates from the original text for positive hazards only.
-// These fields never supply inspection evidence or replace the CST walk.
-func (p *psScript) recoverHazards() {
-	for _, segment := range strings.FieldsFunc(p.source, func(r rune) bool {
-		return strings.ContainsRune(";|&(){}\r\n", r)
-	}) {
-		fields := strings.FieldsFunc(segment, func(r rune) bool {
-			return unicode.IsSpace(r) || strings.ContainsRune("<>,", r)
-		})
-		if len(fields) == 0 {
-			continue
-		}
-		for i, field := range fields {
-			fields[i] = strings.Trim(field, "'\"")
-		}
-		p.commands = append(p.commands, psCommand{name: fields[0], args: fields[1:], fallback: true})
-	}
+	return p.cmd.inspectionOperands()
 }
 
 func (p *psScript) text(n *ts.Node) string {
 	return p.source[n.StartByte():n.EndByte()]
 }
 
-func (p *psScript) walk(n *ts.Node, depth int, nodes *int) bool {
-	*nodes++
-	if *nodes > maxShellNodes || depth >= maxShellDepth || n == nil ||
+func (p *psScript) walk(n *ts.Node, depth int) bool {
+	p.nodes++
+	if p.nodes > maxShellNodes || depth >= maxShellDepth || n == nil ||
 		n.StartByte() > n.EndByte() || int(n.EndByte()) > len(p.source) {
 		return false
 	}
 	if n.IsError() || n.IsMissing() {
-		p.recovered = true
+		return false
 	}
 	kind := n.Type(p.lang)
 	if n.IsNamed() {
@@ -122,94 +63,60 @@ func (p *psScript) walk(n *ts.Node, depth int, nodes *int) bool {
 			"expandable_string_literal", "integer_literal", "decimal_integer_literal":
 		default:
 			// This also excludes comments (#requires), declarations and redirects.
-			p.literal = false
+			return false
 		}
 	}
 	for i := 0; i < n.ChildCount(); i++ {
-		if !p.walk(n.Child(i), depth+1, nodes) {
+		if !p.walk(n.Child(i), depth+1) {
 			return false
 		}
 	}
-	switch kind {
-	case "command":
-		p.command(n)
-	case "redirected_file_name":
-		target, _ := psValue(strings.TrimSpace(p.text(n)))
-		p.commands = append(p.commands, psCommand{args: []string{target}})
-	}
-	return true
+	return kind != "command" || p.command(n)
 }
 
-func (p *psScript) command(n *ts.Node) {
-	var cmd psCommand
+func (p *psScript) command(n *ts.Node) bool {
 	end := n.StartByte()
-	p.literal = p.literal && strings.TrimSpace(p.source[:end]) == "" && strings.TrimSpace(p.source[n.EndByte():]) == ""
+	if p.cmd.name != "" || strings.TrimSpace(p.source[:end]) != "" || strings.TrimSpace(p.source[n.EndByte():]) != "" {
+		return false
+	}
 	for _, child := range n.Children() {
 		switch child.Type(p.lang) {
-		case "command_name", "command_name_expr":
-			var ok bool
-			cmd.name, ok = psValue(p.text(child))
-			p.literal = p.literal && ok && child.StartByte() == end && independentName(cmd.name)
+		case "command_name":
+			if child.StartByte() != end {
+				return false
+			}
+			p.cmd.name = p.text(child)
 			end = child.EndByte()
 		case "command_elements":
 			for _, elem := range child.Children() {
-				switch elem.Type(p.lang) {
-				case "command_argument_sep", "redirection", "comment", ",":
+				kind := elem.Type(p.lang)
+				switch kind {
+				case "command_argument_sep":
 					continue
 				case "array_literal_expression":
-					if elem.NamedChildCount() > 1 {
-						p.literal = false
-						for _, item := range elem.Children() {
-							if item.Type(p.lang) == "unary_expression" {
-								word, _ := psValue(p.text(item))
-								cmd.args = append(cmd.args, word)
-							}
-						}
-						continue
+					if elem.NamedChildCount() != 1 {
+						return false
 					}
 				case "generic_token", "command_parameter":
 				default:
-					p.literal = false
+					return false
 				}
 				word, ok := psValue(p.text(elem))
-				if strings.HasPrefix(word, "-") && elem.Type(p.lang) != "command_parameter" {
-					p.literal = false
+				if !ok || strings.HasPrefix(word, "-") && kind != "command_parameter" ||
+					elem.StartByte() <= end || strings.Trim(p.source[end:elem.StartByte()], " \t") != "" {
+					return false
 				}
-				p.literal = p.literal && ok && elem.StartByte() > end &&
-					strings.Trim(p.source[end:elem.StartByte()], " \t") == "" && independentArgument(word)
 				end = elem.EndByte()
-				cmd.args = append(cmd.args, word)
+				p.cmd.args = append(p.cmd.args, word)
 			}
 		default:
-			p.literal = false
-		}
-	}
-	p.literal = p.literal && end <= n.EndByte() && strings.TrimSpace(p.source[end:n.EndByte()]) == ""
-	p.commands = append(p.commands, cmd)
-}
-
-// Mirror Codex's independence boundary even for strings that can be
-// interpreted using shell state. A dependent script still gets hazard checks.
-func independentName(name string) bool {
-	switch strings.ToLower(name) {
-	case "using", "set-alias", "sal", "new-alias", "nal", "set-item", "si", "new-item", "ni":
-		return false
-	}
-	return true
-}
-
-func independentArgument(arg string) bool {
-	lower := strings.ToLower(arg)
-	for _, marker := range []string{"start-process", "invoke-item", "shellexecute", "shell.application"} {
-		if strings.Contains(lower, marker) {
 			return false
 		}
 	}
-	return true
+	return end <= n.EndByte() && strings.TrimSpace(p.source[end:n.EndByte()]) == ""
 }
 
-// Decode one CST-delimited value. A false result retains the spelling for
-// positive path checks only. Never evaluate expressions or interpolate data.
+// Decode one CST-delimited literal without evaluating expressions.
 func psValue(raw string) (string, bool) {
 	if len(raw) >= 2 && raw[0] == '\'' && raw[len(raw)-1] == '\'' {
 		s := raw[1 : len(raw)-1]

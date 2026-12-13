@@ -47,7 +47,7 @@ func validDiagnostics(r reviewer.Result, decision string) bool {
 		oneOf(r.VerdictRisk, "", "low", "moderate", "high", "critical") && r.PolicyVersion == policy && r.PromptVersion == prompt && oneOf(r.Stage, "policy", "history", "review") &&
 		oneOf(decision, "allow", "deny") &&
 		oneOf(r.ToolFamily, reviewer.ReadFile, reviewer.WriteFile, reviewer.EditFile, reviewer.RunCommand, reviewer.UIBuiltin, reviewer.Other) &&
-		oneOf(r.FailureClass, "", reviewer.InvalidInput, reviewer.InvalidConfig, reviewer.ProtectedTarget, reviewer.DestructiveCommand, reviewer.InvalidSandboxFlag,
+		oneOf(r.FailureClass, "", reviewer.InvalidInput, reviewer.InvalidConfig, reviewer.InvalidSandboxFlag,
 			reviewer.HistoryOverBudget, reviewer.HistoryInvalid, reviewer.HistoryUntrusted, reviewer.AuthorizationChanged,
 			reviewer.ReviewerTransport, reviewer.ReviewerHTTPStatus, reviewer.ReviewerDeadline, reviewer.ReviewerInvalidResponse, reviewer.ReviewerRefusal,
 			reviewer.ReasonCategoryDenied, reviewer.ViolationVeto, reviewer.CriticalRisk, reviewer.BelowThreshold,

@@ -119,7 +119,7 @@ func TestCascadeWire(t *testing.T) {
 	in := policy.Input{Cwd: scratch, HookEventName: "PreToolUse", Session: transcript.Session{ConversationID: id, TranscriptPath: log},
 		ToolCall: policy.Call{Name: "write_file", Args: map[string]json.RawMessage{"Path": json.RawMessage(`"note"`), "Content": json.RawMessage(`"OMITTED"`)}}}
 	p := Prepare(home, home+"/gate", c, in)
-	if p.assessment.Grant != policy.SessionScratch || !p.SameEvidence(Prepare(home, home+"/gate", c, in)) {
+	if p.assessment.Grant != policy.NoGrant || p.assessment.TargetScope != "session_scratch" || !p.SameEvidence(Prepare(home, home+"/gate", c, in)) {
 		t.Fatal("scratch redaction evidence changed", p.Result)
 	}
 	r := p.Review(context.Background(), c, in)

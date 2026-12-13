@@ -3,18 +3,16 @@
 package policy
 
 import (
-	"regexp"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
 )
 
-// Keep the proof language smaller than shell syntax. Only a single complete
-// literal command is eligible. Never strip an unrecognized suffix or operator.
-var literalLine = regexp.MustCompile(`^[ \t]*[a-z]+(?:[ \t]+(?:[a-zA-Z0-9_./%:+,-]+|'[a-zA-Z0-9_./%:+, -]*'|"[a-zA-Z0-9_./%:+, -]*"|'%s\\n'))*[ \t]*$`)
-
-func inspectionOperands(line string, file *syntax.File) ([]string, bool) {
-	if len(file.Stmts) != 1 || !literalLine.MatchString(line) {
+// Require one complete command. Verify the gaps as well as the parsed
+// words so comments, terminators and escaped newlines cannot disappear.
+func inspectionOperands(line string) ([]string, bool) {
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(line), "")
+	if err != nil || len(file.Stmts) != 1 {
 		return nil, false
 	}
 	stmt := file.Stmts[0]
@@ -23,11 +21,40 @@ func inspectionOperands(line string, file *syntax.File) ([]string, bool) {
 		return nil, false
 	}
 	words := make([]string, len(call.Args))
+	end := uint(0)
 	for i, arg := range call.Args {
-		words[i], ok = shellWord(arg, "")
-		if !ok {
+		if len(arg.Parts) != 1 || strings.Trim(line[end:arg.Pos().Offset()], " \t") != "" {
 			return nil, false
 		}
+		end = arg.End().Offset()
+		value := line[arg.Pos().Offset():end]
+		switch part := arg.Parts[0].(type) {
+		case *syntax.Lit:
+		case *syntax.SglQuoted:
+			if i == 0 || part.Dollar {
+				return nil, false
+			}
+			value = part.Value
+			if value == "%s\\n" {
+				words[i] = value
+				continue
+			}
+		case *syntax.DblQuoted:
+			if i == 0 || part.Dollar {
+				return nil, false
+			}
+			value = value[1 : len(value)-1]
+		default:
+			return nil, false
+		}
+		const literalChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./%:+,- "
+		if strings.Trim(value, literalChars) != "" {
+			return nil, false
+		}
+		words[i] = value
+	}
+	if strings.Trim(line[end:], " \t") != "" {
+		return nil, false
 	}
 	args := words[1:]
 	switch words[0] {

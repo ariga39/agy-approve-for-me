@@ -17,18 +17,6 @@ func windowsCommand(name string) string {
 		return "get-childitem"
 	case "cat", "gc", "type":
 		return "get-content"
-	case "cd", "sl", "chdir":
-		return "set-location"
-	case "ri", "rm", "del", "erase", "rd", "rmdir":
-		return "remove-item"
-	case "mv", "mi", "move":
-		return "move-item"
-	case "cp", "copy", "cpi":
-		return "copy-item"
-	case "sc":
-		return "set-content"
-	case "ac":
-		return "add-content"
 	}
 	return name
 }

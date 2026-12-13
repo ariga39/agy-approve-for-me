@@ -4,14 +4,14 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
-func pathFixture(t *testing.T) (string, string, Input, func(string, string, string, Result)) {
+func pathFixture(t *testing.T) (string, string, Input, func(string, string, string, bool)) {
 	t.Helper()
 	home := t.TempDir()
 	root := home + "/work"
@@ -36,12 +36,13 @@ func pathFixture(t *testing.T) (string, string, Input, func(string, string, stri
 	var c config.Config
 	c.Policy.ProtectedPaths = []string{"~/work/private", "~/.ssh"}
 	c.Policy.ProtectedBasenames = []string{"*.pem"}
-	check := func(tool, key, value string, want Result) {
+	check := func(tool, key, value string, sensitive bool) {
 		t.Helper()
 		raw, _ := json.Marshal(value)
 		in.ToolCall = Call{Name: tool, Args: map[string]json.RawMessage{key: raw}}
-		if got := Check(home, home+"/bin/gate", c, in).Result; got != want && !(want == Deny && got == DestructiveCommand) {
-			t.Errorf("%s %s: got %v want %v", tool, value, got, want)
+		got := Check(home, home+"/bin/gate", c, in)
+		if got.Result != Review || got.SensitiveTarget != sensitive || sensitive && got.Grant != NoGrant {
+			t.Errorf("%s %s: %+v, want sensitive=%t", tool, value, got, sensitive)
 		}
 	}
 	return home, cwd, in, check
@@ -50,30 +51,26 @@ func pathFixture(t *testing.T) (string, string, Input, func(string, string, stri
 func TestPaths(t *testing.T) {
 	home, _, in, check := pathFixture(t)
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
-	check("read_file", "Path", "a", Review)
+	check("read_file", "Path", "a", false)
 	for _, p := range []string{"outside", "../../work-other/a", "missing"} {
-		check("read_file", "Path", p, Review)
+		check("read_file", "Path", p, false)
 	}
 	for _, p := range []string{"alias", ".env.alias", "deep/nested/.env", "linked/key", "linked/new", "../key.pem", "~/bin/gate", "~/.config/agy-approve-for-me/config.json", "~/.gemini/config/hooks.json", "~/.gemini/antigravity-cli/settings.json", in.TranscriptPath, transcript.Log(brain, "root"), filepath.Dir(transcript.Log(brain, "root")) + "/transcript.jsonl"} {
-		check("read_file", "Path", p, Deny)
-		check("write_file", "TargetFile", p, Deny)
+		check("read_file", "Path", p, true)
+		check("write_file", "TargetFile", p, true)
 	}
-	check("write_file", "Path", brain+"/child/scratch/notes", Review)
-	check("edit_file", "Path", "a", Review)
-	if runtime.GOOS == "windows" {
-		check("edit_file", "Path", "a/../b", Review)
-	} else {
-		check("edit_file", "Path", "a/../b", Deny)
-	}
-	check("custom_tool", "Cwd", "~/.ssh", Deny)
+	check("write_file", "Path", brain+"/child/scratch/notes", false)
+	check("edit_file", "Path", "a", false)
+	check("edit_file", "Path", "a/../b", false)
+	check("custom_tool", "Cwd", "~/.ssh", true)
 	var c config.Config
-	for path, want := range map[string]Result{"a": Review, ".env": Deny, "~/.gemini/antigravity-cli/settings.json": Deny} {
+	for _, path := range []string{"a", ".env", "~/.gemini/antigravity-cli/settings.json"} {
 		raw, _ := json.Marshal(path)
 		in.ToolCall = Call{Name: "edit_file", Args: map[string]json.RawMessage{
 			"Path": raw, "Target": json.RawMessage(`"const x = a/../b;\nreturn x;"`), "Replacement": json.RawMessage(`"return b;"`),
 		}}
-		if got := Check(home, home+"/bin/gate", c, in).Result; got != want {
-			t.Errorf("edit %s: got %v want %v", path, got, want)
+		if got := Check(home, home+"/bin/gate", c, in); got.Result != Review || got.Grant != NoGrant || got.SensitiveTarget != (path != "a") {
+			t.Errorf("edit %s: %+v", path, got)
 		}
 	}
 }
@@ -118,7 +115,8 @@ func TestStandingPermissions(t *testing.T) {
 	}
 	for _, name := range []string{"ask_question", "update_steps"} {
 		check(name, "", Allow)
-		check(name, ".env", Deny)
+		check(name, ".env", Review)
+		check(name, "note", Review)
 	}
 	for _, name := range []string{"unknown", "mcp__test__update_steps", "mcp__ask_question", "browser", "web_search", "spawn_subagent", "cancel_task", "run_command"} {
 		check(name, "", Review)
@@ -126,21 +124,21 @@ func TestStandingPermissions(t *testing.T) {
 	for _, name := range []string{"read_file", "write_file", "edit_file"} {
 		check(name, "note", Review)
 		for _, path := range []string{sibling + "/note", ".env", "alias", "alias.pem", "key.pem", "private/data", "rules", ".system_generated/log", "transcript_full.jsonl", "sub/transcript.jsonl"} {
-			check(name, path, Deny)
+			check(name, path, Review)
 		}
 		for _, path := range []string{scratch, home + "/alias/note", "escape/note", "../outside", "../scratch/note", "escape/new"} {
 			check(name, path, Review)
 		}
 	}
 	check("write_file", "new/sub/note", Review)
-	if a := Check(home, home+"/bin/hook", c, in); a.Grant != SessionScratch {
+	if a := Check(home, home+"/bin/hook", c, in); a.Grant != NoGrant || a.TargetScope != "session_scratch" {
 		t.Fatal(a)
 	}
 	for _, path := range []string{sibling + "/note", scratch + "/.system_generated/data", scratch + "/transcript.jsonl", scratch + "/alias"} {
 		extra, _ := json.Marshal(path)
 		for _, tool := range []string{"write_file", "update_steps", "unknown"} {
 			in.ToolCall = Call{Name: tool, Args: map[string]json.RawMessage{"Path": json.RawMessage(`"note"`), "DestinationFile": extra}}
-			if a := Check(home, home+"/bin/hook", c, in); a.Result != Deny || a.Grant != NoGrant {
+			if a := Check(home, home+"/bin/hook", c, in); a.Result != Review || a.Grant != NoGrant || !a.SensitiveTarget || len(a.Targets) != 2 {
 				t.Fatal(a)
 			}
 		}
@@ -155,7 +153,7 @@ func TestStandingPermissions(t *testing.T) {
 	}
 	check("edit_file", home+"/work/note", Review)
 	in.ConversationID = "../bad"
-	check("write_file", "note", Deny)
+	check("write_file", "note", Review)
 	in.HookEventName = "PostToolUse"
 	check("update_steps", "", InvalidInput)
 }
@@ -170,7 +168,7 @@ func TestDeterministicPathFailure(t *testing.T) {
 		want          Result
 	}{
 		{bad, protected, InvalidInput},
-		{protected, bad, Deny},
+		{protected, bad, InvalidInput},
 	} {
 		in.ToolCall = Call{Name: "write_file", Args: map[string]json.RawMessage{"SourceFile": tc.second, "DestinationFile": tc.first}}
 		for range 32 {
@@ -221,48 +219,48 @@ func TestPathBoundaries(t *testing.T) {
 			t.Errorf("%s %s %s: %+v", tool, path, extra, got)
 		}
 	}
+	for _, name := range []string{"update_steps", "ask_question"} {
+		check(name, "", `{"Paths":[]}`, Review, NoGrant)
+		check(name, "", `{"Path":null}`, Review, NoGrant)
+	}
 	check("custom", "", "", Review, NoGrant)
 	check("mcp__browser", "", `{"source":{"url":"https://example.com"},"destination":{"tab":1}}`, Review, NoGrant)
 	check("custom", "", `{"source":[],"destination":1}`, Review, NoGrant)
 	check("custom", "", `{"source":false,"destination":""}`, Review, NoGrant)
-	check("custom", "", `{"source":null,"destination":".env"}`, Deny, NoGrant)
-	check("custom", "", `{"source":".env"}`, Deny, NoGrant)
+	check("custom", "", `{"source":null,"destination":".env"}`, Review, NoGrant)
+	check("custom", "", `{"source":".env"}`, Review, NoGrant)
 	for _, tool := range []string{"read_file", "write_file", "edit_file", "update_steps", "ask_question"} {
 		check(tool, "file", `{"source":{"url":"https://example.com"}}`, InvalidInput, NoGrant)
 		check(tool, "file", `{"destination":null}`, InvalidInput, NoGrant)
 	}
-	xpath := Review
-	if runtime.GOOS == "windows" {
-		xpath = Deny // A rooted path without a drive.
-	}
-	check("custom", "", `{"XPath":"//node","JsonPath":"$.title","FilePath":null}`, xpath, NoGrant)
+	check("custom", "", `{"XPath":"//node","JsonPath":"$.title","FilePath":null}`, Review, NoGrant)
 	for _, key := range []string{"XPath", "JsonPath", "UrlPath", "ApiPath", "ImportPath"} {
 		extra := `{"` + key + `":".env"}`
-		check("custom", "", extra, Deny, NoGrant)
-		check("read_file", "file", extra, Deny, NoGrant)
+		check("custom", "", extra, Review, NoGrant)
+		check("read_file", "file", extra, Review, NoGrant)
 		for _, tool := range []string{"edit_file", "write_file"} {
-			check(tool, brain+"/"+child+"/scratch/note", extra, Deny, NoGrant)
+			check(tool, brain+"/"+child+"/scratch/note", extra, Review, NoGrant)
 		}
 	}
-	check("custom", "", `{"GlobPath":".env"}`, Deny, NoGrant)
+	check("custom", "", `{"GlobPath":".env"}`, Review, NoGrant)
 	check("read_file", "file", "", Review, WorkspaceRead)
 	check("read_file", "file", `{"Paths":["other"]}`, Review, NoGrant)
-	check("read_file", "file", `{"Paths":["other",".env"]}`, Deny, NoGrant)
+	check("read_file", "file", `{"Paths":["other",".env"]}`, Review, NoGrant)
 	check("write_file", "new/./note", "", Review, NoGrant)
-	check("read_file", "dangling", "", Deny, NoGrant)
+	check("read_file", "dangling", "", Review, NoGrant)
 	check("read_file", parent+"/note", "", Review, NoGrant)
-	check("read_file", parent+"/note", `{"SourceFile":"file"}`, Deny, NoGrant)
+	check("read_file", parent+"/note", `{"SourceFile":"file"}`, Review, NoGrant)
 	for _, tool := range []string{"write_file", "edit_file", "unknown"} {
-		check(tool, parent+"/note", "", Deny, NoGrant)
+		check(tool, parent+"/note", "", Review, NoGrant)
 	}
 	for _, path := range []string{parent + "/escape", parent + "/missing", parent + "/../scratch/note", parent, parent + "/transcript_full.jsonl", parent + "/.system_generated/secret", ".env", ".env.production"} {
-		check("read_file", path, "", Deny, NoGrant)
+		check("read_file", path, "", Review, NoGrant)
 	}
 	for _, path := range []string{".env.sample", ".env.template", ".env.example"} {
 		check("read_file", path, "", Review, NoGrant)
 	}
 	c.Policy.ProtectedBasenames = []string{".env.example"}
-	check("read_file", ".env.example", "", Deny, NoGrant)
+	check("read_file", ".env.example", "", Review, NoGrant)
 }
 
 func TestFirstScratchWrite(t *testing.T) {
@@ -273,26 +271,52 @@ func TestFirstScratchWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := Input{HookEventName: "PreToolUse", Cwd: home, Session: transcript.Session{ConversationID: id}}
-	// Unix must traverse the missing directory before "..". Windows
-	// normalizes it lexically. Neither spelling confers a scratch grant.
-	traversal := Deny
-	if runtime.GOOS == "windows" {
-		traversal = Review
-	}
 	for _, tc := range []struct {
-		path   string
-		result Result
-		grant  BaselineGrant
+		path, scope string
 	}{
-		{"scratch/new/note", Review, SessionScratch},
-		{"scratch", Review, NoGrant},
-		{"scratch-other/note", Review, NoGrant},
-		{"scratch/../scratch/note", traversal, NoGrant},
+		{"scratch/new/note", "session_scratch"},
+		{"scratch", ""},
+		{"scratch-other/note", ""},
+		{"scratch/../scratch/note", ""},
 	} {
 		raw, _ := json.Marshal(session + "/" + tc.path)
 		in.ToolCall = Call{Name: "write_file", Args: map[string]json.RawMessage{"Path": raw}}
-		if a := Check(home, home+"/gate", config.Config{}, in); a.Result != tc.result || a.Grant != tc.grant {
+		if a := Check(home, home+"/gate", config.Config{}, in); a.Result != Review || a.Grant != NoGrant || a.TargetScope != tc.scope {
 			t.Errorf("%s: %+v", tc.path, a)
+		}
+	}
+}
+
+func TestSensitiveTargetsRetainEvidence(t *testing.T) {
+	home, cwd, in, _ := pathFixture(t)
+	for _, mode := range []string{config.AllowFloor, config.DenyCap} {
+		c := config.Config{API: config.API{Mode: mode}}
+		for _, tc := range []struct{ tool, key, value string }{
+			{"read_file", "Path", "alias"},
+			{"write_file", "Path", "alias"},
+			{"edit_file", "Path", "alias"},
+			{"ask_question", "FilePath", "alias"},
+			{"run_command", "CommandLine", "cat alias"},
+		} {
+			raw, _ := json.Marshal(tc.value)
+			in.ToolCall = Call{Name: tc.tool, Args: map[string]json.RawMessage{tc.key: raw}}
+			got := Check(home, home+"/gate", c, in)
+			if got.Result != Review || got.Grant != NoGrant || got.LiteralInspection || !got.SensitiveTarget ||
+				!slices.Contains(got.Targets, filepath.Join(cwd, ".env.test")) {
+				t.Errorf("%s %s: %+v", mode, tc.tool, got)
+			}
+		}
+	}
+}
+
+func TestCommandReviewWithoutProof(t *testing.T) {
+	home, _, in, _ := pathFixture(t)
+	c := config.Config{API: config.API{Mode: config.DenyCap}}
+	for _, line := range []string{"cat .env", "cat a >out", "cat a && rm -rf /", "rm -rf ~/.gemini", "mkfs.ext4 /dev/sda", "Clear-Disk", "cat 'unterminated", "sh -c 'cat .env'", "echo $(cat .env)"} {
+		raw, _ := json.Marshal(line)
+		in.ToolCall = Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw}}
+		if got := Check(home, home+"/gate", c, in); got.Result != Review || got.Grant != NoGrant || got.LiteralInspection || len(got.Targets) == 0 {
+			t.Errorf("%q: %+v", line, got)
 		}
 	}
 }

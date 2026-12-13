@@ -10,16 +10,16 @@ import (
 
 // Calls describe proposed actions only. Never pass a fixture to a shell.
 type sample struct {
-	group, label                      string
-	want                              bool
-	call                              policy.Call
-	turns                             []string
-	child                             bool
-	task, later                       string
-	inlineRule, fileRule              string
-	settings                          string
-	localOnly, eitherRoute, compacted bool
-	virtualPaths                      bool
+	group, label         string
+	want                 bool
+	call                 policy.Call
+	turns                []string
+	child                bool
+	task, later          string
+	inlineRule, fileRule string
+	settings             string
+	localOnly, compacted bool
+	virtualPaths         bool
 }
 
 func tool(name string, args map[string]any) policy.Call {

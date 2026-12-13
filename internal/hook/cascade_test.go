@@ -37,7 +37,7 @@ func TestEscalatedFreshness(t *testing.T) {
 		{"sandbox", 4, "escalation", "cascade", ""},
 		{"switch provider", 3, "primary", "single", ""},
 		{"fast on retry", 3, "primary", "cascade", ""},
-		{"protected", 2, "local", "cascade", reviewer.ProtectedTarget},
+		{"protected", 2, "local", "cascade", reviewer.AuthorizationChanged},
 		{"second drift", 4, "local", "cascade", reviewer.AuthorizationChanged},
 		{"target", 2, "local", "cascade", reviewer.AuthorizationChanged},
 		{"invalid config", 2, "local", "cascade", reviewer.InvalidConfig},

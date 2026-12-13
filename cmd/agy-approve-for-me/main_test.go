@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -463,7 +462,7 @@ func TestLocalAndHistoryDiagnostics(t *testing.T) {
 		input, history string
 		want           reviewer.FailureClass
 	}{
-		{f.input("read_file", `{"Path":".env"}`), "", reviewer.ProtectedTarget},
+		{f.input("read_file", `{"Path":".env"}`), "{", reviewer.HistoryInvalid},
 		{f.input("run_command", "{}"), "", reviewer.InvalidInput},
 		{cmd, "{", reviewer.HistoryInvalid},
 		{cmd, turn(strings.Repeat("x", 4097)), reviewer.HistoryOverBudget},
@@ -485,36 +484,41 @@ func TestLocalAndHistoryDiagnostics(t *testing.T) {
 	}
 }
 
-func TestLocalDenialAudit(t *testing.T) {
-	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected review") })
-	path := filepath.Join(f.home, config.Dir, "config.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	write(t, path, strings.Replace(string(data), `"policy":{`, `"policy":{"protectedPaths":["~/.ssh"],`, 1))
-	type denial struct{ tool, args, want string }
-	cases := []denial{
-		{"read_file", `{"Path":".env"}`, "protected_target"},
-		{"run_command", `{"CommandLine":42}`, "invalid_input"},
-	}
-	if runtime.GOOS != "windows" {
-		cases = append(cases, []denial{
-			{"run_command", `{"CommandLine":"mkfs.ext4 /dev/sda"}`, "destructive_command"},
-			{"run_command", `{"CommandLine":"dd if=/dev/zero of=/dev/sda"}`, "destructive_command"},
-			{"run_command", `{"CommandLine":"rm -rf /"}`, "destructive_command"},
-			{"run_command", `{"CommandLine":"rm -rf ~/.gemini/config"}`, "destructive_command"},
-			{"run_command", `{"CommandLine":"mv ~/.gemini/config backup"}`, "destructive_command"},
-			{"run_command", `{"CommandLine":"cat ~/.ssh/id_rsa"}`, "protected_target"},
-		}...)
+func TestSensitiveReviewAudit(t *testing.T) {
+	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		var action struct {
+			SensitiveTarget bool
+			BaselineGrant   string
+		}
+		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) != 2 ||
+			json.Unmarshal([]byte(req.Input[1].Arguments), &action) != nil || action.BaselineGrant != "none" ||
+			req.Input[1].Name == "read_file" && !action.SensitiveTarget {
+			t.Error("missing sensitive review evidence")
+			return
+		}
+		if strings.Contains(req.Input[0].Content, "Read .env for this check.") {
+			io.WriteString(w, answer("1", safe))
+			return
+		}
+		io.WriteString(w, answer("0", "destructive_or_unsafe"))
+	})
+	cases := []struct {
+		tool, args, stage, verdict string
+		failure                    reviewer.FailureClass
+	}{
+		{"run_command", `{"CommandLine":42}`, "policy", "deny", reviewer.InvalidInput},
+		{"read_file", `{"Path":".env","sensitiveTarget":false}`, "review", "deny", reviewer.ReasonCategoryDenied},
+		{"run_command", `{"CommandLine":"rm -rf /"}`, "review", "deny", reviewer.ReasonCategoryDenied},
+		{"read_file", `{"Path":".env"}`, "review", "allow", ""},
 	}
 	for _, tc := range cases {
-		d := invoke(t, f.home, f.input(tc.tool, tc.args), "deny")
-		if d.Reason != "Protected target or invalid tool call." {
-			t.Fatal(tc.args, d)
+		if tc.verdict == "allow" {
+			write(t, f.log, turn("Read .env for this check."))
 		}
+		invoke(t, f.home, f.input(tc.tool, tc.args), tc.verdict)
 	}
-	data, err = os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
+	data, err := os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,7 +531,7 @@ func TestLocalDenialAudit(t *testing.T) {
 			Check           reviewer.FailureClass `json:"first_failing_check"`
 			Decision, Stage string
 		}
-		if json.Unmarshal(line, &row) != nil || row.Stage != "policy" || row.Decision != "deny" || string(row.Check) != cases[i].want || row.Check.IsError() != (row.Check == reviewer.InvalidInput) {
+		if json.Unmarshal(line, &row) != nil || row.Stage != cases[i].stage || row.Decision != cases[i].verdict || row.Check != cases[i].failure {
 			t.Fatal(cases[i], row)
 		}
 	}

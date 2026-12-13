@@ -27,11 +27,9 @@ type Input struct {
 type Result int
 
 const (
-	Deny Result = iota
+	InvalidInput Result = iota
 	Allow
 	Review
-	InvalidInput
-	DestructiveCommand
 )
 
 func within(path, root string) bool {
@@ -77,6 +75,7 @@ type PolicyOutcome struct {
 	Targets           []string
 	TargetScope       string
 	LiteralInspection bool
+	SensitiveTarget   bool
 }
 
 func Check(home, exe string, c config.Config, in Input) PolicyOutcome {
@@ -137,21 +136,26 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		}
 		return false
 	}
+	// Compare both spellings, but keep canonical paths local for freshness.
+	sensitive := func(raw, real string) bool {
+		return protected(filepath.Clean(raw)) || isolated(brain, raw, in.ConversationID) ||
+			real != "" && (protected(real) || isolated(canonical, real, in.ConversationID))
+	}
 	var target, real string
 	var exists bool
-	pathCount := 0
-	parentRead, traversal := false, false
-	// Keep the first failing path check independent of map iteration order.
+	hasPath, traversal := false, false
+	// Keep freshness evidence independent of map iteration order.
 	for _, key := range slices.Sorted(maps.Keys(call.Args)) {
 		k := strings.ToLower(key)
 		// A suffix alone cannot establish a non-filesystem field. Check
 		// every possible target before granting or redacting a file call.
 		endpoint := k == "source" || k == "destination"
-		if !fileTool && !endpoint && string(call.Args[key]) == "null" {
-			continue
-		}
 		list := strings.HasSuffix(k, "paths") || k == "files"
 		if list || strings.HasSuffix(k, "path") || endpoint || k == "file" || k == "targetfile" || k == "filename" || k == "sourcefile" || k == "destinationfile" || k == "cwd" || k == "directory" {
+			hasPath = true
+			if !fileTool && !endpoint && string(call.Args[key]) == "null" {
+				continue
+			}
 			values := []json.RawMessage{call.Args[key]}
 			if list && (json.Unmarshal(call.Args[key], &values) != nil || values == nil) {
 				return InvalidInput
@@ -166,32 +170,21 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 					return InvalidInput
 				}
 				if !pathutil.Valid(path) {
-					return Deny
+					// Non-native path syntax cannot supply host evidence.
+					a.Targets = append(a.Targets, path)
+					continue
 				}
 				raw := absolute(home, in.Cwd, path)
 				up := hasParent(path) || !filepath.IsAbs(path) && hasParent(in.Cwd)
 				resolved, found := resolve(raw)
-				if !pathutil.Absolute(resolved) || protected(filepath.Clean(raw)) || protected(resolved) {
-					return Deny
-				}
-				if isolated(brain, raw, in.ConversationID) || isolated(canonical, resolved, in.ConversationID) {
-					if call.Name != "read_file" || key != "Path" || up || !parentArtifact(brain, canonical, raw, resolved, in.Session) {
-						return Deny
-					}
-					parentRead = true
-				}
-				a.Targets = append(a.Targets, resolved)
-				pathCount++
+				a.trackTarget(raw, resolved, sensitive)
 				if key == "Path" {
 					target, real, exists, traversal = raw, resolved, found, up
 				}
 			}
 		}
 	}
-	if parentRead && pathCount != 1 {
-		return Deny
-	}
-	if uiTool {
+	if uiTool && !hasPath {
 		return Allow
 	}
 	if call.Name == "run_command" {
@@ -199,17 +192,21 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		if json.Unmarshal(call.Args["CommandLine"], &cmd) != nil || strings.TrimSpace(cmd) == "" {
 			return InvalidInput
 		}
-		return a.command(home, cmd, c, in, brain, canonical, paths, protected)
+		a.inspect(home, cmd, in, brain, canonical, sensitive, c.API.UsesV3Policy())
+		return Review
 	}
-	if call.Name == "read_file" && target == "" {
+	if call.Name == "read_file" && call.Args["Path"] == nil {
 		return InvalidInput
 	}
-	if !fileTool || target == "" || pathCount != 1 {
+	if !fileTool || !pathutil.Absolute(real) || len(a.Targets) != 1 || a.SensitiveTarget {
 		return Review
 	}
 	if below(target, brain) || within(target, brain) || (canonical != "" && within(real, canonical)) {
-		if !traversal && scratchPermission(brain, canonical, in.ConversationID, target, real) {
-			a.Grant = SessionScratch
+		if !traversal && inSessionScratch(brain, canonical, in.ConversationID, target, real) {
+			a.TargetScope = "session_scratch"
+			if call.Name == "read_file" && exists {
+				a.Grant = SessionScratch
+			}
 		}
 		return Review
 	}
@@ -232,6 +229,14 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 	return Review
 }
 
+// A target can change during review even when neither version has a grant.
+func (a *PolicyOutcome) trackTarget(raw, resolved string, sensitive func(string, string) bool) {
+	a.Targets = append(a.Targets, resolved)
+	if sensitive(raw, resolved) {
+		a.SensitiveTarget = true
+	}
+}
+
 func hasParent(path string) bool {
 	return slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..")
 }
@@ -242,7 +247,7 @@ func below(path, root string) bool {
 
 // Check both names so neither a workspace alias nor a scratch symlink can
 // transfer the session's standing permission across the scratch boundary.
-func scratchPermission(brain, canonical, id, raw, real string) bool {
+func inSessionScratch(brain, canonical, id, raw, real string) bool {
 	if !transcript.ValidID(id) || canonical == "" {
 		return false
 	}
@@ -277,17 +282,6 @@ func privateArtifact(path string) bool {
 }
 
 var EnvironmentTemplates = []string{".env.example", ".env.sample", ".env.template"}
-
-func parentArtifact(brain, canonical, raw, real string, s transcript.Session) bool {
-	id := s.RootConversationID
-	if !transcript.ValidID(id) || !transcript.ValidID(s.ConversationID) || pathutil.Equal(id, s.ConversationID) || canonical == "" ||
-		hasParent(raw) || privateArtifact(raw) || privateArtifact(real) ||
-		!below(raw, filepath.Join(brain, id)) || !below(real, filepath.Join(canonical, id)) {
-		return false
-	}
-	info, err := os.Stat(real)
-	return err == nil && info.Mode().IsRegular()
-}
 
 // Only a root alias may change spelling. An external link to an
 // individual file inside the workspace does not transfer permission.
