@@ -157,3 +157,37 @@ func TestProbabilityModes(t *testing.T) {
 		})
 	}
 }
+
+func TestPreservedTimeConfigEdit(t *testing.T) {
+	home := testhost.Home(t)
+	path := filepath.Join(home, Dir, "config.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var original os.FileInfo
+	for _, key := range []string{"key1", "key2"} {
+		data := `{"api":{"baseUrl":"https://example.invalid","apiKey":"` + key + `","timeoutMs":1000},"policy":{"maxUserHistoryBytes":100}}`
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if original == nil {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original = info
+		} else if err := os.Chtimes(path, original.ModTime(), original.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(home)
+		if err != nil || c.API.APIKey != key {
+			t.Fatal("stale config", err)
+		}
+	}
+	if err := testhost.Share(path, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(home); err == nil {
+		t.Fatal("accepted unsafe config")
+	}
+}

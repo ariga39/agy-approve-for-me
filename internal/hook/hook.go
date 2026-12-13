@@ -42,7 +42,18 @@ func deny(f reviewer.FailureClass, reason string) reviewer.Result {
 type Loader func(string) (config.Config, error)
 
 func Run(start time.Time, limit time.Duration, input io.Reader, load Loader, home func() string) reviewer.Result {
-	deadline := start.Add(limit)
+	return RunUntil(start.Add(limit), func(deadline time.Time) reviewer.Result {
+		var in policy.Input
+		dec := json.NewDecoder(input)
+		if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF {
+			return deny(reviewer.InvalidInput, "Invalid hook input.")
+		}
+		return Evaluate(start, deadline, home(), in, load)
+	})
+}
+
+// RunUntil keeps stdin, local IPC, and evaluation inside one wall clock.
+func RunUntil(deadline time.Time, work func(time.Time) reviewer.Result) reviewer.Result {
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	done := make(chan reviewer.Result, 1)
@@ -54,13 +65,7 @@ func Run(start time.Time, limit time.Duration, input io.Reader, load Loader, hom
 			}
 			done <- d
 		}()
-		var in policy.Input
-		dec := json.NewDecoder(input)
-		if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF {
-			d = deny(reviewer.InvalidInput, "Invalid hook input.")
-			return
-		}
-		d = Evaluate(start, deadline, home(), in, load)
+		d = work(deadline)
 	}()
 	d := deny(reviewer.OuterDeadline, "Approval deadline exceeded.")
 	select {
@@ -79,6 +84,10 @@ func Evaluate(start, deadline time.Time, home string, in policy.Input, load Load
 }
 
 func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Input, load Loader) reviewer.Result {
+	return o.EvaluateContext(context.Background(), start, deadline, home, in, load)
+}
+
+func (o Options) EvaluateContext(parent context.Context, start, deadline time.Time, home string, in policy.Input, load Loader) reviewer.Result {
 	if home == "" {
 		return deny(reviewer.InvalidConfig, "Missing home directory.")
 	}
@@ -103,7 +112,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 			// Leave time for the final audit and denial before the outer timer.
 			end = end.Add(-auditReserve)
 		}
-		ctx, cancel := context.WithDeadline(context.Background(), end)
+		ctx, cancel := context.WithDeadline(parent, end)
 		r = plan.Review(ctx, c, in)
 		cancel()
 		r.IncludePrior(prior)
