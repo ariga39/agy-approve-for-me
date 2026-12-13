@@ -70,6 +70,31 @@ func TestTelemetry(t *testing.T) {
 	}
 }
 
+func TestCacheUnknownAudit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	r := validResult()
+	r.PrimaryProvider = "google-decisions"
+	r.Usage = reviewer.Usage{CacheUnknown: true, Input: 208}
+	cost := 208 * .10 / 1e6
+	r.EstimatedUSD = &cost
+	r.TotalCostUSD = &cost
+	if err := Append(path, time.Now(), r); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var event map[string]any
+	if err := json.Unmarshal(data, &event); err != nil {
+		t.Fatal(err)
+	}
+	rate, ok := event["cache_hit_rate"]
+	if !ok || rate != nil || event["cache_unknown"] != true || event["input_tokens"] != float64(208) {
+		t.Fatal(string(data))
+	}
+}
+
 func validResult() reviewer.Result {
 	return reviewer.Result{Diagnostics: reviewer.Diagnostics{PrimaryProvider: "openai-decisions", PrimaryMode: "allow_floor", EffectiveRoute: "single", DecisionSource: "local"}, PolicyVersion: reviewer.LegacyVersion, PromptVersion: reviewer.LegacyVersion, Stage: "review", ToolFamily: reviewer.Other, SandboxState: reviewer.NotApplicable, SandboxSource: reviewer.None,
 		RetainedTurnBucket: "0", RetainedByteBucket: "0"}

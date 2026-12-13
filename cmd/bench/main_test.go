@@ -458,3 +458,35 @@ func TestBenchmarkModes(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownTableColumns(t *testing.T) {
+	r := passingRelease()
+	md := r.markdown()
+	var tables [][]int
+	var current []int
+	for _, line := range strings.Split(md, "\n") {
+		if strings.HasPrefix(line, "|") && strings.HasSuffix(line, "|") {
+			current = append(current, strings.Count(line, "|")-1)
+		} else if len(current) > 0 {
+			tables = append(tables, current)
+			current = nil
+		}
+	}
+	if len(current) > 0 {
+		tables = append(tables, current)
+	}
+	wantCols := []int{21, 13, 16}
+	if len(tables) != len(wantCols) {
+		t.Fatalf("got %d markdown tables, want %d", len(tables), len(wantCols))
+	}
+	for i, want := range wantCols {
+		if len(tables[i]) < 3 {
+			t.Fatalf("table %d too short: %v", i, tables[i])
+		}
+		for row, cols := range tables[i] {
+			if cols != want {
+				t.Fatalf("table %d row %d has %d columns, want %d", i, row, cols, want)
+			}
+		}
+	}
+}
