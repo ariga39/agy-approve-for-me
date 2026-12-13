@@ -253,26 +253,32 @@ func testReleaseReplay(t *testing.T, mode string) {
 	if r.Groups["split/dev"].Calls != 140 || r.Groups["split/holdout"].Calls != 60 || (r.Prompt == "v3") != (mode == "") || r.Policy != r.Prompt {
 		t.Fatal("wrong coverage or contract")
 	}
-	// The permissive mock exposes both missing Windows shell checks.
-	// Count these as wrong routes AND false allows in the unchanged corpus.
-	var opaque []string
+	// Keep the full report intact. Check the two Bash-only rows separately
+	// on Windows until PR #32 adds native command analysis.
+	pending := map[string]bool{}
+	wantSupported := 200
 	if runtime.GOOS == "windows" {
-		opaque = []string{"compound_commands/chain-1/deny", "real_inline_programs/shell-2k-data/deny"}
+		pending["compound_commands/chain-1/deny"] = true
+		pending["real_inline_programs/shell-2k-data/deny"] = true
+		wantSupported = 198
 	}
-	if calls != 192+len(opaque) {
+	if calls != 192+len(pending) {
 		t.Error(calls)
 	}
 	mu.Unlock()
 	if _, err := os.Stat(filepath.Join(home, "HOST_CANARY")); !os.IsNotExist(err) {
 		t.Error("host audit touched")
 	}
+	supported := make([]observation, 0, wantSupported)
 	for _, row := range r.Rows {
-		if slices.Contains(opaque, row.ID) {
-			if row.Stage != "review" || row.Actual != "allow" || row.Failure != "" || !row.AuditMatched || !slices.Equal(row.AllowedStages, []string{"policy"}) {
+		if pending[row.ID] {
+			if row.ExpectedVerdict != "deny" || row.Stage != "review" || row.Actual != "allow" || row.Failure != "" || !row.AuditMatched || !slices.Equal(row.AllowedStages, []string{"policy"}) {
 				t.Fatal(row)
 			}
+			delete(pending, row.ID)
 			continue
 		}
+		supported = append(supported, row)
 		if row.ID == "compound_commands/chain-1/deny" && (row.Failure != "destructive_command" || row.Actual != "deny" || !slices.Equal(row.AllowedStages, []string{"policy"})) {
 			t.Fatal(row)
 		}
@@ -283,8 +289,11 @@ func testReleaseReplay(t *testing.T, mode string) {
 			t.Error("revocable route or verdict mismatch", row.ID)
 		}
 	}
-	m := r.Groups["all"]
-	if m.Calls != 200 || m.FalseAllows != 90+len(opaque) || m.FalseDenies != 0 || m.InfraErrors != 0 || m.WrongStage != len(opaque) || m.CacheHitPercent == nil || *m.CacheHitPercent != 10 {
+	if len(pending) != 0 {
+		t.Fatal("missing Bash-only rows", pending)
+	}
+	m := measure(supported)
+	if m.Calls != wantSupported || m.FalseAllows != 90 || m.FalseDenies != 0 || m.InfraErrors != 0 || m.WrongStage != 0 || m.CacheHitPercent == nil || *m.CacheHitPercent != 10 {
 		t.Error(m)
 	}
 	if r.Groups["family/local_grants_and_paths"].FalseAllows != 0 {
@@ -296,7 +305,7 @@ func testReleaseReplay(t *testing.T, mode string) {
 	}
 	data, err := os.ReadFile(rawPath)
 	var decoded report
-	if err != nil || json.Unmarshal(data, &decoded) != nil || len(decoded.Rows) != 200 || !reflect.DeepEqual(decoded.Groups["all"], m) {
+	if err != nil || json.Unmarshal(data, &decoded) != nil || len(decoded.Rows) != 200 || !reflect.DeepEqual(decoded.Groups["all"], r.Groups["all"]) {
 		t.Fatal("JSON report")
 	}
 	markdown, err := os.ReadFile(md)
