@@ -9,8 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
-	"syscall"
 	"unicode"
 	"unicode/utf8"
 
@@ -43,16 +43,21 @@ func Read(home string, s Session, p config.Policy) ([]Turn, error) {
 }
 
 func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) ([]Turn, error) {
-	if !ValidID(s.ConversationID) || s.RootConversationID != "" && !ValidID(s.RootConversationID) || !filepath.IsAbs(s.TranscriptPath) || filepath.Clean(s.TranscriptPath) != s.TranscriptPath {
+	if runtime.GOOS == "windows" {
+		s.TranscriptPath = config.Expand(home, s.TranscriptPath)
+	}
+	if !ValidID(s.ConversationID) || s.RootConversationID != "" && !ValidID(s.RootConversationID) || !filepath.IsAbs(s.TranscriptPath) || !evidence.SamePath(filepath.Clean(s.TranscriptPath), s.TranscriptPath) {
 		return nil, ErrUntrusted
 	}
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
+	if evidence.ValidatePath(brain) != nil || evidence.ValidatePath(s.TranscriptPath) != nil {
+		return nil, ErrUntrusted
+	}
 	canonical, e := filepath.EvalSymlinks(brain)
 	if e != nil {
 		return nil, ErrInvalid
 	}
-	info, e := os.Stat(canonical)
-	if e != nil || !info.IsDir() || !evidence.Trusted(info) {
+	if evidence.CheckDir(canonical) != nil {
 		return nil, ErrUntrusted
 	}
 	// Resolve only the prefix. Session directories and the leaf cannot redirect.
@@ -61,42 +66,39 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) 
 		prefix = filepath.Dir(prefix)
 	}
 	root, e := filepath.EvalSymlinks(prefix)
-	if e != nil || root != canonical || s.TranscriptPath != Log(prefix, s.ConversationID) {
+	if e != nil || !evidence.SamePath(root, canonical) || !evidence.SamePath(s.TranscriptPath, Log(prefix, s.ConversationID)) {
 		return nil, ErrUntrusted
 	}
-	child := s.RootConversationID != "" && s.RootConversationID != s.ConversationID
+	child := s.RootConversationID != "" && !evidence.SamePath(s.RootConversationID, s.ConversationID)
 	var turns []Turn
 	left := p.MaxUserHistoryBytes
 	read := func(id, role string) error {
 		path := Log(canonical, id)
 		for dir := filepath.Dir(path); dir != canonical; dir = filepath.Dir(dir) {
-			d, err := os.Lstat(dir)
-			if err != nil {
-				return ErrInvalid
-			}
-			if !d.IsDir() || !evidence.Trusted(d) {
+			if err := evidence.CheckDir(dir); err != nil {
+				if os.IsNotExist(err) {
+					return ErrInvalid
+				}
 				return ErrUntrusted
 			}
 		}
-		leaf := path
-		if id == s.ConversationID {
-			leaf = s.TranscriptPath
-		}
-		supplied, err := os.Lstat(leaf)
-		if err != nil {
+		f, e := evidence.Open(path, evidence.Regular)
+		if os.IsNotExist(e) {
 			return ErrInvalid
 		}
-		if !supplied.Mode().IsRegular() || !evidence.Trusted(supplied) {
-			return ErrUntrusted
-		}
-		f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if e != nil {
-			return ErrInvalid
+			return ErrUntrusted
 		}
 		defer f.Close()
 		before, err := f.Stat()
-		if err != nil || !before.Mode().IsRegular() || !os.SameFile(supplied, before) || !evidence.Trusted(before) {
-			return ErrUntrusted
+		if err != nil {
+			return ErrInvalid
+		}
+		if id == s.ConversationID {
+			supplied, err := os.Lstat(s.TranscriptPath)
+			if err != nil || !os.SameFile(supplied, before) {
+				return ErrUntrusted
+			}
 		}
 		reader := bufio.NewReader(f)
 		var consumed int64
@@ -122,8 +124,8 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) 
 				}
 			}
 			if e == io.EOF {
-				file, err := os.Lstat(path)
-				if !records || err != nil || !os.SameFile(before, file) || !evidence.Trusted(file) {
+				file, err := evidence.Recheck(f, evidence.Regular, before)
+				if !records || err != nil {
 					return ErrInvalid
 				}
 				// Growth is normal. Consume any additional records before

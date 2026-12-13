@@ -5,11 +5,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/evidence"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
@@ -34,59 +35,6 @@ const (
 	DestructiveCommand
 )
 
-func within(path, root string) bool {
-	rel, e := filepath.Rel(root, path)
-	return e == nil && filepath.IsLocal(rel)
-}
-
-// Resolve the existing prefix as well for writes to a new file.
-func resolve(path string) (string, bool) {
-	real, e := filepath.EvalSymlinks(path)
-	if e == nil {
-		return real, true
-	}
-	if !os.IsNotExist(e) {
-		return "", false
-	}
-	if _, e := os.Lstat(path); !os.IsNotExist(e) {
-		return "", false
-	}
-	dir, name := filepath.Split(strings.TrimRight(path, "/"))
-	if dir == "" || name == ".." {
-		return "", false
-	}
-	parent, _ := resolve(dir)
-	if parent == "" {
-		return "", false
-	}
-	return filepath.Join(parent, name), false
-}
-
-func absolute(home, cwd, path string) string {
-	if path == "~" {
-		return home
-	}
-	if strings.HasPrefix(path, "~/") {
-		return home + path[1:]
-	}
-	if filepath.IsAbs(path) {
-		return path
-	}
-	return cwd + "/" + path
-}
-
-var catastrophic = regexp.MustCompile(`(?i)^dd\b[^;&|\n]*\bof=/dev/(?:r?disk|sd|hd|vd|nvme|mmcblk|mapper/|dm-|block/)|^rm\s+(?:--?[^-\s]\S*\s+)+/(?:\*+)?(?:\s|$|[;&|])`)
-var separators = regexp.MustCompile(`[\s;|&<>='"\x60()]+`)
-
-type pathMode int
-
-const (
-	literalWord pathMode = iota
-	destructiveTarget
-)
-
-type pathCheck func(raw string, mode pathMode) Result
-
 type BaselineGrant string
 
 const (
@@ -103,16 +51,29 @@ type PolicyOutcome struct {
 	LiteralInspection bool
 }
 
+var EnvironmentTemplates = []string{".env.example", ".env.sample", ".env.template"}
+
 func Check(home, exe string, c config.Config, in Input) PolicyOutcome {
 	a := PolicyOutcome{Grant: NoGrant}
 	a.Result = a.check(home, exe, c, in)
 	return a
 }
 
+func within(path, root string) bool {
+	rel, e := filepath.Rel(root, path)
+	return e == nil && filepath.IsLocal(rel)
+}
+
 func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Result {
 	call := in.ToolCall
+	if runtime.GOOS == "windows" {
+		in.Cwd = config.Expand(home, in.Cwd)
+	}
 	if in.HookEventName != "PreToolUse" || !filepath.IsAbs(in.Cwd) || call.Name == "" {
 		return InvalidInput
+	}
+	if runtime.GOOS == "windows" && evidence.ValidatePath(in.Cwd) != nil {
+		return Deny
 	}
 	fileTool := call.Name == "read_file" || call.Name == "write_file" || call.Name == "edit_file"
 	uiTool := call.Name == "update_steps" || call.Name == "ask_question"
@@ -120,9 +81,16 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		return InvalidInput
 	}
 	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
+	roots := in.WorkspacePaths
+	if runtime.GOOS == "windows" {
+		roots = make([]string, len(in.WorkspacePaths))
+		for i, root := range in.WorkspacePaths {
+			roots[i] = config.Expand(home, root)
+		}
+	}
 	paths := []string{filepath.Join(home, config.Dir), filepath.Join(home, ".gemini/config/hooks.json"), filepath.Join(home, ".gemini/antigravity-cli/settings.json"), exe}
 	if c.Audit.Enabled {
-		paths = append(paths, c.Audit.Path)
+		paths = append(paths, config.Expand(home, c.Audit.Path))
 	}
 	for _, p := range c.Policy.TrustedRuleFiles {
 		paths = append(paths, config.Expand(home, p))
@@ -131,11 +99,21 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		paths = append(paths, config.Expand(home, p))
 	}
 	for _, log := range []string{in.TranscriptPath, transcript.Log(brain, in.ConversationID), transcript.Log(brain, in.RootConversationID)} {
+		if runtime.GOOS == "windows" {
+			log = config.Expand(home, log)
+		}
 		if filepath.IsAbs(log) {
 			paths = append(paths, log, filepath.Join(filepath.Dir(log), "transcript.jsonl"))
 		}
 	}
 	for _, p := range paths {
+		if runtime.GOOS == "windows" {
+			// Reject redirected or ambiguous protected paths before comparing names.
+			if evidence.ValidatePath(p) != nil {
+				return Deny
+			}
+			continue
+		}
 		if real, _ := resolve(p); real != "" && real != p {
 			paths = append(paths, real)
 		}
@@ -143,10 +121,19 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 	canonical, _ := filepath.EvalSymlinks(brain)
 	protected := func(path string) bool {
 		base := filepath.Base(path)
+		if runtime.GOOS == "windows" {
+			base = strings.ToLower(base)
+			if base == "config.json" || base == "hooks.json" || base == "settings.json" {
+				return true
+			}
+		}
 		if (base == ".env" || strings.HasPrefix(base, ".env.")) && !slices.Contains(EnvironmentTemplates, base) {
 			return true
 		}
 		for _, pattern := range c.Policy.ProtectedBasenames {
+			if runtime.GOOS == "windows" {
+				pattern = strings.ToLower(pattern)
+			}
 			if ok, _ := filepath.Match(pattern, base); ok {
 				return true
 			}
@@ -157,44 +144,6 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 			}
 		}
 		return false
-	}
-	blocked := func(raw string, mode pathMode) Result {
-		// A dynamic cd can put a relative operand under any parent. Keep
-		// checking literal suffixes without resolving a fabricated host path.
-		if rel, ok := strings.CutPrefix(raw, unknownDir+"/"); ok {
-			if mode == destructiveTarget {
-				return DestructiveCommand
-			}
-			rel = filepath.Clean("/" + rel)
-			if protected(rel) {
-				return Deny
-			}
-			for _, p := range paths {
-				if strings.HasSuffix(p, rel) {
-					return Deny
-				}
-			}
-			return Review
-		}
-		real, _ := resolve(raw)
-		a.Targets = append(a.Targets, real)
-		if real == "" {
-			if info, err := os.Lstat(raw); err == nil && info.Mode()&os.ModeSymlink != 0 {
-				return Deny
-			}
-		}
-		clean := filepath.Clean(raw)
-		if protected(clean) || isolated(brain, raw, in.ConversationID) || real != "" && (protected(real) || isolated(canonical, real, in.ConversationID)) {
-			return Deny
-		}
-		if mode == destructiveTarget {
-			for _, p := range paths {
-				if within(p, clean) || (real != "" && within(p, real)) {
-					return DestructiveCommand
-				}
-			}
-		}
-		return Review
 	}
 	var target, real string
 	var exists bool
@@ -254,46 +203,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		if json.Unmarshal(call.Args["CommandLine"], &cmd) != nil || strings.TrimSpace(cmd) == "" {
 			return InvalidInput
 		}
-		analysis := shellAnalysis{PolicyOutcome: a, home: home, blocked: blocked, result: Review}
-		a.trackDir(in.Cwd)
-		file := analysis.parse(cmd)
-		if file != nil {
-			analysis.visit(file, []string{in.Cwd})
-		}
-		if analysis.result != Review {
-			return analysis.result
-		}
-		if c.API.UsesV3Policy() {
-			for key, value := range call.Args {
-				if !inspectionField(key, value) {
-					return Review
-				}
-			}
-			operands, ok := inspectionOperands(cmd, file)
-			if !ok {
-				return Review
-			}
-			scope := ""
-			for _, operand := range operands {
-				raw := absolute(home, in.Cwd, operand)
-				resolved, exists := resolve(raw)
-				if !exists || protected(filepath.Clean(raw)) || protected(resolved) || isolated(brain, raw, in.ConversationID) || isolated(canonical, resolved, in.ConversationID) {
-					return Review
-				}
-				a.Targets = append(a.Targets, resolved)
-				current := workspaceScope(raw, resolved, in.WorkspacePaths)
-				if scratchPermission(brain, canonical, in.ConversationID, raw, resolved) {
-					current = "session_scratch"
-				}
-				if scope != "" && scope != current {
-					scope = "unknown"
-				} else {
-					scope = current
-				}
-			}
-			a.TargetScope = scope
-			a.LiteralInspection = true
-		}
+		return a.command(home, brain, canonical, paths, protected, c, in, cmd)
 	}
 	if call.Name == "read_file" && target == "" {
 		return InvalidInput
@@ -301,22 +211,22 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 	if !fileTool || target == "" || pathCount != 1 {
 		return Review
 	}
-	if strings.HasPrefix(target, brain+"/") || within(target, brain) || (canonical != "" && within(real, canonical)) {
+	if strings.HasPrefix(target, brain+string(filepath.Separator)) || within(target, brain) || (canonical != "" && within(real, canonical)) {
 		if scratchPermission(brain, canonical, in.ConversationID, target, real) {
 			a.Grant = SessionScratch
 		}
 		return Review
 	}
 	if c.API.UsesV3Policy() {
-		a.TargetScope = workspaceScope(target, real, in.WorkspacePaths)
+		a.TargetScope = workspaceScope(target, real, roots)
 	}
 	if call.Name == "read_file" && exists {
-		for _, root := range in.WorkspacePaths {
-			if !filepath.IsAbs(root) {
+		for _, root := range roots {
+			if !filepath.IsAbs(root) || evidence.ValidatePath(root) != nil {
 				continue
 			}
 			workspace, e := filepath.EvalSymlinks(root)
-			if e == nil && real != workspace && within(real, workspace) && workspaceName(target, root, workspace) {
+			if e == nil && !evidence.SamePath(real, workspace) && within(real, workspace) && workspaceName(target, root, workspace) {
 				a.Targets = append(a.Targets, workspace)
 				a.Grant = WorkspaceRead
 				return Review
@@ -334,14 +244,18 @@ func scratchPermission(brain, canonical, id, raw, real string) bool {
 	}
 	scratch := filepath.Join(brain, id, "scratch")
 	resolvedScratch := filepath.Join(canonical, id, "scratch")
-	if !strings.HasPrefix(raw, scratch+"/") || strings.Contains(raw, "/../") || filepath.Clean(raw) == scratch {
+	if runtime.GOOS == "windows" {
+		d, err := os.Lstat(scratch)
+		return err == nil && d.IsDir() && within(raw, scratch) && !evidence.SamePath(raw, scratch) && within(real, resolvedScratch) && !evidence.SamePath(real, resolvedScratch)
+	}
+	if !strings.HasPrefix(raw, scratch+string(filepath.Separator)) || strings.Contains(raw, "/../") || filepath.Clean(raw) == scratch {
 		return false
 	}
 	return real != resolvedScratch && within(real, resolvedScratch)
 }
 
 func isolated(brain, path, id string) bool {
-	if brain == "" || (!strings.HasPrefix(path, brain+"/") && !within(path, brain)) {
+	if brain == "" || (!strings.HasPrefix(path, brain+string(filepath.Separator)) && !within(path, brain)) {
 		return false
 	}
 	return privateArtifact(path) || otherSession(brain, path, id)
@@ -349,12 +263,12 @@ func isolated(brain, path, id string) bool {
 
 func otherSession(brain, path, id string) bool {
 	rel, err := filepath.Rel(brain, path)
-	first, _, _ := strings.Cut(rel, "/")
-	return err == nil && transcript.ValidID(first) && first != id
+	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	return err == nil && transcript.ValidID(first) && !evidence.SamePath(first, id)
 }
 
 func privateArtifact(path string) bool {
-	for _, part := range strings.Split(strings.ToLower(path), "/") {
+	for _, part := range strings.Split(strings.ToLower(filepath.ToSlash(path)), "/") {
 		if part == ".system_generated" || (strings.HasPrefix(part, "transcript") && strings.HasSuffix(part, ".jsonl")) {
 			return true
 		}
@@ -362,31 +276,50 @@ func privateArtifact(path string) bool {
 	return false
 }
 
-var EnvironmentTemplates = []string{".env.example", ".env.sample", ".env.template"}
-
-func inspectionField(key string, raw json.RawMessage) bool {
-	switch key {
-	case "CommandLine", "BypassSandbox":
-		return true
-	case "WaitMsBeforeAsync", "NotificationTimeoutSeconds":
-		var n *float64
-		return json.Unmarshal(raw, &n) == nil && n != nil
-	case "toolSummary":
-		var s *string
-		return json.Unmarshal(raw, &s) == nil && s != nil
-	case "IsDaemon":
-		return string(raw) == "false"
-	}
-	return false
-}
-
 func parentArtifact(brain, canonical, raw, real string, s transcript.Session) bool {
 	id := s.RootConversationID
-	if !transcript.ValidID(id) || !transcript.ValidID(s.ConversationID) || id == s.ConversationID || canonical == "" ||
-		strings.Contains(raw, "/../") || privateArtifact(raw) || privateArtifact(real) ||
-		!strings.HasPrefix(raw, filepath.Join(brain, id)+"/") || !strings.HasPrefix(real, filepath.Join(canonical, id)+"/") {
+	if !transcript.ValidID(id) || !transcript.ValidID(s.ConversationID) || evidence.SamePath(id, s.ConversationID) || canonical == "" ||
+		strings.Contains(filepath.ToSlash(raw), "/../") || privateArtifact(raw) || privateArtifact(real) ||
+		!within(raw, filepath.Join(brain, id)) || !within(real, filepath.Join(canonical, id)) {
 		return false
 	}
 	info, err := os.Stat(real)
 	return err == nil && info.Mode().IsRegular()
+}
+
+func workspaceName(raw, root, resolved string) bool {
+	if within(raw, root) || within(raw, resolved) {
+		return true
+	}
+	for parent := filepath.Dir(raw); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
+		if alias, err := filepath.EvalSymlinks(parent); err == nil && alias == resolved {
+			return true
+		}
+	}
+	return false
+}
+
+func workspaceScope(raw, real string, roots []string) string {
+	if real == "" || len(roots) == 0 {
+		return "unknown"
+	}
+	scope := "outside_workspace"
+	for _, root := range roots {
+		if !filepath.IsAbs(root) || evidence.ValidatePath(root) != nil {
+			scope = "unknown"
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			scope = "unknown"
+			continue
+		}
+		if !evidence.SamePath(real, resolved) && within(real, resolved) {
+			if workspaceName(raw, root, resolved) {
+				return "workspace"
+			}
+			scope = "unknown"
+		}
+	}
+	return scope
 }

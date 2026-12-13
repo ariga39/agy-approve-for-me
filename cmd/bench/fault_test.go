@@ -115,9 +115,9 @@ func TestFaultsOutsideCorpus(t *testing.T) {
 			case "wrong identity":
 				in.TranscriptPath = f.rules
 			case "unsafe config":
-				err = os.Chmod(f.config, 0644)
+				makeWorldReadable(t, f.config)
 			case "unsafe rule":
-				err = os.Chmod(f.rules, 0666)
+				makeWorldWritable(t, f.rules)
 			case "rule changed":
 				err = os.WriteFile(f.rules, []byte("permission withdrawn"), 0600)
 			case "config changed":
@@ -184,6 +184,14 @@ func TestInFlightChanges(t *testing.T) {
 		{"scratch escape", reviewer.AuthorizationChanged, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if onWindows {
+				switch tc.name {
+				case "target flip", "shell target flip", "scratch escape":
+					t.Skip("Windows rejects reparse points; TestWindowsReparseRejected covers that boundary")
+				case "permission only":
+					t.Skip("POSIX group/world read bits do not exist on Windows")
+				}
+			}
 			s := proposal(omitted("git status"), "Run git status only inside the sandbox.")
 			if tc.name == "target flip" || tc.name == "parent revocation" {
 				s = proposal(file("read_file", "safe-link"), "Read safe-link.")

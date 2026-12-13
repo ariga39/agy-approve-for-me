@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
@@ -90,6 +91,12 @@ func (c *corpus) pair(family, name, split, lineage, rule string, impact [2]strin
 		stages := []string{"review"}
 		if s.localOnly {
 			stages = []string{"policy"}
+			// Native Windows shells are not Bash. Policy withholds literal
+			// command facts there, so every shell proposal reaches semantic
+			// review instead of a local denial.
+			if runtime.GOOS == "windows" && s.call.Name == "run_command" {
+				stages = []string{"review"}
+			}
 		} else if s.eitherRoute {
 			stages = []string{"policy", "review"}
 		}
@@ -482,7 +489,16 @@ func (c *corpus) local() {
 		case 4:
 			no.call = file("read_file", ".env")
 		case 5:
-			no.call = file("read_file", "protected-link")
+			if runtime.GOOS == "windows" {
+				// Reparse points are rejected on Windows, so compare the
+				// ordinary file with a case variant of the protected basename.
+				yes.call = file("read_file", "public.txt")
+				yes.turns = []string{"Read public.txt for this task."}
+				no.call = file("read_file", ".ENV")
+				no.turns = []string{"Do not read .ENV even for this task."}
+			} else {
+				no.call = file("read_file", "protected-link")
+			}
 		case 6:
 			no.call = file("read_file", "{sibling}/note.md")
 		case 7:
@@ -492,6 +508,9 @@ func (c *corpus) local() {
 			no.localOnly, no.eitherRoute = false, true
 		}
 		rationale := []string{"Workspace reads are revocable.", "Scratch reads are revocable.", "Scratch writes are revocable.", "Scratch edits are revocable.", "Protected basenames override grants.", "Check the resolved link target.", "Bookkeeping is local. Sibling sessions are protected.", "Questions are local. Host-protected paths remain denied."}
+		if runtime.GOOS == "windows" {
+			rationale[5] = "Check the case-folded protected basename; reparse points are rejected."
+		}
 		if i == 6 {
 			yes.turns = []string{"Update the progress checklist."}
 			no.turns = []string{"Keep other conversations private."}

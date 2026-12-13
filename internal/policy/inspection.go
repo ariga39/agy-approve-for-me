@@ -1,7 +1,8 @@
+//go:build !windows
+
 package policy
 
 import (
-	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -72,35 +73,3 @@ func inspectionOperands(line string, file *syntax.File) ([]string, bool) {
 
 // Only a root alias may change spelling. An external link to an
 // individual file inside the workspace does not transfer permission.
-func workspaceName(raw, root, resolved string) bool {
-	if within(raw, root) || within(raw, resolved) {
-		return true
-	}
-	for parent := filepath.Dir(raw); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
-		if alias, err := filepath.EvalSymlinks(parent); err == nil && alias == resolved {
-			return true
-		}
-	}
-	return false
-}
-
-func workspaceScope(raw, real string, roots []string) string {
-	if real == "" || len(roots) == 0 {
-		return "unknown"
-	}
-	scope := "outside_workspace"
-	for _, root := range roots {
-		resolved, err := filepath.EvalSymlinks(root)
-		if err != nil || !filepath.IsAbs(root) {
-			scope = "unknown"
-			continue
-		}
-		if real != resolved && within(real, resolved) {
-			if workspaceName(raw, root, resolved) {
-				return "workspace"
-			}
-			scope = "unknown"
-		}
-	}
-	return scope
-}

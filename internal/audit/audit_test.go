@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -213,6 +214,9 @@ func TestPrivateAuditPath(t *testing.T) {
 	}
 	appendRow := func() error { return Append(path, time.Now(), validResult()) }
 	must(appendRow())
+	if runtime.GOOS == "windows" {
+		return
+	} // DACL assertions live in evidence.
 	for name, mode := range map[string]os.FileMode{path: 0600, filepath.Dir(path): 0700, filepath.Join(home, "nested"): 0700} {
 		info, err := os.Stat(name)
 		must(err)

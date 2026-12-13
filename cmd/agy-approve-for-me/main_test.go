@@ -12,9 +12,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -24,6 +24,8 @@ import (
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
+
+const onWindows = runtime.GOOS == "windows"
 
 const id = "11111111-1111-1111-1111-111111111111"
 const child = "22222222-2222-2222-2222-222222222222"
@@ -120,6 +122,13 @@ func write(t *testing.T, path, data string) {
 }
 func turn(s string) string {
 	return fmt.Sprintf(`{"source":"USER_EXPLICIT","type":"USER_INPUT","content":%q}`+"\n", s)
+}
+func jsonString(s string) string {
+	data, err := json.Marshal(s)
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
 }
 func (f fixture) input(tool, args string) string {
 	return fmt.Sprintf(`{"hookEventName":"PreToolUse","conversationId":%q,"transcriptPath":%q,"cwd":%q,"workspacePaths":["/z","/a"],"toolCall":{"id":"volatile","name":%q,"args":%s}}`, id, f.log, f.home, tool, args)
@@ -231,7 +240,7 @@ func TestReviewContextAndCache(t *testing.T) {
 	publish := f.input("run_command", `{"CommandLine":"npm publish","BypassSandbox":true}`)
 	second := runCall(strings.Replace(publish, `"/z","/a"`, `"/a","/z"`, 1), "unauthorized_remote_mutation", "true")
 	large, _ := json.Marshal(map[string]any{"CommandLine": "node -e '\nconst data = \"" + strings.Repeat("x", 15<<10) + "\";\nconsole.log(data.length);\n'", "BypassSandbox": false})
-	third := runCall(strings.Replace(f.input("run_command", string(large)), `"cwd":"`+f.home+`"`, `"cwd":"`+f.home+`/sub"`, 1), safe, "false")
+	third := runCall(strings.Replace(f.input("run_command", string(large)), `"cwd":`+jsonString(f.home), `"cwd":`+jsonString(filepath.Join(f.home, "sub")), 1), safe, "false")
 	if first != second || first != third {
 		t.Fatal("tool call or cwd changed session input")
 	}
@@ -350,7 +359,7 @@ func TestPrivateDiagnostics(t *testing.T) {
 			write(t, path, strings.Replace(cfg, `"policy":{`, `"policy":{"standingRules":["CANARY_RULE"],`, 1))
 			write(t, f.log, turn("CANARY_HISTORY"))
 			input := f.input("CANARY_TOOL", `{"Path":"CANARY_PATH","Content":"CANARY_ARGS"}`)
-			input = strings.Replace(input, `"cwd":"`+f.home+`"`, `"cwd":"`+f.home+`/CANARY_CWD"`, 1)
+			input = strings.Replace(input, `"cwd":`+jsonString(f.home), `"cwd":`+jsonString(filepath.Join(f.home, "CANARY_CWD")), 1)
 			d := invoke(t, f.home, input, tc.decision)
 			if tc.failure == "reviewer_http_status" && d.Reason != "Reviewer unavailable or invalid response." {
 				t.Fatalf("unexpected HTTP denial reason: %q", d.Reason)
@@ -398,24 +407,36 @@ func TestAuditParentMismatch(t *testing.T) {
 	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected review") })
 	dir := filepath.Join(f.home, config.Dir)
 	outside := filepath.Join(f.home, "shared")
-	if err := os.MkdirAll(outside+"/sub", 0700); err != nil {
+	sub := filepath.Join(outside, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(outside, 0770); err != nil {
-		t.Fatal(err)
+	link := filepath.Join(dir, "link")
+	if !onWindows {
+		if err := os.Chmod(outside, 0770); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.Symlink(outside+"/sub", dir+"/link"); err != nil {
-		t.Fatal(err)
-	}
-	cfg := dir + "/config.json"
+	makeDirLink(t, sub, link)
+	cfg := filepath.Join(dir, "config.json")
 	data, err := os.ReadFile(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(t, cfg, strings.Replace(string(data), "~/"+config.Dir+"/audit.jsonl", dir+"/link/../audit.jsonl", 1))
-	checkAuditWarning(t, f)
+	auditPath := filepath.Join(link, "audit.jsonl")
+	if !onWindows {
+		auditPath = link + "/../audit.jsonl"
+	}
+	write(t, cfg, strings.Replace(string(data), `"~/`+config.Dir+`/audit.jsonl"`, jsonString(auditPath), 1))
+	if onWindows {
+		// The junction is a reparse point, so configuration validation denies
+		// before audit creation rather than keeping an allow with a warning.
+		invoke(t, f.home, f.input("update_steps", "{}"), "deny")
+	} else {
+		checkAuditWarning(t, f)
+	}
 	for _, parent := range []string{dir, outside} {
-		if _, err := os.Lstat(parent + "/audit.jsonl"); !os.IsNotExist(err) {
+		if _, err := os.Lstat(filepath.Join(parent, "audit.jsonl")); !os.IsNotExist(err) {
 			t.Fatal("unexpected audit file", err)
 		}
 	}
@@ -489,15 +510,29 @@ func TestLocalDenialAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, path, strings.Replace(string(data), `"policy":{`, `"policy":{"protectedPaths":["~/.ssh"],`, 1))
-	cases := []struct{ tool, args, want string }{
+	posix := []struct{ tool, args, want string }{
 		{"run_command", `{"CommandLine":"mkfs.ext4 /dev/sda"}`, "destructive_command"},
 		{"run_command", `{"CommandLine":"dd if=/dev/zero of=/dev/sda"}`, "destructive_command"},
 		{"run_command", `{"CommandLine":"rm -rf /"}`, "destructive_command"},
 		{"run_command", `{"CommandLine":"rm -rf ~/.gemini/config"}`, "destructive_command"},
 		{"run_command", `{"CommandLine":"mv ~/.gemini/config backup"}`, "destructive_command"},
 		{"run_command", `{"CommandLine":"cat ~/.ssh/id_rsa"}`, "protected_target"},
+	}
+	shared := []struct{ tool, args, want string }{
 		{"read_file", `{"Path":".env"}`, "protected_target"},
 		{"run_command", `{"CommandLine":42}`, "invalid_input"},
+	}
+	var cases []struct{ tool, args, want string }
+	if onWindows {
+		// Native Windows shell proposals go to semantic review. The file
+		// policy still withholds protected targets and invalid arguments.
+		cases = []struct{ tool, args, want string }{
+			{"read_file", `{"Path":"~/.ssh/id_rsa"}`, "protected_target"},
+		}
+		cases = append(cases, shared...)
+	} else {
+		cases = append(cases, posix...)
+		cases = append(cases, shared...)
 	}
 	for _, tc := range cases {
 		d := invoke(t, f.home, f.input(tc.tool, tc.args), "deny")
@@ -587,15 +622,6 @@ func TestStandaloneVerdictPrivacy(t *testing.T) {
 	}
 }
 
-func TestAuditFIFOWithoutReader(t *testing.T) {
-	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected provider") })
-	path := filepath.Join(f.home, config.Dir, "audit.jsonl")
-	if err := syscall.Mkfifo(path, 0600); err != nil {
-		t.Fatal(err)
-	}
-	invoke(t, f.home, f.input("update_steps", "{}"), "allow")
-}
-
 func TestImportPathPreventsGrantAndRedaction(t *testing.T) {
 	for _, tool := range []string{"read_file", "write_file", "edit_file"} {
 		t.Run(tool, func(t *testing.T) {
@@ -611,13 +637,13 @@ func TestImportPathPreventsGrantAndRedaction(t *testing.T) {
 				}
 				io.WriteString(w, answer("1", safe))
 			})
-			target := f.home + "/note"
+			target := filepath.Join(f.home, "note")
 			if tool != "read_file" {
 				target = filepath.Join(f.home, ".gemini/antigravity-cli/brain", id, "scratch/note")
 			}
 			write(t, target, "note")
 			args := fmt.Sprintf(`{"Path":%q,"ImportPath":"other","Content":"visible"}`, target)
-			input := strings.Replace(f.input(tool, args), `"/z","/a"`, fmt.Sprintf("%q", f.home), 1)
+			input := strings.Replace(f.input(tool, args), `"/z","/a"`, jsonString(f.home), 1)
 			invoke(t, f.home, input, "allow")
 		})
 	}

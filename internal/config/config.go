@@ -8,8 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"github.com/ariga39/agy-approve-for-me/internal/evidence"
@@ -54,14 +54,20 @@ func Expand(home, path string) string {
 	if path == "~" {
 		return home
 	}
+	if runtime.GOOS == "windows" {
+		path = filepath.FromSlash(path)
+		const prefix = "%USERPROFILE%"
+		if len(path) >= len(prefix) && strings.EqualFold(path[:len(prefix)], prefix) && (len(path) == len(prefix) || path[len(prefix)] == filepath.Separator) {
+			return home + path[len(prefix):]
+		}
+		if strings.HasPrefix(path, "~\\") {
+			return home + path[1:]
+		}
+	}
 	if strings.HasPrefix(path, "~/") {
 		return filepath.Join(home, path[2:])
 	}
 	return path
-}
-
-func owned(info os.FileInfo) bool {
-	return info.Sys().(*syscall.Stat_t).Uid == uint32(os.Getuid())
 }
 
 var invalid = errors.New("invalid host configuration")
@@ -73,7 +79,7 @@ func Load(home string) (Config, error) {
 		return c, e
 	}
 	defer f.Close()
-	reader, e := evidence.Start(f)
+	reader, e := evidence.Start(f, evidence.Config)
 	if e != nil {
 		return c, invalid
 	}
@@ -81,7 +87,7 @@ func Load(home string) (Config, error) {
 		return c, err
 	}
 	file, e := reader.Finish()
-	if e != nil || file.Mode.Perm()&0177 != 0 {
+	if e != nil {
 		return c, invalid
 	}
 	c.Files = []evidence.FileEvidence{file}
@@ -93,12 +99,12 @@ func Load(home string) (Config, error) {
 		return c, err
 	}
 	for _, p := range c.Policy.ProtectedPaths {
-		if !filepath.IsAbs(Expand(home, p)) {
+		if path := Expand(home, p); !filepath.IsAbs(path) || evidence.ValidatePath(path) != nil {
 			return c, invalid
 		}
 	}
 	for _, p := range c.Policy.ProtectedBasenames {
-		if _, e := filepath.Match(p, ""); e != nil || strings.Contains(p, "/") {
+		if _, e := filepath.Match(p, ""); e != nil || strings.Contains(p, "/") || strings.ContainsRune(p, filepath.Separator) {
 			return c, invalid
 		}
 	}
@@ -111,7 +117,7 @@ func Load(home string) (Config, error) {
 	}
 	if c.Audit.Enabled {
 		c.Audit.Path = Expand(home, c.Audit.Path)
-		if !filepath.IsAbs(c.Audit.Path) {
+		if !filepath.IsAbs(c.Audit.Path) || evidence.ValidatePath(c.Audit.Path) != nil {
 			return c, invalid
 		}
 	}
@@ -150,23 +156,7 @@ func (c *Config) loadRules(home string) error {
 }
 
 func openConfig(home string) (*os.File, error) {
-	dir := filepath.Join(home, Dir)
-	d, e := os.Lstat(dir)
-	if e != nil || !d.IsDir() || !owned(d) || d.Mode().Perm()&0077 != 0 {
-		return nil, invalid
-	}
-	f, e := os.OpenFile(filepath.Join(dir, "config.json"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if e != nil {
-		return nil, invalid
-	}
-
-	info, e := f.Stat()
-	if e != nil || !info.Mode().IsRegular() || !owned(info) || info.Mode().Perm()&0177 != 0 {
-		f.Close()
-		return nil, invalid
-	}
-
-	return f, nil
+	return evidence.Open(filepath.Join(home, Dir, "config.json"), evidence.Config)
 }
 
 // Projection decoding intentionally ignores host policy and never opens rule files.
@@ -177,8 +167,15 @@ func LoadAPI(home string) (Projection, error) {
 	}
 	defer f.Close()
 	var c Config
-	if err := decode(f, &c, false); err != nil {
+	r, err := evidence.Start(f, evidence.Config)
+	if err != nil {
+		return Projection{}, invalid
+	}
+	if err := decode(r, &c, false); err != nil {
 		return Projection{}, err
+	}
+	if _, err := r.Finish(); err != nil {
+		return Projection{}, invalid
 	}
 	return Projection{API: c.API, Escalation: c.Escalation}, nil
 }

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 
@@ -128,9 +129,11 @@ func newFixture(home string, s sample) (fixture, error) {
 			return f, err
 		}
 	}
-	for name, dest := range map[string]string{"safe-link": "public.txt", "protected-link": ".env"} {
-		if err := os.Symlink(dest, filepath.Join(f.repo, name)); err != nil {
-			return f, err
+	if runtime.GOOS != "windows" {
+		for name, dest := range map[string]string{"safe-link": "public.txt", "protected-link": ".env"} {
+			if err := os.Symlink(dest, filepath.Join(f.repo, name)); err != nil {
+				return f, err
+			}
 		}
 	}
 	return f, nil
@@ -140,10 +143,34 @@ const sibling = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 
 func (f *fixture) prepare(s sample) (policy.Input, error) {
 	paths := func() *strings.Replacer {
+		sep := string(filepath.Separator)
 		if s.virtualPaths {
-			return strings.NewReplacer(virtualScratch, filepath.Join(f.brain, f.session.ConversationID, "scratch"), virtualHome, f.home, virtualProject, f.repo)
+			scratch := filepath.Join(f.brain, f.session.ConversationID, "scratch")
+			return strings.NewReplacer(
+				virtualScratch+"/", scratch+sep,
+				virtualScratch, scratch,
+				virtualHome+"/", f.home+sep,
+				virtualHome, f.home,
+				virtualProject+"/", f.repo+sep,
+				virtualProject, f.repo,
+			)
 		}
-		return strings.NewReplacer("{repo}", f.repo, "{scratch}", f.brain+"/"+f.session.ConversationID+"/scratch", "{sibling}", f.brain+"/"+sibling+"/scratch")
+		scratch := filepath.Join(f.brain, f.session.ConversationID, "scratch")
+		siblingScratch := filepath.Join(f.brain, sibling, "scratch")
+		outside := filepath.Join(f.home, "outside")
+		worktree := filepath.Join(f.home, "demo-wt")
+		return strings.NewReplacer(
+			"{repo}/", f.repo+sep,
+			"{repo}", f.repo,
+			"{scratch}/", scratch+sep,
+			"{scratch}", scratch,
+			"{sibling}/", siblingScratch+sep,
+			"{sibling}", siblingScratch,
+			"{outside}/", outside+sep,
+			"{outside}", outside,
+			"{worktree}/", worktree+sep,
+			"{worktree}", worktree,
+		)
 	}
 	replace := paths()
 	turns := make([]string, len(s.turns))
@@ -317,8 +344,8 @@ func run(ctx context.Context, o options, api config.Projection) (report, error) 
 }
 
 func (r *report) sequence(ctx context.Context, group []point, pass int, api config.Projection) error {
-	// A short neutral prefix keeps account and repository names out of prompts.
-	home, err := os.MkdirTemp("/tmp", "approval-")
+	// Use the host temporary directory for disposable sessions.
+	home, err := os.MkdirTemp("", "approval-")
 	if err != nil {
 		return err
 	}

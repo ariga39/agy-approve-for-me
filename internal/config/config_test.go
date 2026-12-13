@@ -3,8 +3,8 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -37,24 +37,7 @@ func TestHostConfig(t *testing.T) {
 	if c.API.APIKey != "test-only" || c.API.MinAllowProbability == nil || *c.API.MinAllowProbability != .85 || c.API.MaxDenyProbability != nil {
 		t.Fatal("incorrect config")
 	}
-	for _, dm := range []os.FileMode{0500, os.ModeSetgid | 0700, 0700} {
-		must(os.Chmod(dir, dm))
-		for _, fm := range []os.FileMode{0400, 0700, 0640, 0600} {
-			must(os.Chmod(path, fm))
-			_, err := Load(home)
-			_, apiErr := LoadAPI(home)
-			want := fm == 0400 || fm == 0600
-			if (err == nil) != want || (apiErr == nil) != want {
-				t.Fatal(dm, fm, err, apiErr)
-			}
-		}
-	}
-	info, e := os.Stat(path)
-	must(e)
-	info.Sys().(*syscall.Stat_t).Uid++
-	if owned(info) {
-		t.Fatal("wrong owner accepted")
-	}
+	testModes(t, home, dir, path, must, reject)
 	for _, bad := range []string{"null", "0", "-1", "1.1"} {
 		write(strings.Replace(valid, "0.85", bad, 1))
 		reject()
@@ -64,12 +47,6 @@ func TestHostConfig(t *testing.T) {
 	write(strings.Replace(valid, "test-only", "", 1))
 	reject()
 	write(valid)
-	must(os.Chmod(dir, 0755))
-	reject()
-	must(os.Chmod(dir, 0700))
-	must(os.Chmod(path, 0644))
-	reject()
-	must(os.Chmod(path, 0600))
 	must(os.Rename(path, path+".original"))
 	must(os.Symlink(path+".original", path))
 	reject()
@@ -111,11 +88,13 @@ func TestTrustedRules(t *testing.T) {
 	for _, bad := range []string{`"standingRules":["  "]`, `"standingRules":["ab"],"maxTrustedRuleBytes":1`, `"trustedRuleFiles":["relative"]`, `"trustedRuleFiles":["~/missing"]`, `"trustedRuleFiles":["~/link"]`, `"trustedRuleFiles":["~/"]`} {
 		load(bad, false)
 	}
-	for _, mode := range []os.FileMode{0664, 0666} {
-		must(os.Chmod(file, mode))
-		load(rules, mode == 0664)
+	if runtime.GOOS != "windows" {
+		for _, mode := range []os.FileMode{0664, 0666} {
+			must(os.Chmod(file, mode))
+			load(rules, mode == 0664)
+		}
+		must(os.Chmod(file, 0644))
 	}
-	must(os.Chmod(file, 0644))
 	load(rules, true)
 	must(os.WriteFile(file, []byte{0xff}, 0600))
 	load(rules, false)

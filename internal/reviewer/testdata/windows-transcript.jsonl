@@ -1,0 +1,2 @@
+{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>Read the project notes.</USER_REQUEST>"}
+{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"C:\\Users\\Example\\project\\notes.md","StartLine":1,"EndLine":5}},{"name":"run_command","args":{"CommandLine":"pwd","BypassSandbox":false,"WaitMsBeforeAsync":100,"toolSummary":"Check directory"}}]}

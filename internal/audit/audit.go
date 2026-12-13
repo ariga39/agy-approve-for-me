@@ -6,10 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/evidence"
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
 )
 
@@ -75,18 +75,11 @@ func Append(path string, start time.Time, r reviewer.Result) error {
 	if filepath.Clean(path) != path {
 		return os.ErrInvalid
 	}
-	if err := ensureParent(filepath.Dir(path)); err != nil {
-		return err
-	}
-	f, e := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	f, e := evidence.Open(path, evidence.Audit)
 	if e != nil {
 		return e
 	}
 	defer f.Close()
-	info, e := f.Stat()
-	if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
-		return os.ErrPermission
-	}
 	now := time.Now()
 	return json.NewEncoder(f).Encode(struct {
 		Time     time.Time              `json:"time"`
@@ -115,22 +108,4 @@ func Append(path string, start time.Time, r reviewer.Result) error {
 		Policy: r.PolicyVersion, Prompt: r.PromptVersion,
 		Turns: r.RetainedTurnBucket, Bytes: r.RetainedByteBucket, metrics: m,
 	})
-}
-
-// Require a private writer boundary before creating each missing directory.
-func ensureParent(dir string) error {
-	info, err := os.Lstat(dir)
-	if os.IsNotExist(err) {
-		if err := ensureParent(filepath.Dir(dir)); err != nil {
-			return err
-		}
-		if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
-			return err
-		}
-		info, err = os.Lstat(dir)
-	}
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
-		return os.ErrPermission
-	}
-	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -494,6 +495,9 @@ func TestRejectDecodedLateAllow(t *testing.T) {
 }
 
 func TestStandaloneVerdictBindsLiteralTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX literal inspection")
+	}
 	home := t.TempDir()
 	for _, file := range []string{"a", "b"} {
 		if err := os.WriteFile(home+"/"+file, nil, 0600); err != nil {

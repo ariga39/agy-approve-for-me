@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -15,6 +16,9 @@ import (
 )
 
 func TestInspectionFacts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX literal inspection")
+	}
 	home := t.TempDir()
 	root := home + "/work"
 	if err := os.Mkdir(root, 0700); err != nil {
@@ -110,6 +114,9 @@ func TestCommandMetadataOnWire(t *testing.T) {
 	}
 	for line, want := range map[string]string{"cat note": "false", "cat note && pwd": "unknown", "touch note": "unknown"} {
 		t.Run(line, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				want = "unknown"
+			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body struct{ Input []struct{ Arguments string } }
 				var action struct {

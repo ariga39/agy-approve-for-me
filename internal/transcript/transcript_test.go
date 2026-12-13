@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -123,6 +124,10 @@ func TestHistoryErrors(t *testing.T) {
 	must(os.Rename(s.TranscriptPath+".real", s.TranscriptPath))
 	must(os.Rename(brain, brain+".real"))
 	must(os.Symlink(brain+".real", brain))
+	if runtime.GOOS == "windows" {
+		check(s, ErrUntrusted)
+		return
+	}
 	check(s, ErrOverBudget)
 }
 
@@ -297,6 +302,10 @@ func TestLogAliasesAndModes(t *testing.T) {
 		if err != want || err == nil && (len(turns) != 1 || turns[0].Text != "stop") {
 			t.Fatal(turns, err)
 		}
+	}
+	if runtime.GOOS == "windows" {
+		check(4, ErrUntrusted)
+		return
 	}
 	must(os.Chmod(path, 0664))
 	must(os.Chmod(brain, 0775))

@@ -6,7 +6,9 @@ import (
 	"hash"
 	"io"
 	"os"
-	"syscall"
+	"path/filepath"
+	"runtime"
+	"strings"
 )
 
 type FileEvidence struct {
@@ -18,11 +20,34 @@ type FileEvidence struct {
 	SHA256   [sha256.Size]byte
 }
 
-// Trusted assumes the primary group has no other writers.
-func Trusted(info os.FileInfo) bool {
-	st := info.Sys().(*syscall.Stat_t)
-	mode := info.Mode().Perm()
-	return st.Uid == uint32(os.Getuid()) && mode&0002 == 0 && (mode&0020 == 0 || st.Gid == uint32(os.Getgid()))
+type Kind int
+
+const (
+	Regular Kind = iota
+	Config
+	Audit
+)
+
+func SamePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.FromSlash(a), filepath.FromSlash(b))
+	}
+	return a == b
+}
+
+// Repeat the path walk, including security checks, and bind the result
+// to the original handle. The transcript reader allows append-only growth.
+func Recheck(f *os.File, kind Kind, before os.FileInfo) (os.FileInfo, error) {
+	fresh, err := Open(f.Name(), kind)
+	if err != nil {
+		return nil, err
+	}
+	defer fresh.Close()
+	info, err := fresh.Stat()
+	if err != nil || !os.SameFile(before, info) || info.Mode() != before.Mode() {
+		return nil, os.ErrInvalid
+	}
+	return info, nil
 }
 
 type Reader struct {
@@ -30,37 +55,41 @@ type Reader struct {
 	file   *os.File
 	info   os.FileInfo
 	digest hash.Hash
+	kind   Kind
 }
 
-func Start(f *os.File) (*Reader, error) {
+func Start(f *os.File, kind Kind) (*Reader, error) {
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || !Trusted(info) {
+	if err != nil || !info.Mode().IsRegular() {
 		return nil, os.ErrPermission
 	}
 	h := sha256.New()
-	return &Reader{io.TeeReader(f, h), f, info, h}, nil
+	return &Reader{io.TeeReader(f, h), f, info, h, kind}, nil
 }
 
 // Finish must follow a complete read. Reject replacement, truncation or
 // permission changes during parsing without reopening the file for hashing.
 func (r *Reader) Finish() (FileEvidence, error) {
-	info, err := os.Lstat(r.file.Name())
-	if err != nil || !os.SameFile(info, r.info) || !Trusted(info) || info.Mode() != r.info.Mode() || info.Size() != r.info.Size() || !info.ModTime().Equal(r.info.ModTime()) {
+	info, err := Recheck(r.file, r.kind, r.info)
+	if err != nil || info.Size() != r.info.Size() || !info.ModTime().Equal(r.info.ModTime()) {
 		return FileEvidence{}, os.ErrInvalid
 	}
-	st := info.Sys().(*syscall.Stat_t)
-	v := FileEvidence{Path: r.file.Name(), Dev: uint64(st.Dev), Ino: uint64(st.Ino), Size: info.Size(), Mode: info.Mode(), UID: st.Uid}
+	v, err := identity(r.file, info)
+	if err != nil {
+		return FileEvidence{}, err
+	}
+	v.Path, v.Size, v.Mode = r.file.Name(), info.Size(), info.Mode()
 	copy(v.SHA256[:], r.digest.Sum(nil))
 	return v, nil
 }
 
 func ReadFile(path string, limit int) ([]byte, FileEvidence, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := Open(path, Regular)
 	if err != nil {
 		return nil, FileEvidence{}, err
 	}
 	defer f.Close()
-	r, err := Start(f)
+	r, err := Start(f, Regular)
 	if err != nil || r.info.Size() > int64(limit) {
 		return nil, FileEvidence{}, os.ErrInvalid
 	}

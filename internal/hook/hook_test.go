@@ -3,6 +3,7 @@ package hook
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -51,7 +52,7 @@ func TestUIWithoutSecondPass(t *testing.T) {
 		in := policy.Input{Cwd: home, HookEventName: "PreToolUse", ToolCall: policy.Call{Name: name}}
 		start := time.Now()
 		r := Evaluate(start, start.Add(Budget), home, in, func(home string) (config.Config, error) { loads++; return config.Load(home) })
-		if loads != 1 || r.Decision() != "allow" || !r.AuditFailed && os.Getuid() != 0 {
+		if loads != 1 || r.Decision() != "allow" || !r.AuditFailed && os.Getuid() != 0 && runtime.GOOS != "windows" {
 			t.Fatal(name, loads, r)
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -22,6 +23,14 @@ import (
 func TestRealshape(t *testing.T) {
 	forbidden := regexp.MustCompile(`(?i)/Users/|[a-z]:[\\/]+Users|/home/[^/ "]+|sk-(?:proj-|or-|[a-z0-9]{8})|AIza|gh[pousr]_|github_pat_|AKIA|BEGIN .*PRIVATE KEY|[\w.-]+@[\w.-]+\.[a-z]+|(?:github|gitlab)\.com[/:]|/workspace/[^/ "\\]+|--repo\s+|/dev/[^/ ]+/(?:\.git|src)/`)
 	scan := func(data string) {
+		base := filepath.Clean(os.TempDir())
+		// Metadata is JSON-encoded twice (session input inside the request),
+		// so the same host path can appear with one, two or four separators.
+		pattern := base
+		for range 4 {
+			data = strings.ReplaceAll(data, pattern, "/tmp")
+			pattern = strings.ReplaceAll(pattern, `\`, `\\`)
+		}
 		data = strings.ReplaceAll(data, "/home/dev/", "/")
 		data = strings.ReplaceAll(data, "github.com/my-org/repo", "")
 		data = strings.ReplaceAll(data, "--repo my-org/repo", "")
