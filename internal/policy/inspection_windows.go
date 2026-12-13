@@ -33,55 +33,55 @@ func windowsCommand(name string) string {
 	return name
 }
 
-func (cmd psCommand) inspectionPath() (string, bool) {
+func (cmd psCommand) inspectionOperands() ([]string, bool) {
 	name := windowsCommand(cmd.name)
 	switch name {
 	case "get-location":
-		return ".", len(cmd.args) == 0
+		return nil, len(cmd.args) == 0
 	case "get-childitem", "get-content", "test-path", "select-string":
 	default:
-		return "", false
+		return nil, false
 	}
 	var path, pattern string
 	for i := 0; i < len(cmd.args); i++ {
 		arg := cmd.args[i]
 		if arg == "" || strings.ContainsAny(arg, "*?[]`") {
-			return "", false
+			return nil, false
 		}
 		switch strings.ToLower(arg) {
 		case "-raw":
 			if name != "get-content" {
-				return "", false
+				return nil, false
 			}
 			continue
 		case "-totalcount", "-tail":
 			i++
 			if name != "get-content" || i >= len(cmd.args) {
-				return "", false
+				return nil, false
 			}
 			n, err := strconv.ParseUint(cmd.args[i], 10, 32)
 			if err != nil || strconv.FormatUint(n, 10) != cmd.args[i] {
-				return "", false
+				return nil, false
 			}
 			continue
 		case "-name", "-file", "-directory", "-force":
 			if name != "get-childitem" {
-				return "", false
+				return nil, false
 			}
 			continue
 		case "-simplematch", "-casesensitive", "-quiet", "-list":
 			if name != "select-string" {
-				return "", false
+				return nil, false
 			}
 			continue
 		case "-pattern", "-literalpath", "-path":
 			i++
 			if i >= len(cmd.args) || strings.HasPrefix(cmd.args[i], "-") || strings.ContainsAny(cmd.args[i], "*?[]`") {
-				return "", false
+				return nil, false
 			}
 			if strings.EqualFold(arg, "-pattern") {
 				if name != "select-string" || pattern != "" {
-					return "", false
+					return nil, false
 				}
 				pattern = cmd.args[i]
 				continue
@@ -89,7 +89,7 @@ func (cmd psCommand) inspectionPath() (string, bool) {
 			arg = cmd.args[i]
 		default:
 			if strings.HasPrefix(arg, "-") {
-				return "", false
+				return nil, false
 			}
 			if name == "select-string" && pattern == "" {
 				pattern = arg
@@ -97,7 +97,7 @@ func (cmd psCommand) inspectionPath() (string, bool) {
 			}
 		}
 		if path != "" {
-			return "", false
+			return nil, false
 		}
 		path = arg
 	}
@@ -105,7 +105,10 @@ func (cmd psCommand) inspectionPath() (string, bool) {
 		path = "."
 	}
 	if name == "select-string" && pattern == "" {
-		return "", false
+		return nil, false
 	}
-	return path, pathutil.Valid(path) && !strings.HasPrefix(strings.ToLower(path), "%userprofile%")
+	if !pathutil.Valid(path) || strings.HasPrefix(strings.ToLower(path), "%userprofile%") {
+		return nil, false
+	}
+	return []string{path}, true
 }

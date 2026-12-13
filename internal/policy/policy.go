@@ -214,7 +214,7 @@ func (a *PolicyOutcome) check(home, exe string, c config.Config, in Input) Resul
 		return Review
 	}
 	if c.API.UsesV3Policy() {
-		a.TargetScope = workspaceScope(target, real, in.WorkspacePaths)
+		a.TargetScope = workspaceScope(target, real, in.WorkspacePaths, false)
 	}
 	if call.Name == "read_file" && exists {
 		for _, root := range in.WorkspacePaths {
@@ -303,7 +303,7 @@ func workspaceName(raw, root, resolved string) bool {
 	return false
 }
 
-func workspaceScope(raw, real string, roots []string) string {
+func workspaceScope(raw, real string, roots []string, includeRoot bool) string {
 	if real == "" || len(roots) == 0 {
 		return "unknown"
 	}
@@ -318,7 +318,7 @@ func workspaceScope(raw, real string, roots []string) string {
 			scope = "unknown"
 			continue
 		}
-		if !pathutil.Equal(real, resolved) && within(real, resolved) {
+		if (includeRoot || !pathutil.Equal(real, resolved)) && within(real, resolved) {
 			if workspaceName(raw, root, resolved) {
 				return "workspace"
 			}

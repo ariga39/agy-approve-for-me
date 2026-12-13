@@ -166,6 +166,31 @@ func TestWindowsWorkLimit(t *testing.T) {
 	}
 }
 
+func TestWindowsInspectionAtWorkspaceRoot(t *testing.T) {
+	home, _, in, _ := pathFixture(t)
+	in.Cwd = in.WorkspacePaths[0]
+	c := config.Config{API: config.API{Mode: config.Verdict}}
+	for line, scope := range map[string]string{
+		"Get-ChildItem -Name": "workspace",
+		"Get-ChildItem .":     "workspace",
+		"ls":                  "workspace",
+		"Get-Location":        "",
+		"pwd":                 "",
+		"ls ..":               "outside_workspace",
+	} {
+		raw, _ := json.Marshal(line)
+		in.ToolCall = Call{Name: "run_command", Args: map[string]json.RawMessage{"CommandLine": raw}}
+		got := Check(home, home+"/gate", c, in)
+		if got.Result != Review || !got.LiteralInspection || got.TargetScope != scope || got.Grant != NoGrant {
+			t.Errorf("%q: %+v", line, got)
+		}
+	}
+	in.ToolCall = Call{Name: "read_file", Args: map[string]json.RawMessage{"Path": json.RawMessage(`"."`)}}
+	if got := Check(home, home+"/gate", c, in); got.Result != Review || got.Grant != NoGrant {
+		t.Errorf("workspace root read: %+v", got)
+	}
+}
+
 func TestWindowsInspectionMetadata(t *testing.T) {
 	home, _, in, _ := pathFixture(t)
 	args := map[string]json.RawMessage{"CommandLine": json.RawMessage(`"cat a"`)}

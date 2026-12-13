@@ -43,7 +43,7 @@ func (a *PolicyOutcome) inspect(home string, in Input, brain, canonical string, 
 			return
 		}
 		a.Targets = append(a.Targets, resolved)
-		current := workspaceScope(raw, resolved, in.WorkspacePaths)
+		current := workspaceScope(raw, resolved, in.WorkspacePaths, true)
 		if scratchPermission(brain, canonical, in.ConversationID, raw, resolved) {
 			current = "session_scratch"
 		}

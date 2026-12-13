@@ -40,8 +40,8 @@ func (a *PolicyOutcome) command(home, cmd string, c config.Config, in Input, bra
 		return result
 	}
 	if exists && c.API.UsesV3Policy() && p.literal {
-		if path, ok := p.commands[0].inspectionPath(); ok {
-			a.inspect(home, in, brain, canonical, protected, []string{path})
+		if operands, ok := p.commands[0].inspectionOperands(); ok {
+			a.inspect(home, in, brain, canonical, protected, operands)
 		}
 	}
 	return Review
