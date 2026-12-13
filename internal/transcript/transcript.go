@@ -85,7 +85,7 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) 
 			return trustError(err)
 		}
 		defer f.Close()
-		if id == s.ConversationID && path != s.TranscriptPath {
+		if id == s.ConversationID && !pathutil.Equal(path, s.TranscriptPath) {
 			supplied, err := evidence.Stat(s.TranscriptPath, evidence.Regular)
 			if err != nil || !os.SameFile(supplied, before) {
 				return ErrUntrusted
