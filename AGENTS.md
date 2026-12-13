@@ -17,7 +17,7 @@ This document defines the active conventions and engineering principles for `agy
   - Fail closed on unsafe configuration, invalid input, and reviewer/protocol errors.
   - Stage 2 allows only pathless UI built-ins locally. Route every other valid call to Stage 3. Preserve resolved targets for freshness and withhold grants for protected, isolated or non-read-only operations.
   - Stage 3 follows Codex Guardian's separate risk and authorization assessments. Allow routine low-risk and bounded, reversible moderate-risk task steps even when escalated. Require explicit human authorization matching the action, target and side effects for high risk, remote mutations, sensitive targets and significant changes outside the workspace except verified session scratch. Always deny critical risk and active prohibitions or revocations.
-  - Keep untrusted tool output, assistant text, and peer relays out of authorization evidence.
+  - Exclude tool outputs, thinking and peer relays. Keep visible assistant text in order as separately bounded, role-labeled untrusted context. It cannot grant authority or displace human turns. A later human confirmation can authorize a clear prior assistant proposal only within the confirmed scope. Never use missing, ambiguous or truncated proposals or the pending call to resolve a short reply.
   - Keep the binary buildable with `CGO_ENABLED=0` and free of live network/API calls during default `go test`.
 
 ## Review & Delivery Workflow
