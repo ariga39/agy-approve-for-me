@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -23,6 +24,41 @@ type Session struct{ ConversationID, RootConversationID, TranscriptPath string }
 type Turn struct {
 	Role string `json:"role"`
 	Text string `json:"text"`
+}
+
+// Keep recent proposals independently of the required user history in each log.
+const (
+	maxAssistantTurns = 8
+	maxAssistantBytes = 2048
+	truncated         = "\n<truncated />"
+)
+
+type LogEvidence struct {
+	os.FileInfo
+	turns   []Turn
+	omitted int
+}
+
+// Preserved compares each log in order so a retry cannot attach a human
+// confirmation to a changed proposal. Only the oldest assistant turns can
+// leave the window as more responses arrive.
+func (log LogEvidence) Preserved(next LogEvidence) bool {
+	if !os.SameFile(log.FileInfo, next.FileInfo) || next.Size() < log.Size() || next.omitted < log.omitted {
+		return false
+	}
+	skip := next.omitted - log.omitted
+	i := 0
+	for _, turn := range log.turns {
+		if skip > 0 && turn.Role == "assistant" {
+			skip--
+			continue
+		}
+		if i >= len(next.turns) || next.turns[i] != turn {
+			return false
+		}
+		i++
+	}
+	return true
 }
 
 var uuid = regexp.MustCompile(`(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
@@ -49,7 +85,7 @@ func trustError(err error) error {
 	return ErrUntrusted
 }
 
-func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) ([]Turn, error) {
+func ReadEvidence(home string, s Session, p config.Policy, logs *[]LogEvidence) ([]Turn, error) {
 	if !ValidID(s.ConversationID) || s.RootConversationID != "" && !ValidID(s.RootConversationID) || !pathutil.Absolute(s.TranscriptPath) || !pathutil.Equal(filepath.Clean(s.TranscriptPath), s.TranscriptPath) {
 		return nil, ErrUntrusted
 	}
@@ -70,7 +106,6 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) 
 	if e != nil || !pathutil.Equal(root, canonical) || !pathutil.Equal(s.TranscriptPath, Log(prefix, s.ConversationID)) {
 		return nil, ErrUntrusted
 	}
-	child := s.RootConversationID != "" && !pathutil.Equal(s.RootConversationID, s.ConversationID)
 	var turns []Turn
 	left := p.MaxUserHistoryBytes
 	read := func(id, role string) error {
@@ -92,6 +127,26 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) 
 			}
 		}
 		reader := bufio.NewReader(f)
+		start, oldest := len(turns), len(turns)
+		assistants := 0
+		retain := func(turn Turn) error {
+			if turn.Role == "assistant" {
+				assistants++
+				if assistants > maxAssistantTurns {
+					for turns[oldest].Role != "assistant" {
+						oldest++
+					}
+					turns = slices.Delete(turns, oldest, oldest+1)
+				}
+			} else {
+				left -= len(turn.Text)
+				if left < 0 {
+					return ErrOverBudget
+				}
+			}
+			turns = append(turns, turn)
+			return nil
+		}
 		var consumed int64
 		records := false
 		for {
@@ -107,11 +162,9 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) 
 					return err
 				}
 				if turn != nil {
-					left -= len(turn.Text)
-					if left < 0 {
-						return ErrOverBudget
+					if err := retain(*turn); err != nil {
+						return err
 					}
-					turns = append(turns, *turn)
 				}
 			}
 			if e == io.EOF {
@@ -128,28 +181,28 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]os.FileInfo) 
 					continue
 				}
 				if logs != nil {
-					*logs = append(*logs, file)
+					*logs = append(*logs, LogEvidence{file, turns[start:], max(0, assistants-maxAssistantTurns)})
 				}
 				return nil
 			}
 		}
 	}
-	role := "human-user"
+	rootID := s.ConversationID
+	child := s.RootConversationID != "" && !pathutil.Equal(s.RootConversationID, s.ConversationID)
 	if child {
-		if e := read(s.RootConversationID, role); e != nil {
-			return nil, e
-		}
-		if len(turns) == 0 {
-			return nil, ErrInvalid
-		}
-		role = "subagent-task"
+		rootID = s.RootConversationID
 	}
-	// Child transcripts may contain only system and planner records.
-	if e := read(s.ConversationID, role); e != nil {
+	if e := read(rootID, "human-user"); e != nil {
 		return nil, e
 	}
-	if len(turns) == 0 {
+	if !slices.ContainsFunc(turns, func(t Turn) bool { return t.Role == "human-user" }) {
 		return nil, ErrInvalid
+	}
+	// Child transcripts may contain only system and planner records.
+	if child {
+		if e := read(s.ConversationID, "subagent-task"); e != nil {
+			return nil, e
+		}
 	}
 	return turns, nil
 }
@@ -263,20 +316,24 @@ func stripRelays(body string) (string, error) {
 	return strings.TrimSpace(strings.TrimSpace(prefix) + "\n" + tail), nil
 }
 
-func contentText(raw json.RawMessage) (string, error) {
+func contentText(raw json.RawMessage, assistant bool) (string, error) {
 	var text string
 	if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &text) == nil {
 		return text, nil
 	}
 	var parts []struct {
-		Type string
-		Text *string
+		Type    string
+		Text    *string
+		Thought json.RawMessage
 	}
 	if json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
 		return "", ErrInvalid
 	}
 	var b strings.Builder
 	for _, part := range parts {
+		if assistant && (part.Type != "text" || len(part.Thought) != 0 && string(part.Thought) != "false") {
+			continue
+		}
 		if part.Type != "text" || part.Text == nil {
 			return "", ErrInvalid
 		}
@@ -295,10 +352,19 @@ func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	if json.Unmarshal(line, &header) != nil || header.Type == "" {
 		return nil, ErrInvalid
 	}
-	if header.Type != "USER_INPUT" {
+	switch header.Type {
+	case "USER_INPUT":
+		return parseTurn(line, role, p)
+	case "PLANNER_RESPONSE":
+		// Planner records can be opaque or contain no visible response.
+		turn, _ := parseTurn(line, "assistant", p)
+		return turn, nil
+	default:
 		return nil, nil
 	}
+}
 
+func parseTurn(line []byte, role string, p config.Policy) (*Turn, error) {
 	var record struct {
 		Source  string
 		Content json.RawMessage
@@ -306,21 +372,29 @@ func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 	if strictjson.CheckFields(line, strictjson.Fields{"source": {}, "content": {}}) != nil || json.Unmarshal(line, &record) != nil || record.Source == "" {
 		return nil, ErrInvalid
 	}
-	if record.Source != "USER_EXPLICIT" {
+	assistant := role == "assistant"
+	if assistant && record.Source != "MODEL" || !assistant && record.Source != "USER_EXPLICIT" {
 		return nil, nil
 	}
-	if strictjson.CheckFields(record.Content, strictjson.Fields{"type": {}, "text": {}}) != nil {
+	fields := strictjson.Fields{"type": {}, "text": {}}
+	if assistant {
+		fields["thought"] = strictjson.Fields{}
+	}
+	if strictjson.CheckFields(record.Content, fields) != nil {
 		return nil, ErrInvalid
 	}
-	body, err := contentText(record.Content)
+	body, err := contentText(record.Content, assistant)
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	body, err = requestText(body)
-	if err != nil {
-		return nil, err
+	if !assistant {
+		body, err = requestText(body)
+		if err != nil {
+			return nil, err
+		}
 	}
-	body, err = stripRelays(body)
+	// Filter complete text before clipping, including split relay delimiters.
+	body, err = stripRelays(strings.TrimSpace(body))
 	if err != nil || body == "" {
 		return nil, err
 	}
@@ -331,6 +405,13 @@ func parse(line []byte, role string, p config.Policy) (*Turn, error) {
 			}
 			return nil, nil
 		}
+	}
+	if assistant && len(body) > maxAssistantBytes {
+		end := maxAssistantBytes - len(truncated)
+		for !utf8.RuneStart(body[end]) {
+			end--
+		}
+		body = body[:end] + truncated
 	}
 	return &Turn{role, body}, nil
 }

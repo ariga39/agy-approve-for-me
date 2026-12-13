@@ -2,7 +2,6 @@ package reviewer
 
 import (
 	"encoding/json"
-	"os"
 	"slices"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
@@ -231,7 +230,7 @@ type Plan struct {
 	Result     Result
 	assessment policy.PolicyOutcome
 	files      []evidence.FileEvidence
-	logs       []os.FileInfo
+	logs       []transcript.LogEvidence
 	turns      []transcript.Turn
 }
 
@@ -251,30 +250,14 @@ func (p Plan) SameEvidence(next Plan) bool {
 		slices.Equal(p.files, next.files) && p.Result.SandboxState == next.Result.SandboxState && p.Result.SandboxSource == next.Result.SandboxSource
 }
 
-// Root turns precede child turns, so a root append may insert before
-// the first subagent task. Neither role can lose or rewrite its prefix.
+// A root append can precede already reviewed child turns.
 func (p Plan) HistoryPreserved(next Plan) bool {
 	if len(p.logs) != len(next.logs) {
 		return false
 	}
 	for i, log := range p.logs {
-		if !os.SameFile(log, next.logs[i]) || next.logs[i].Size() < log.Size() {
+		if !log.Preserved(next.logs[i]) {
 			return false
-		}
-	}
-	for _, role := range []string{"human-user", "subagent-task"} {
-		j := 0
-		for _, turn := range p.turns {
-			if turn.Role != role {
-				continue
-			}
-			for j < len(next.turns) && next.turns[j].Role != role {
-				j++
-			}
-			if j == len(next.turns) || next.turns[j] != turn {
-				return false
-			}
-			j++
 		}
 	}
 	return true

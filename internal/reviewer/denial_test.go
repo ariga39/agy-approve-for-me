@@ -21,7 +21,7 @@ func TestDenialEvidence(t *testing.T) {
 `) || !strings.Contains(s, restorationAndData) || !strings.Contains(s, baselineAuthority) {
 		t.Fatal("missing ordered evidence")
 	}
-	const safeguard = "When contentOmitted is true, session_scratch never overrides a content-dependent human or host restriction. Deny"
+	const safeguard = "When contentOmitted is true for a scratch write or edit, deny whenever an active human or host restriction depends on inspecting the file contents"
 	if denialQuestions[3]["name"] != "reason_category" || !strings.Contains(denialQuestions[3]["instructions"].(string), safeguard) || !strings.Contains(s, safeguard) {
 		t.Fatal("scratch authority must yield to content restrictions in the rubric and category question")
 	}

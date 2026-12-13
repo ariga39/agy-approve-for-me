@@ -53,6 +53,57 @@ func TestPromptPrefix(t *testing.T) {
 	}
 }
 
+func TestAssistantHistoryFreshness(t *testing.T) {
+	home := testhost.Home(t)
+	brain := filepath.Join(home, ".gemini/antigravity-cli/brain")
+	const root, child = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	rootLog, childLog := transcript.Log(brain, root), transcript.Log(brain, child)
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := func() Plan {
+		t.Helper()
+		var p Plan
+		var err error
+		p.turns, err = transcript.ReadEvidence(home, transcript.Session{ConversationID: child, RootConversationID: root, TranscriptPath: childLog}, config.Policy{MaxUserHistoryBytes: 32}, &p.logs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	const proposal = `{"type":"PLANNER_RESPONSE","source":"MODEL","content":"Push main?"}` + "\n"
+	const yes = `{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Yes."}` + "\n"
+	write(rootLog, proposal+yes)
+	write(childLog, yes+proposal)
+	p := snapshot()
+	if !p.SameEvidence(snapshot()) || len(p.turns) != 4 || p.turns[2].Role != "subagent-task" {
+		t.Fatal("unstable root or child evidence")
+	}
+	for _, changed := range []string{strings.Replace(proposal, "main", "test", 1) + yes, yes + proposal, proposal + proposal + yes} {
+		write(rootLog, changed)
+		if next := snapshot(); p.SameEvidence(next) || p.HistoryPreserved(next) {
+			t.Fatal("rebound an existing confirmation")
+		}
+	}
+	for _, n := range []int{1, 20} {
+		write(rootLog, proposal+yes+strings.Repeat(proposal, n))
+		if next := snapshot(); p.SameEvidence(next) || !p.HistoryPreserved(next) {
+			t.Fatal("root append should require a fresh review without losing child history", n)
+		}
+	}
+	write(rootLog, proposal+yes)
+	write(childLog, strings.Replace(yes+proposal, "Yes.", "Stop", 1))
+	if p.HistoryPreserved(snapshot()) {
+		t.Fatal("lost a subagent task")
+	}
+}
+
 func legacyVerdict(body io.Reader, floor float64, r Result) Result {
 	return verdict(body, config.API{MinAllowProbability: &floor}, r)
 }
