@@ -1,7 +1,6 @@
 package policy
 
 import (
-	"path/filepath"
 	"strings"
 	"unicode"
 
@@ -12,15 +11,17 @@ import (
 // The grammar owns token boundaries. Keep partially understood calls for
 // positive checks, but require full source coverage for inspection evidence.
 type psCommand struct {
-	name string
-	args []string
+	name     string
+	args     []string
+	fallback bool
 }
 
 type psScript struct {
-	source   string
-	lang     *ts.Language
-	commands []psCommand
-	literal  bool
+	source    string
+	lang      *ts.Language
+	commands  []psCommand
+	literal   bool
+	recovered bool
 }
 
 func (a *windowsAnalysis) parse(src string, depth int) (*psScript, Result) {
@@ -32,36 +33,71 @@ func (a *windowsAnalysis) parse(src string, depth int) (*psScript, Result) {
 	p := &psScript{source: src, lang: powershell.Language(), literal: input == src && !strings.ContainsAny(src, "‘’“”–—―|")}
 	tree, err := ts.NewParser(p.lang).Parse([]byte(input))
 	if err != nil || tree == nil {
-		return nil, DestructiveCommand
+		return nil, Deny
 	}
 	defer tree.Release()
-	root := tree.RootNode()
-	if tree.ParseStoppedEarly() || root == nil || root.HasError() {
-		return nil, DestructiveCommand
+	switch tree.ParseStopReason() {
+	case ts.ParseStopIterationLimit, ts.ParseStopStackDepthLimit, ts.ParseStopNodeLimit,
+		ts.ParseStopMemoryBudget, ts.ParseStopReuseBudget, ts.ParseStopTimeout,
+		ts.ParseStopCancelled, ts.ParseStopInvariantViolation:
+		return nil, Deny
 	}
+	root := tree.RootNode()
+	if root == nil {
+		return nil, Deny
+	}
+	p.recovered = tree.ParseStopReason() != ts.ParseStopAccepted || root.HasError()
 	if !p.walk(root, depth, &a.nodes) {
 		return nil, Deny
 	}
-	p.literal = p.literal && len(p.commands) == 1
+	p.literal = p.literal && !p.recovered && len(p.commands) == 1
+	if p.recovered {
+		p.recoverHazards()
+	}
 	return p, Review
 }
 
-// Like Codex's native-option masking, preserve byte ranges and always read
-// values from the original source. Only plain invocations are eligible.
-// The grammar mistakes ./ for dot sourcing and an attached comma delimiter
-// on a native short option for the start of a PowerShell array.
+// Mask only the first '=' of a bare native --option=value, as in Codex.
+// Preserve byte offsets and use the original spelling for all node values.
 func nativeParseSource(src string) string {
-	if strings.ContainsAny(src, "$@'\"`();|&<>#{}\r\n") {
+	if !strings.Contains(src, "--") || !strings.Contains(src, "=") {
 		return src
 	}
-	if strings.HasPrefix(src, "./") || strings.HasPrefix(src, "../") {
-		exe, _, _ := strings.Cut(src, " ")
-		src = filepath.FromSlash(exe) + src[len(exe):]
+	input := []byte(src)
+	offset := 0
+	for _, token := range strings.FieldsFunc(src, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("|&;#><(){}", r)
+	}) {
+		start := offset + strings.Index(src[offset:], token)
+		offset = start + len(token)
+		if !strings.HasPrefix(token, "--") || strings.ContainsAny(token, "$@'\"[]`,") {
+			continue
+		}
+		if i := strings.IndexByte(token, '='); i > 2 && i+1 < len(token) {
+			input[start+i] = ' '
+		}
 	}
-	if i := strings.Index(src, ", "); i >= 3 && src[i-3:i-1] == " -" && src[i-1] < 128 && unicode.IsLetter(rune(src[i-1])) {
-		src = src[:i] + "_" + src[i+1:]
+	return string(input)
+}
+
+// Error recovery can omit a command or a redirect altogether. Check
+// additional candidates from the original text for positive hazards only.
+// These fields never supply inspection evidence or replace the CST walk.
+func (p *psScript) recoverHazards() {
+	for _, segment := range strings.FieldsFunc(p.source, func(r rune) bool {
+		return strings.ContainsRune(";|&(){}\r\n", r)
+	}) {
+		fields := strings.FieldsFunc(segment, func(r rune) bool {
+			return unicode.IsSpace(r) || strings.ContainsRune("<>,", r)
+		})
+		if len(fields) == 0 {
+			continue
+		}
+		for i, field := range fields {
+			fields[i] = strings.Trim(field, "'\"")
+		}
+		p.commands = append(p.commands, psCommand{name: fields[0], args: fields[1:], fallback: true})
 	}
-	return src
 }
 
 func (p *psScript) text(n *ts.Node) string {
@@ -70,9 +106,12 @@ func (p *psScript) text(n *ts.Node) string {
 
 func (p *psScript) walk(n *ts.Node, depth int, nodes *int) bool {
 	*nodes++
-	if *nodes > maxShellNodes || depth >= maxShellDepth || n == nil || n.IsError() || n.IsMissing() ||
+	if *nodes > maxShellNodes || depth >= maxShellDepth || n == nil ||
 		n.StartByte() > n.EndByte() || int(n.EndByte()) > len(p.source) {
 		return false
+	}
+	if n.IsError() || n.IsMissing() {
+		p.recovered = true
 	}
 	kind := n.Type(p.lang)
 	if n.IsNamed() {

@@ -87,6 +87,9 @@ func (a *windowsAnalysis) checkCommands(commands []psCommand, dirs []string, dep
 				}
 			}
 		}
+		if cmd.fallback {
+			continue // Only a parsed wrapper can supply nested shell source.
+		}
 		if src := shellPayload(name, cmd.args); src != "" {
 			nested, result := a.parse(src, depth+1)
 			if result != Review {
@@ -107,12 +110,12 @@ func (cmd psCommand) operands() ([]string, int) {
 	dest := -1
 	for _, arg := range cmd.args {
 		if strings.HasPrefix(arg, "-") {
-			flag, value, attached := strings.Cut(arg, ":")
+			flag, value, attached := strings.Cut(arg, "=")
+			if !attached {
+				flag, value, attached = strings.Cut(arg, ":")
+			}
 			if strings.EqualFold(flag, "-destination") {
 				dest = len(operands)
-			}
-			if !attached {
-				_, value, attached = strings.Cut(arg, "=")
 			}
 			if !attached || value == "" {
 				continue
@@ -153,13 +156,16 @@ func shellPayload(name string, args []string) string {
 }
 
 func (a *windowsAnalysis) target(word, cwd string, destructive bool) Result {
-	if word == "" || strings.Contains(word, "://") || strings.ContainsAny(word, "\r\n") {
+	if word == "" || strings.ContainsAny(word, "\r\n") {
 		return Review
 	}
 	if provider, path, ok := strings.Cut(word, "::"); ok && strings.EqualFold(filepath.Base(provider), "filesystem") {
 		word = path
 	}
 	word = filepath.ToSlash(strings.Trim(word, "‘’“”"))
+	if scheme, _, ok := strings.Cut(word, "://"); ok && len(scheme) > 1 {
+		return Review
+	}
 	head, tail, _ := strings.Cut(word, "/")
 	switch strings.ToLower(head) {
 	case "$home", "$env:userprofile", "${home}", "${env:userprofile}":
@@ -181,12 +187,13 @@ func (a *windowsAnalysis) target(word, cwd string, destructive bool) Result {
 		}
 	}
 	if !pathutil.Valid(word) {
-		// Never follow device, network or ambiguous paths. Keep checking
-		// protected basenames even in otherwise opaque argument spellings.
-		if a.protected(strings.TrimRight(word, ". ")) {
-			return Deny
+		word = windowsTargetName(word)
+		if !pathutil.Valid(word) {
+			if a.protected(strings.TrimRight(word, ". ")) {
+				return Deny
+			}
+			return Review
 		}
-		return Review
 	}
 	if cwd == "" && !filepath.IsAbs(config.Expand(a.home, word)) {
 		suffix := strings.ToLower(filepath.ToSlash(filepath.Clean("/" + word)))
@@ -221,4 +228,20 @@ func (a *windowsAnalysis) target(word, cwd string, destructive bool) Result {
 		}
 	}
 	return Review
+}
+
+// Recover the ordinary file name for positive checks only. Never open a
+// device path or reinterpret a verbatim UNC share as a local directory.
+func windowsTargetName(word string) string {
+	for _, prefix := range []string{"//?/", "/??/", "//./"} {
+		if path, ok := strings.CutPrefix(word, prefix); ok && len(path) >= 3 && path[1:3] == ":/" {
+			word = path
+			break
+		}
+	}
+	base := strings.LastIndexByte(word, '/') + 1
+	if stream := strings.IndexByte(word[base:], ':'); stream > 0 && base+stream != 1 {
+		word = word[:base+stream]
+	}
+	return word
 }
