@@ -46,7 +46,7 @@ CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 
 For unattended use, configure `~/.gemini/antigravity-cli/settings.json` with `"toolPermission": "always-proceed"`, `"enableTerminalSandbox": true`, and native Deny rules for `read_file(~/.config/agy-approve-for-me/*)` and `write_file(~/.config/agy-approve-for-me/*)`.
 
-> **Upgrading from earlier versions:** `config.json` rejects unknown fields fail-closed. Remove the retired `policy` fields (`protectedPaths`, `protectedBasenames`, `trustedRuleFiles`, `sanctionedRemotes`) and move any rules from external rule files into `policy.standingRules`.
+> **Upgrading from earlier versions:** `config.json` rejects unknown fields fail-closed. Before removing the retired `policy` fields (`protectedPaths`, `protectedBasenames`, `trustedRuleFiles`, `sanctionedRemotes`), move any rules from external rule files and any custom path/basename restrictions you still want enforced semantically into `policy.standingRules` (note that Stage 3 semantic review does not perform local symlink/path resolution and is not equivalent to the former local checks—rely on OS sandboxing and host permissions for hard path isolation).
 
 > **Best-effort host hook.** Test the installed hook before relying on it. Keep the terminal sandbox enabled: the host can fail open if a hook cannot launch or is killed externally, and unsandboxed processes running as your UID can access host files.
 
