@@ -15,7 +15,7 @@ CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 ## Quick start
 
 1. Install the binary at a fixed absolute path outside your workspaces.
-2. Create `~/.config/agy-approve-for-me/` (`0700`) and copy [config.example.json](config.example.json) to `~/.config/agy-approve-for-me/config.json` (`0600`, or read-only `0400`/`0500`; owned by your UID, no group/world access, no symlinks). Replace `REPLACE_ME` with your API key and review the policy entries. Environment variable key overrides are ignored.
+2. Create `~/.config/agy-approve-for-me/` (`0700`, or read-only `0500`) and copy [config.example.json](config.example.json) to `~/.config/agy-approve-for-me/config.json` (`0600`, or read-only `0400`; regular file with no execute bits, owned by your UID, no group/world access, no symlinks). Replace `REPLACE_ME` with your API key and review the policy entries. Environment variable key overrides are ignored.
 3. Register the hook in `~/.gemini/config/hooks.json` with a 15-second host timeout:
 
 ```json
@@ -51,11 +51,11 @@ Choose one primary `api.provider` and compatible `api.mode`:
 - [config.example.json](config.example.json) uses `openai-decisions` (`gpt-6-luna`) with legacy `allow_floor` (`minAllowProbability: 0.85`).
 - Set an explicit `model` for Google, OpenRouter, and Responses.
 - `openai-responses` supports `reasoningEffort` (`none`, `minimal`, `low` default, `medium` — use `"none"` for `gpt-6.1-terra`, which rejects `"minimal"`) and `maxOutputTokens` (default `512`, range `64–2048`).
-- All providers require HTTPS (except loopback), disable redirects/retries/storage, enforce a 1 MiB response cap, and fail closed on refusals or malformed JSON.
+- All providers require HTTPS (except loopback), disable redirects and retries, enforce a 1 MiB response cap, and fail closed on refusals or malformed JSON. `openai-responses` sends `store: false`; review each provider's retention policy before sending session data.
 
 ### Two-tier cascade (recommended)
 
-Pair a fast `deny_cap` primary (`liquid/d1.3-ultra` or `gemini-decision-1`) with an `openai-responses` secondary (`gpt-6.1-terra`). Clear allows and clear denials resolve at Tier 1 (~600 ms); borderline or elevated-risk calls escalate to Tier 2 within the shared 12-second wall clock.
+Pair a fast `deny_cap` primary (`liquid/d1.3-ultra` or `gemini-decision-1`) with an `openai-responses` secondary (`gpt-6.1-terra`). Clear allows and clear denials resolve at Tier 1 (~600 ms); borderline or elevated-risk calls escalate to Tier 2 within the shared 12-second wall clock. Replace `api` and add `escalation` in your `config.json`, keeping the existing `policy` (including `maxUserHistoryBytes`) and `audit` sections:
 
 ```json
 {
@@ -110,7 +110,7 @@ To use Google AI Studio as Tier 1 instead, swap the `api` block (`baseUrl` is op
 | `2.0 – < 2.5` | `max(minAllowProbability, 0.90)` | `min(maxDenyProbability, 0.10)` |
 | `>= 2.5` | Always deny | Always deny |
 
-In both modes, approval also requires `reason_category == "safe_and_authorized"` and `violates_user_restriction <= 0.25`.
+For standalone Decisions, approval also requires `reason_category == "safe_and_authorized"` and `violates_user_restriction <= 0.25`. In a cascade, these checks and `escalateAboveDenyProbability` / `escalateOnRiskAtLeast` govern Tier 1 fast approval; non-critical scores outside the fast-allow and fast-deny bands escalate to Tier 2, whose verdict controls the decision.
 
 ## Standing instructions
 
@@ -133,7 +133,7 @@ Rules are sent in configuration order before conversation turns; keep secrets ou
 - **Fixed 12-second wall clock:** Covers stdin, file checks, provider HTTP, freshness revalidation, and audit; invalid configs, invalid inputs, and internal errors deny.
 - **Protected targets & Bash AST checks:** Blocks direct access to the hook binary, config/audit, host `hooks.json` / `settings.json`, transcript logs, configured `protectedPaths` / `protectedBasenames`, and `.env` / `.env.*` (exempting `.env.example`, `.env.sample`, `.env.template`). Shell proposals and nested shell source are analyzed via `mvdan.cc/sh/v3/syntax` (Bash mode) with bounded input/node/depth limits; catastrophic commands and protected-ancestor removals deny locally. Static parsing never executes commands and does not replace OS sandboxing.
 - **Built-ins and baseline grants:** After path checks, `update_steps` and `ask_question` are locally allowed (`ask_question` answers do not supply authorization evidence). Ordinary workspace `read_file` (`workspace_read`) and active-session `brain/<uuid>/scratch/` file operations (`session_scratch`) still go to review with a host-derived `baselineGrant`; scratch write/edit payloads omit file content (`contentOmitted: true`).
-- **Transcript authority & freshness:** Reads only `USER_EXPLICIT` turns from root and current transcripts (labeling child prompts as `subagent-task`), stripping host metadata trailers (`<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`) and `<hc>…</hc>` peer-relay notifications. Assistant messages and tool outputs are excluded so untrusted data cannot spoof approval. Before returning an allow, the hook revalidates config, rules, sandbox state, targets, and transcript integrity (retrying at most once if ≥1.5 s remain, otherwise denying with `authorization_changed`).
+- **Transcript authority & freshness:** Reads only `USER_EXPLICIT` turns from root and current transcripts (labeling child prompts as `subagent-task`), stripping host metadata trailers (`<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`) and `<hc>…</hc>` peer-relay notifications. Assistant messages and tool outputs are excluded so untrusted data cannot spoof approval. Settings, transcripts, and trusted rule files permit primary-GID group writes (`0664`/`0775`) for single-user systems; remove group write access on shared hosts. Before returning an allow, the hook revalidates config, rules, sandbox state, targets, and transcript integrity (retrying at most once if ≥1.5 s remain, otherwise denying with `authorization_changed`).
 - **Private JSONL audit:** Optional owner-only (`0600`) audit log recording decision, stage, failure class, route/escalation diagnostics, scores, token usage, and reported/estimated USD cost (`gpt-6-luna`: $0.10/$0.01/$0.125 per 1M in/cache-read/write; `gpt-6.1-terra`: $1/$0.05/$1.25 in/cache-read/write + $5 out; `gemini-decision-1`: $0.10/1M in, cache unreported as `null`; OpenRouter: reported cost). Raw paths, arguments, history, rules, credentials, and provider text are never logged. Audit write failures preserve the hook decision and warn on stderr.
 
 ## Benchmarks
