@@ -5,10 +5,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/ariga39/agy-approve-for-me/internal/evidence"
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
+	"github.com/ariga39/agy-approve-for-me/internal/testhost"
 )
 
 func TestTelemetry(t *testing.T) {
@@ -23,7 +26,7 @@ func TestTelemetry(t *testing.T) {
 		{&reviewer.Usage{}, 0, -1},
 		{nil, 0, -1},
 	} {
-		path := filepath.Join(t.TempDir(), "audit.jsonl")
+		path := filepath.Join(testhost.Home(t), "audit.jsonl")
 		stage := "review"
 		if tc.usage == nil {
 			stage = "policy"
@@ -71,7 +74,7 @@ func TestTelemetry(t *testing.T) {
 }
 
 func TestCacheUnknownAudit(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	path := filepath.Join(testhost.Home(t), "audit.jsonl")
 	r := validResult()
 	r.PrimaryProvider = "google-decisions"
 	r.Usage = reviewer.Usage{CacheUnknown: true, Input: 208}
@@ -121,7 +124,7 @@ func TestRejectUnknownDiagnostics(t *testing.T) {
 		"reason_category":       func(r *reviewer.Result) { r.ValidScores = &reviewer.Scores{Category: bad} },
 	} {
 		t.Run(field, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "audit.jsonl")
+			path := filepath.Join(testhost.Home(t), "audit.jsonl")
 			r := validResult()
 			mutate(&r)
 			if err := Append(path, time.Now(), r); err != os.ErrInvalid {
@@ -135,7 +138,7 @@ func TestRejectUnknownDiagnostics(t *testing.T) {
 }
 
 func TestAuthorizationChangedSchema(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	path := filepath.Join(testhost.Home(t), "audit.jsonl")
 	r := validResult().Deny(reviewer.AuthorizationChanged, "Authorization changed.")
 	if err := Append(path, time.Now(), r); err != nil {
 		t.Fatal(err)
@@ -162,7 +165,7 @@ func TestRejectUnknownRouteFields(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := validResult()
 			change(&r)
-			path := filepath.Join(t.TempDir(), "audit")
+			path := filepath.Join(testhost.Home(t), "audit")
 			if Append(path, time.Now(), r) != os.ErrInvalid {
 				t.Fatal("invalid diagnostic accepted")
 			}
@@ -183,7 +186,7 @@ func TestRouteIdentity(t *testing.T) {
 		r := validResult()
 		r.PrimaryProvider, r.PrimaryMode, r.EffectiveRoute, r.DecisionSource = tc.provider, tc.mode, tc.route, "primary"
 		r.PolicyVersion, r.PromptVersion = tc.policy, tc.prompt
-		path := filepath.Join(t.TempDir(), "audit")
+		path := filepath.Join(testhost.Home(t), "audit")
 		if err := Append(path, time.Now(), r); err != nil {
 			t.Fatal(tc, err)
 		}
@@ -203,7 +206,7 @@ func TestRouteIdentity(t *testing.T) {
 }
 
 func TestPrivateAuditPath(t *testing.T) {
-	home := t.TempDir()
+	home := testhost.Home(t)
 	path := filepath.Join(home, "nested", "logs", "audit")
 	must := func(err error) {
 		t.Helper()
@@ -216,12 +219,20 @@ func TestPrivateAuditPath(t *testing.T) {
 	for name, mode := range map[string]os.FileMode{path: 0600, filepath.Dir(path): 0700, filepath.Join(home, "nested"): 0700} {
 		info, err := os.Stat(name)
 		must(err)
-		if info.Mode().Perm() != mode {
+		kind := evidence.ConfigDir
+		if name == path {
+			kind = evidence.Audit
+		}
+		if _, err := evidence.Stat(name, kind); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != mode {
 			t.Fatal(info.Mode())
 		}
 	}
 	for _, mode := range []os.FileMode{0644, 0620} {
-		must(os.Chmod(path, mode))
+		if runtime.GOOS == "windows" {
+			must(testhost.Share(path, mode == 0620))
+		} else {
+			must(os.Chmod(path, mode))
+		}
 		if appendRow() == nil {
 			t.Fatal("unsafe audit mode", mode)
 		}
@@ -232,7 +243,11 @@ func TestPrivateAuditPath(t *testing.T) {
 	if appendRow() == nil {
 		t.Fatal("followed symlink")
 	}
-	must(os.Chmod(filepath.Dir(path), 0777))
+	if runtime.GOOS == "windows" {
+		must(testhost.Share(filepath.Dir(path), true))
+	} else {
+		must(os.Chmod(filepath.Dir(path), 0777))
+	}
 	path = filepath.Join(filepath.Dir(path), "new", "audit")
 	if appendRow() == nil {
 		t.Fatal("created under unsafe parent")

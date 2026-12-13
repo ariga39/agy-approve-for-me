@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/ariga39/agy-approve-for-me/internal/testhost"
 )
 
 const primary = `"api":{"baseUrl":"https://primary.test/v1","apiKey":"mock","timeoutMs":10000,"maxDenyProbability":0.35}`
@@ -14,7 +16,7 @@ const secondary = `"escalation":{"enabled":true,"provider":"openai-responses","b
 const policyFields = `"policy":{"maxUserHistoryBytes":1000}`
 
 func TestProviderResolver(t *testing.T) {
-	home := t.TempDir()
+	home := testhost.Home(t)
 	dir := filepath.Join(home, Dir)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)

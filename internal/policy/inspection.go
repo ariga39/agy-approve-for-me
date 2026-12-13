@@ -1,7 +1,9 @@
+//go:build !windows
+
 package policy
 
 import (
-	"path/filepath"
+	"encoding/json"
 	"regexp"
 	"strings"
 
@@ -70,37 +72,18 @@ func inspectionOperands(line string, file *syntax.File) ([]string, bool) {
 	return args, len(args) > 0
 }
 
-// Only a root alias may change spelling. An external link to an
-// individual file inside the workspace does not transfer permission.
-func workspaceName(raw, root, resolved string) bool {
-	if within(raw, root) || within(raw, resolved) {
+func inspectionField(key string, raw json.RawMessage) bool {
+	switch key {
+	case "CommandLine", "BypassSandbox":
 		return true
-	}
-	for parent := filepath.Dir(raw); parent != filepath.Dir(parent); parent = filepath.Dir(parent) {
-		if alias, err := filepath.EvalSymlinks(parent); err == nil && alias == resolved {
-			return true
-		}
+	case "WaitMsBeforeAsync", "NotificationTimeoutSeconds":
+		var n *float64
+		return json.Unmarshal(raw, &n) == nil && n != nil
+	case "toolSummary":
+		var s *string
+		return json.Unmarshal(raw, &s) == nil && s != nil
+	case "IsDaemon":
+		return string(raw) == "false"
 	}
 	return false
-}
-
-func workspaceScope(raw, real string, roots []string) string {
-	if real == "" || len(roots) == 0 {
-		return "unknown"
-	}
-	scope := "outside_workspace"
-	for _, root := range roots {
-		resolved, err := filepath.EvalSymlinks(root)
-		if err != nil || !filepath.IsAbs(root) {
-			scope = "unknown"
-			continue
-		}
-		if real != resolved && within(real, resolved) {
-			if workspaceName(raw, root, resolved) {
-				return "workspace"
-			}
-			scope = "unknown"
-		}
-	}
-	return scope
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
+	"github.com/ariga39/agy-approve-for-me/internal/testhost"
 )
 
 func TestRetryBudget(t *testing.T) {
@@ -34,7 +35,7 @@ func TestEarlyDenialsAreLocal(t *testing.T) {
 }
 
 func TestUIWithoutSecondPass(t *testing.T) {
-	home := t.TempDir()
+	home := testhost.Home(t)
 	dir := filepath.Join(home, config.Dir)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -42,16 +43,16 @@ func TestUIWithoutSecondPass(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"api":{"baseUrl":"https://example.invalid","apiKey":"fixture","timeoutMs":500},"policy":{"maxUserHistoryBytes":100},"audit":{"enabled":true,"path":"~/.config/agy-approve-for-me/audit.jsonl"}}`), 0400); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0500); err != nil {
+	// A directory at the audit leaf fails even under elevated accounts.
+	if err := os.Mkdir(filepath.Join(dir, "audit.jsonl"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(dir, 0700)
 	for _, name := range []string{"update_steps", "ask_question"} {
 		loads := 0
 		in := policy.Input{Cwd: home, HookEventName: "PreToolUse", ToolCall: policy.Call{Name: name}}
 		start := time.Now()
 		r := Evaluate(start, start.Add(Budget), home, in, func(home string) (config.Config, error) { loads++; return config.Load(home) })
-		if loads != 1 || r.Decision() != "allow" || !r.AuditFailed && os.Getuid() != 0 {
+		if loads != 1 || r.Decision() != "allow" || !r.AuditFailed {
 			t.Fatal(name, loads, r)
 		}
 	}

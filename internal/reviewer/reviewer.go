@@ -3,7 +3,6 @@ package reviewer
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -114,8 +113,7 @@ func hostSandbox(home string) (bool, evidence.FileEvidence) {
 	dir := home
 	for _, part := range []string{".gemini", "antigravity-cli"} {
 		dir = filepath.Join(dir, part)
-		info, err := os.Lstat(dir)
-		if err != nil || !info.IsDir() || !evidence.Trusted(info) {
+		if _, err := evidence.Stat(dir, evidence.Directory); err != nil {
 			return false, evidence.FileEvidence{}
 		}
 	}

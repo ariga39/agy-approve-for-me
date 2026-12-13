@@ -4,18 +4,29 @@ A fail-closed Go `PreToolUse` approval hook for Antigravity CLI (`agy`). It chec
 
 ## Build and verify
 
-Requires Go 1.24+ on macOS or Linux. The only external dependency is the pure-Go Bash parser `mvdan.cc/sh/v3` (`v3.12.0`, checksummed in `go.sum`). The binary builds with `CGO_ENABLED=0` and needs no C toolchain. All Go tests run offline against local loopback mocks.
+Requires Go 1.24+ to build. The binary builds with `CGO_ENABLED=0`. Tests use local loopback mocks.
+
+| Environment | Support |
+| --- | --- |
+| Linux and macOS on local disk | Supported, including Bash command checks |
+| Native Windows on local NTFS/ReFS | File tools and host evidence supported. Commands go to semantic review without local PowerShell analysis or literal inspection grants. |
+| WSL | Use the Linux binary on Linux storage. No equivalence between `/mnt/<drive>` and Windows paths. |
+| UNC/SMB and cross-host SSH | Unsupported for host evidence. Local path checks cannot confine remote operations. |
+
+**Windows setup.** Build with `$env:CGO_ENABLED='0'` and `go build ./cmd/agy-approve-for-me` in PowerShell, or use the `windows-binaries` CI artifact. Register the absolute path to the `.exe` with forward slashes or JSON-escaped backslashes. Use `%USERPROFILE%` for `~` in the steps below. Benchmark fixtures use a private folder under the system Windows Temp directory and require permission to create directories and symbolic links there.
+
+Use your normal account. Windows accepts ownership by the current user, SYSTEM or local Administrators (including UAC elevated creation). Only those principals may read or modify the config directory, config file and audit file. Settings, trusted rules, history and existing audit parents may grant others read access but must prohibit changes, deletion and permission changes. Host evidence requires a DACL and paths free of reparse points. These restrictions do not apply to workspace or executable locations.
 
 ```sh
 go vet ./...
-go test -race ./...
+go test -race -count=1 ./...
 CGO_ENABLED=0 go build -o agy-approve-for-me ./cmd/agy-approve-for-me
 ```
 
 ## Quick start
 
 1. Install the binary at a fixed absolute path outside your workspaces.
-2. Create `~/.config/agy-approve-for-me/` (`0700`, or read-only `0500`) and copy [config.example.json](config.example.json) to `~/.config/agy-approve-for-me/config.json` (`0600`, or read-only `0400`; regular file with no execute bits, owned by your UID, no group/world access, no symlinks). Replace `REPLACE_ME` with your API key and review the policy entries. Environment variable key overrides are ignored.
+2. Create `~/.config/agy-approve-for-me/` (Unix `0700`, or read-only `0500`) and copy [config.example.json](config.example.json) to `~/.config/agy-approve-for-me/config.json` (Unix `0600`, or read-only `0400`; regular file with no execute bits, owned by your UID, no group/world access, no symlinks). Replace `REPLACE_ME` with your API key and review the policy entries. Environment variable key overrides are ignored.
 3. Register the hook in `~/.gemini/config/hooks.json` with a 15-second host timeout:
 
 ```json
