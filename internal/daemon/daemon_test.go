@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -209,7 +210,7 @@ func TestUpgradeDrainsAndRestarts(t *testing.T) {
 	must(t, err)
 	exe, err := executable(path)
 	must(t, err)
-	for _, upgrade := range []string{"version", "stamp", "size"} {
+	for _, upgrade := range []string{"version", "stamp", "size", "rollback"} {
 		done := startServer(home, path, 3*time.Second)
 		flight := connect(t, home)
 		req := request{version, exe, 11000, json.RawMessage(input)}
@@ -220,6 +221,8 @@ func TestUpgradeDrainsAndRestarts(t *testing.T) {
 		next := connect(t, home)
 		if upgrade == "version" {
 			req.Version++
+		} else if upgrade == "rollback" {
+			req.Mtime--
 		} else if upgrade == "size" {
 			req.Size++
 		} else {
@@ -286,7 +289,9 @@ func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == "--daemon" {
 		home := os.Getenv("AGY_TEST_DAEMON_HOME")
 		path, err := os.Executable()
-		if home == "" || err != nil || serve(home, path, 500*time.Millisecond) != nil {
+		wd, wdErr := os.Stat(".")
+		expected, homeErr := os.Stat(home)
+		if err != nil || wdErr != nil || homeErr != nil || !os.SameFile(wd, expected) || serve(home, path, 500*time.Millisecond) != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -314,4 +319,50 @@ func TestDetachedLaunch(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+}
+
+func TestClientDisconnectCancelsReview(t *testing.T) {
+	home, _ := fixture(t)
+	l, err := listen(home)
+	must(t, err)
+	defer l.Close()
+	client := connect(t, home)
+	server, err := l.Accept()
+	must(t, err)
+	defer server.Close()
+	ctx, cancel := watchClient(server, time.Now().Add(hook.Budget))
+	defer cancel()
+	if ctx.Err() != nil {
+		t.Fatal(ctx.Err())
+	}
+	must(t, client.Close())
+	select {
+	case <-ctx.Done():
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatal(ctx.Err())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("disconnect did not cancel review")
+	}
+}
+
+func TestHandlerLimit(t *testing.T) {
+	home, _ := fixture(t)
+	path, err := os.Executable()
+	must(t, err)
+	done := startServer(home, path, 500*time.Millisecond)
+	var held []conn
+	for range maxHandlers {
+		held = append(held, connect(t, home))
+	}
+	extra := connect(t, home)
+	_, err = extra.Read(make([]byte, 1))
+	extra.Close()
+	for _, c := range held {
+		c.Close()
+	}
+	if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("excess client was not rejected", err)
+	}
+	wait(t, done)
 }

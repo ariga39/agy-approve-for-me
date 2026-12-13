@@ -4,6 +4,7 @@ package daemon
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,9 +23,10 @@ import (
 )
 
 const (
-	version  = 1
-	maxFrame = 1 << 20
-	startup  = 200 * time.Millisecond
+	version     = 1
+	maxHandlers = 32
+	maxFrame    = 1 << 20
+	startup     = 200 * time.Millisecond
 )
 
 var ErrAlreadyRunning = errors.New("daemon already running")
@@ -93,10 +95,11 @@ func failed() reviewer.Result {
 	return reviewer.Result{}.Deny(reviewer.ReviewerTransport, "Approval daemon unavailable or invalid response.")
 }
 
-func launch(path string) error {
+func launch(path, home string) error {
 	cmd := exec.Command(path, "--daemon")
 	cmd.SysProcAttr = detached()
-	cmd.Dir = filepath.Dir(path)
+	// Leave stdio nil so os/exec connects all three streams to the null device.
+	cmd.Dir = home
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -104,7 +107,7 @@ func launch(path string) error {
 }
 
 func Call(start, end time.Time, home string, input io.Reader) reviewer.Result {
-	return call(start, end, home, input, launch)
+	return call(start, end, home, input, func(path string) error { return launch(path, home) })
 }
 
 func call(start, end time.Time, home string, input io.Reader, spawn func(string) error) reviewer.Result {
@@ -124,7 +127,7 @@ func call(start, end time.Time, home string, input io.Reader, spawn func(string)
 	if home == "" || err != nil || time.Until(end) < time.Millisecond {
 		return failed()
 	}
-	if directOnly(info) {
+	if directOnly(dir, info) {
 		return direct()
 	}
 	path, err := os.Executable()
@@ -201,7 +204,6 @@ func serve(home, path string, idle time.Duration) error {
 		return err
 	}
 	defer l.Close()
-	var cache config.Cache
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	active := 0
@@ -237,6 +239,11 @@ func serve(home, path string, idle time.Duration) error {
 			return err
 		}
 		mu.Lock()
+		if active >= maxHandlers {
+			mu.Unlock()
+			c.Close()
+			continue
+		}
 		active++
 		mu.Unlock()
 		wg.Add(1)
@@ -249,12 +256,12 @@ func serve(home, path string, idle time.Duration) error {
 				last = time.Now()
 				mu.Unlock()
 			}()
-			handle(c, home, exe, path, cache.Load, l.Close)
+			handle(c, home, exe, path, l.Close)
 		}()
 	}
 }
 
-func handle(c conn, home string, exe stamp, path string, load hook.Loader, stop func() error) {
+func handle(c conn, home string, exe stamp, path string, stop func() error) {
 	// A failed exchange, including a panic, is a denial at the client.
 	defer func() { recover() }()
 	accepted := time.Now()
@@ -262,12 +269,16 @@ func handle(c conn, home string, exe stamp, path string, load hook.Loader, stop 
 	if c.SetDeadline(accepted.Add(hook.Budget)) != nil || !readFrame(c, &req) {
 		return
 	}
-	current, err := executable(path)
-	if err != nil || current != exe || req.Version > version || req.Mtime > exe.Mtime || req.Mtime == exe.Mtime && req.Size != exe.Size {
+	if req.Version > version {
 		stop()
 		return
 	}
-	if req.Version != version || req.stamp != exe || req.DeadlineMS < 1 || req.DeadlineMS > hook.Budget.Milliseconds() {
+	if req.Version != version || req.Size <= 0 || req.DeadlineMS < 1 || req.DeadlineMS > hook.Budget.Milliseconds() {
+		return
+	}
+	current, err := executable(path)
+	if err != nil || current != exe || req.stamp != exe {
+		stop()
 		return
 	}
 	end := accepted.Add(time.Duration(req.DeadlineMS) * time.Millisecond)
@@ -276,8 +287,22 @@ func handle(c conn, home string, exe stamp, path string, load hook.Loader, stop 
 		return
 	}
 	// Charge stdin and startup against both the outer and provider budgets.
-	r := hook.Evaluate(end.Add(-hook.Budget), end, home, in, load)
-	if time.Now().Before(end) {
+	ctx, cancel := watchClient(c, end)
+	defer cancel()
+	r := (hook.Options{}).EvaluateContext(ctx, end.Add(-hook.Budget), end, home, in, config.Load)
+	if ctx.Err() == nil && time.Now().Before(end) {
 		writeFrame(c, response{r.Decision(), &r.Reason, &r.AuditFailed})
 	}
+}
+
+// One request per connection. EOF, a read error or further input ends the
+// review. Closing the connection after writing the reply releases the reader.
+func watchClient(c conn, end time.Time) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithDeadline(context.Background(), end)
+	go func() {
+		var extra [1]byte
+		c.Read(extra[:])
+		cancel()
+	}()
+	return ctx, cancel
 }

@@ -57,3 +57,15 @@ func TestSocketStaleAndUnsafe(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func TestLongSocketPathUsesDirectMode(t *testing.T) {
+	home, input := fixture(t)
+	long := filepath.Join(filepath.Dir(home), strings.Repeat("h", 120)+filepath.Base(home))
+	must(t, os.Rename(home, long))
+	defer os.Rename(long, home)
+	start := time.Now()
+	r := call(start, start.Add(hook.Budget), long, strings.NewReader(input), func(string) error { t.Fatal("unusable socket path triggered launch"); return nil })
+	if r.Decision() != "allow" || r.AuditFailed {
+		t.Fatal(r)
+	}
+}

@@ -283,6 +283,14 @@ func TestSandboxEvidenceIntegrity(t *testing.T) {
 	if !ok || v.Path != path || v.SHA256 != sha256.Sum256(data) || v.Size != int64(len(data)) || runtime.GOOS != "windows" && (v.Mode != 0600 || v.UID != uint32(os.Getuid())) || v.Ino == 0 {
 		t.Fatal(v)
 	}
+	info, err := os.Stat(path)
+	must(err)
+	must(os.WriteFile(path, []byte(`{"enableTerminalSandbox":null}`), 0600))
+	must(os.Chtimes(path, info.ModTime(), info.ModTime()))
+	if enabled, _ := hostSandbox(home); enabled {
+		t.Fatal("stale sandbox setting after same-size rewrite")
+	}
+	must(os.WriteFile(path, data, 0600))
 	for _, p := range []string{gemini, dir, path} {
 		checkSandboxPermissions(t, home, p, must)
 		must(os.Rename(p, p+".real"))

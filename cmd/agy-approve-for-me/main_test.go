@@ -666,3 +666,34 @@ func TestFullArgsPreservedForScratchWrites(t *testing.T) {
 		})
 	}
 }
+
+func TestDisconnectCancelsProviderRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopped := make(chan struct{})
+	release := make(chan struct{})
+	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		cancel()
+		select {
+		case <-r.Context().Done():
+			close(stopped)
+		case <-release:
+		}
+	})
+	defer close(release)
+	var in policy.Input
+	if err := json.Unmarshal([]byte(f.input("run_command", `{"CommandLine":"ls"}`)), &in); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	result := (hook.Options{}).EvaluateContext(ctx, start, start.Add(hook.Budget), f.home, in, config.Load)
+	if result.Decision() != "deny" || !result.PrimarySent || time.Since(start) > hook.Budget/2 {
+		t.Fatal(result)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reviewer request continued after cancellation")
+	}
+}

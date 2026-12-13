@@ -23,7 +23,9 @@ func absent(err error) bool {
 func busy(err error) bool {
 	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, os.ErrDeadlineExceeded)
 }
-func directOnly(info os.FileInfo) bool { return info.Mode().Perm() == 0500 }
+func directOnly(dir string, info os.FileInfo) bool {
+	return info.Mode().Perm() == 0500 || len(filepath.Join(dir, "daemon.sock")) >= len(unix.RawSockaddrUnix{}.Path)
+}
 
 func socket(path string) (os.FileInfo, error) {
 	info, err := os.Lstat(path)

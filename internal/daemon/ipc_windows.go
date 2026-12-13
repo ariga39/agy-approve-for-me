@@ -10,6 +10,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/evidence"
@@ -17,11 +18,17 @@ import (
 )
 
 func detached() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NO_WINDOW}
+	flags := uint32(windows.CREATE_NO_WINDOW)
+	// Request breakaway only when the enclosing job explicitly permits it.
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	if windows.QueryInformationJobObject(0, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)), nil) == nil && limits.BasicLimitInformation.LimitFlags&windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK != 0 {
+		flags |= windows.CREATE_BREAKAWAY_FROM_JOB
+	}
+	return &syscall.SysProcAttr{CreationFlags: flags}
 }
-func absent(err error) bool       { return err == windows.ERROR_FILE_NOT_FOUND }
-func busy(err error) bool         { return err == windows.ERROR_PIPE_BUSY }
-func directOnly(os.FileInfo) bool { return false }
+func absent(err error) bool               { return err == windows.ERROR_FILE_NOT_FOUND }
+func busy(err error) bool                 { return err == windows.ERROR_PIPE_BUSY }
+func directOnly(string, os.FileInfo) bool { return false }
 
 func pipeName(home string) *uint16 {
 	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(home))))
@@ -130,8 +137,8 @@ func (p *pipe) Write(b []byte) (int, error)     { return p.operation(b, windows.
 
 type transfer func(windows.Handle, []byte, *uint32, *windows.Overlapped) error
 
-// Each connection has one sequential reader/writer. Close can interrupt
-// ConnectNamedPipe, so serialize submission with cancellation, not the wait.
+// The disconnect reader can overlap a reply. Each operation has its own
+// event. Serialize submission with cancellation, not the wait.
 func (p *pipe) operation(b []byte, fn transfer) (int, error) {
 	event, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {

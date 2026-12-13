@@ -84,6 +84,10 @@ func Evaluate(start, deadline time.Time, home string, in policy.Input, load Load
 }
 
 func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Input, load Loader) reviewer.Result {
+	return o.EvaluateContext(context.Background(), start, deadline, home, in, load)
+}
+
+func (o Options) EvaluateContext(parent context.Context, start, deadline time.Time, home string, in policy.Input, load Loader) reviewer.Result {
 	if home == "" {
 		return deny(reviewer.InvalidConfig, "Missing home directory.")
 	}
@@ -108,7 +112,7 @@ func (o Options) Evaluate(start, deadline time.Time, home string, in policy.Inpu
 			// Leave time for the final audit and denial before the outer timer.
 			end = end.Add(-auditReserve)
 		}
-		ctx, cancel := context.WithDeadline(context.Background(), end)
+		ctx, cancel := context.WithDeadline(parent, end)
 		r = plan.Review(ctx, c, in)
 		cancel()
 		r.IncludePrior(prior)

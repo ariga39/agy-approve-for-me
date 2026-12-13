@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/evidence"
@@ -105,12 +104,6 @@ func sessionInput(c config.Config, workspaces []string, history []transcript.Tur
 	return b.String(), nil
 }
 
-var sandboxCache struct {
-	sync.Mutex
-	file    evidence.FileEvidence
-	enabled bool
-}
-
 func hostSandbox(home string) (bool, evidence.FileEvidence) {
 	dir := home
 	for _, part := range []string{".gemini", "antigravity-cli"} {
@@ -123,14 +116,8 @@ func hostSandbox(home string) (bool, evidence.FileEvidence) {
 	if err != nil {
 		return false, evidence.FileEvidence{}
 	}
-	sandboxCache.Lock()
-	defer sandboxCache.Unlock()
-	if sandboxCache.file != file {
-		var settings map[string]json.RawMessage
-		sandboxCache.enabled = json.Unmarshal(data, &settings) == nil && string(settings["enableTerminalSandbox"]) == "true"
-		sandboxCache.file = file
-	}
-	return sandboxCache.enabled, file
+	var settings map[string]json.RawMessage
+	return json.Unmarshal(data, &settings) == nil && string(settings["enableTerminalSandbox"]) == "true", file
 }
 
 // Review never returns provider text, including on protocol errors.

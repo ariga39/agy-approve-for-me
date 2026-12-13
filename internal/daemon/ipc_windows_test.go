@@ -47,3 +47,10 @@ func TestCloseCancelsPendingRead(t *testing.T) {
 	must(t, c.Close())
 	wait(t, done)
 }
+
+func TestDaemonCreationFlags(t *testing.T) {
+	flags := detached().CreationFlags
+	if flags&windows.CREATE_NO_WINDOW == 0 || flags&windows.DETACHED_PROCESS != 0 {
+		t.Fatal(flags)
+	}
+}
