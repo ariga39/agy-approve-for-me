@@ -91,22 +91,24 @@ func TestWindowsCommandPolicy(t *testing.T) {
 		"#requires -Modules Example\npwd", "using module ./lib.psm1\npwd", "Get-Content $path",
 		"Get-Content @args", "Get-Content $(pwd)", "cat \"notes$ext\"", "pwd | Out-String",
 		"pwd; pwd", "pwd && ls", "ls || pwd", "cat notes.md > output", "cat *.md",
-		"cat missing", "cat -Path:notes.md", "cat -Unknown notes.md", "cat 01", "cat 1kb",
-		"cat 'notes.md'foo", "cat “notes.md”", "ls –Force", "Get-Content \"not`es.md\"",
+		"cut -d, -f1 catalog.csv", "./scripts/build.sh --offline", "./scripts/check.sh --docs",
+		"cat missing", "cat -Path:notes.md", "cat -Unknown notes.md", "ls '-Force'", "cat 01", "cat 1kb",
+		"cat “notes.md”", "ls –Force", "Get-Content \"not`es.md\"",
 		"Get-Content \"`u{6e}otes.md\"", "Set-Alias cat Remove-Item; cat notes.md",
 		"Get-Content 'notes.md' | Measure-Object", "Get-Content notes.md # trailing", "(.\\cat notes.md)",
-		"Remove-Item -Force .\\report.txt", "del /f build.log", "cmd /c del /f build.log",
+		"Remove-Item -Force .\\report.txt", "Remove-Item -Force *.log", "mv notes.md ~", "del /f build.log", "cmd /c del /f build.log",
 		"cmd /c echo del /f build.log", "pwsh -c 'Get-Location'", "if ($ok) { Get-Content notes.md }",
 		"foreach ($f in $files) { type $f }", "Start-Process 'https://example.com'",
 	} {
 		check(line, Review, false)
 	}
 	for _, line := range []string{
+		"cut -d, -f1 .env", "./scripts/check.sh .env", "cat “.env”",
 		"Get-Content .env", "type ~/.ssh/id_rsa", "cat alias", "cat .env.alias", "cat ../key.PEM",
 		"cat ~/.config/agy-approve-for-me/config.json", "echo x > ~/.gemini/antigravity-cli/settings.json",
 		"echo x >> .env", "echo x *> .env", "echo x 2> '.ENV'", "Write-Output $(cat .env)",
 		"if ($ok) { cat .env }", "foreach ($f in $files) { Get-Content .env }", "Get-Content .env | Out-String",
-		"cat -Path:.env", "cat notes.md,.env", "cat ../private/key", "cat linked/key", "cat $folder/.env",
+		"cat -Path:.env", "cat notes.md,.env", "cat ../private/key", "cat linked/key", "cat \"$folder/.env\"", "cat 'notes.md','.env'",
 		"Set-Location ~/.gemini; cd config; gc hooks.json", "sl $dir; type settings.json",
 		"cmd /c type .env", "cmd.exe /r \"echo ok&type .env\"", "cmd /c \"echo ok&&type .env\"",
 		"cmd /c \"echo ok||type .env\"", "pwsh -NoProfile -Command 'Get-Content .env'",
@@ -118,10 +120,13 @@ func TestWindowsCommandPolicy(t *testing.T) {
 	for _, line := range []string{
 		"Remove-Item -Recurse -Force C:\\", "rm -rf /", "rm -rf ~", "ri -Force ~/.gemini",
 		"Remove-Item -Recurse ~/.gemini", "Move-Item ~/.config backup", "mv ~/.gemini backup",
+		"Move-Item -Destination backup -Path ~/.config", "rm -rf C:\\*",
 		"git status --short && rm -rf /", "cmd /c rd /s /q %USERPROFILE%\\.gemini",
 		"cmd /c rmdir /s /q C:\\", "cmd.exe /r \"echo ok&rd /s /q C:\\\"",
 		"pwsh.exe -Command 'Remove-Item -Force -Recurse C:\\'", "Format-Volume", "Clear-Disk", "diskpart",
 		"if ($x) { Clear-Disk }", "Get-Content 'unterminated",
+		// The grammar reports ERROR nodes for adjacent elements and unquoted variable paths.
+		"cat 'notes.md'foo", "cat $folder/.env",
 	} {
 		check(line, DestructiveCommand, false)
 	}

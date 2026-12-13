@@ -60,13 +60,13 @@ func (a *windowsAnalysis) checkCommands(commands []psCommand, dirs []string, dep
 		if a.work > maxShellWork {
 			return Deny
 		}
-		operands := cmd.operands()
+		operands, dest := cmd.operands()
 		for _, cwd := range dirs {
 			if result := a.target(cmd.name, cwd, false); result != Review {
 				return result
 			}
 			for i, arg := range operands {
-				destructive := name == "remove-item" || name == "move-item" && (i == 0 || i < len(operands)-1)
+				destructive := name == "remove-item" || name == "move-item" && i != dest
 				if result := a.target(arg, cwd, destructive); result != Review {
 					return result
 				}
@@ -100,11 +100,17 @@ func (a *windowsAnalysis) checkCommands(commands []psCommand, dirs []string, dep
 	return Review
 }
 
-func (cmd psCommand) operands() []string {
+// A named destination may precede the source. Only the source can
+// remove a protected ancestor when moving a file into a directory.
+func (cmd psCommand) operands() ([]string, int) {
 	var operands []string
+	dest := -1
 	for _, arg := range cmd.args {
 		if strings.HasPrefix(arg, "-") {
-			_, value, attached := strings.Cut(arg, ":")
+			flag, value, attached := strings.Cut(arg, ":")
+			if strings.EqualFold(flag, "-destination") {
+				dest = len(operands)
+			}
 			if !attached {
 				_, value, attached = strings.Cut(arg, "=")
 			}
@@ -119,7 +125,10 @@ func (cmd psCommand) operands() []string {
 		}
 		operands = append(operands, arg)
 	}
-	return operands
+	if dest == -1 && len(operands) > 1 {
+		dest = len(operands) - 1
+	}
+	return operands, dest
 }
 
 // Reparse wrapper source for positive checks only. The PowerShell grammar
@@ -150,7 +159,7 @@ func (a *windowsAnalysis) target(word, cwd string, destructive bool) Result {
 	if provider, path, ok := strings.Cut(word, "::"); ok && strings.EqualFold(filepath.Base(provider), "filesystem") {
 		word = path
 	}
-	word = filepath.ToSlash(word)
+	word = filepath.ToSlash(strings.Trim(word, "‘’“”"))
 	head, tail, _ := strings.Cut(word, "/")
 	switch strings.ToLower(head) {
 	case "$home", "$env:userprofile", "${home}", "${env:userprofile}":
@@ -164,8 +173,10 @@ func (a *windowsAnalysis) target(word, cwd string, destructive bool) Result {
 		}
 	}
 	if destructive {
-		word = strings.TrimRight(word, "*")
-		if word == "/" || word == "" {
+		if strings.HasSuffix(word, "/*") {
+			word = strings.TrimSuffix(word, "*")
+		}
+		if word == "/" {
 			return DestructiveCommand
 		}
 	}

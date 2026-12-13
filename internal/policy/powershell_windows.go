@@ -1,7 +1,9 @@
 package policy
 
 import (
+	"path/filepath"
 	"strings"
+	"unicode"
 
 	ts "github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammars/powershell"
@@ -26,8 +28,9 @@ func (a *windowsAnalysis) parse(src string, depth int) (*psScript, Result) {
 	if a.bytes > maxShellBytes || depth >= maxShellDepth || strings.IndexByte(src, 0) >= 0 {
 		return nil, Deny
 	}
-	p := &psScript{source: src, lang: powershell.Language(), literal: !strings.ContainsAny(src, "‘’“”–—―|")}
-	tree, err := ts.NewParser(p.lang).Parse([]byte(src))
+	input := nativeParseSource(src)
+	p := &psScript{source: src, lang: powershell.Language(), literal: input == src && !strings.ContainsAny(src, "‘’“”–—―|")}
+	tree, err := ts.NewParser(p.lang).Parse([]byte(input))
 	if err != nil || tree == nil {
 		return nil, DestructiveCommand
 	}
@@ -41,6 +44,24 @@ func (a *windowsAnalysis) parse(src string, depth int) (*psScript, Result) {
 	}
 	p.literal = p.literal && len(p.commands) == 1
 	return p, Review
+}
+
+// Like Codex's native-option masking, preserve byte ranges and always read
+// values from the original source. Only plain invocations are eligible.
+// The grammar mistakes ./ for dot sourcing and an attached comma delimiter
+// on a native short option for the start of a PowerShell array.
+func nativeParseSource(src string) string {
+	if strings.ContainsAny(src, "$@'\"`();|&<>#{}\r\n") {
+		return src
+	}
+	if strings.HasPrefix(src, "./") || strings.HasPrefix(src, "../") {
+		exe, _, _ := strings.Cut(src, " ")
+		src = filepath.FromSlash(exe) + src[len(exe):]
+	}
+	if i := strings.Index(src, ", "); i >= 3 && src[i-3:i-1] == " -" && src[i-1] < 128 && unicode.IsLetter(rune(src[i-1])) {
+		src = src[:i] + "_" + src[i+1:]
+	}
+	return src
 }
 
 func (p *psScript) text(n *ts.Node) string {
@@ -96,11 +117,25 @@ func (p *psScript) command(n *ts.Node) {
 				switch elem.Type(p.lang) {
 				case "command_argument_sep", "redirection", "comment", ",":
 					continue
-				case "generic_token", "command_parameter", "array_literal_expression":
+				case "array_literal_expression":
+					if elem.NamedChildCount() > 1 {
+						p.literal = false
+						for _, item := range elem.Children() {
+							if item.Type(p.lang) == "unary_expression" {
+								word, _ := psValue(p.text(item))
+								cmd.args = append(cmd.args, word)
+							}
+						}
+						continue
+					}
+				case "generic_token", "command_parameter":
 				default:
 					p.literal = false
 				}
 				word, ok := psValue(p.text(elem))
+				if strings.HasPrefix(word, "-") && elem.Type(p.lang) != "command_parameter" {
+					p.literal = false
+				}
 				p.literal = p.literal && ok && elem.StartByte() > end &&
 					strings.Trim(p.source[end:elem.StartByte()], " \t") == "" && independentArgument(word)
 				end = elem.EndByte()
