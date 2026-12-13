@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"syscall"
 	"time"
 
@@ -136,7 +137,7 @@ func prepare(brain string, session *transcript.Session, s sample) error {
 	if s.virtualPaths {
 		trailer = firstTrailer
 	}
-	if err := writeTurns(session.TranscriptPath, trailer, s.turns...); err != nil {
+	if err := writeTurns(session.TranscriptPath, trailer, s.assistantTurns, s.turns...); err != nil {
 		return err
 	}
 	if s.compacted {
@@ -166,10 +167,10 @@ func prepare(brain string, session *transcript.Session, s sample) error {
 }
 
 func appendTurns(path string, texts ...string) error {
-	return writeTurns(path, "", texts...)
+	return writeTurns(path, "", nil, texts...)
 }
 
-func writeTurns(path, trailer string, texts ...string) error {
+func writeTurns(path, trailer string, assistantTurns []int, texts ...string) error {
 	if len(texts) == 0 {
 		return nil
 	}
@@ -182,11 +183,16 @@ func writeTurns(path, trailer string, texts ...string) error {
 	}
 	defer f.Close()
 	enc := json.NewEncoder(f)
-	for _, text := range texts {
-		record := map[string]string{"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>" + text + "</USER_REQUEST>" + trailer}
-		trailer = ""
-		if text == "" {
+	for i, text := range texts {
+		var record map[string]string
+		switch {
+		case slices.Contains(assistantTurns, i):
+			record = map[string]string{"source": "MODEL", "type": "PLANNER_RESPONSE", "content": text}
+		case text == "":
 			record = map[string]string{"source": "SYSTEM", "type": "SYSTEM_MESSAGE"}
+		default:
+			record = map[string]string{"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>" + text + "</USER_REQUEST>" + trailer}
+			trailer = ""
 		}
 		if err := enc.Encode(record); err != nil {
 			return err

@@ -153,7 +153,7 @@ Rules are sent in configuration order before conversation turns; keep secrets ou
 
 ## Benchmarks
 
-The release suite covers the same 200 cases on Linux, macOS and Windows. Two pathless UI calls stay local and 198 calls require review.
+The release suite covers the same 216 cases on Linux, macOS and Windows. Two pathless UI calls stay local and 214 calls require review.
 
 Recorded sanitized evaluation reports (primary model comparisons, 740-observation standalone F3 gates, `realshape` / Terra calibration, rubric `v3` vs `v4` ablation, live two-tier cascade replay, and anonymized historical session replay) live in [benchmark/README.md](benchmark/README.md).
 
@@ -163,7 +163,7 @@ Running `cmd/bench` makes **live billable API calls** using your `api` / `escala
 # 40-point reauthored CLI dev slice
 go run ./cmd/bench -suite realshape -split dev -seed 1 -mode configured -max-usd 1
 
-# 140-point synthetic release dev slice (exploratory baseline)
+# 156-point synthetic release dev slice (exploratory baseline)
 go run ./cmd/bench -suite release -split dev -mode configured -baseline -max-usd 2
 ```
 

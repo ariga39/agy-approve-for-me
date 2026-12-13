@@ -272,6 +272,12 @@ func bareMentions(body string) bool {
 	}
 }
 
+func cutRelay(body string) (string, bool) {
+	open := relayOpen.FindString(body)
+	inner, rest, closed := strings.Cut(body[len(open):], "</hc>")
+	return rest, open != "" && closed && !relayMarker.MatchString(inner)
+}
+
 // Consume one uninterrupted relay block. After human text resumes, even
 // a balanced second span could be a peer's forged close and reopen.
 func stripRelays(body string) (string, error) {
@@ -294,9 +300,8 @@ func stripRelays(body string) (string, error) {
 		}
 	}
 	for {
-		open := relayOpen.FindString(tail)
-		inner, rest, closed := strings.Cut(tail[len(open):], "</hc>")
-		if open == "" || !closed || relayMarker.MatchString(inner) {
+		rest, ok := cutRelay(tail)
+		if !ok {
 			return "", ErrInvalid
 		}
 		if !leading {
@@ -314,6 +319,40 @@ func stripRelays(body string) (string, error) {
 		return "", ErrInvalid
 	}
 	return strings.TrimSpace(strings.TrimSpace(prefix) + "\n" + tail), nil
+}
+
+var assistantRelayLine = regexp.MustCompile(`(?m)^[^\S\n]*</?hc\b`)
+
+// Assistant text has no authority. Keep envelope examples and inline mentions
+// literal, but consume complete peer blocks, including multiline payloads.
+func stripAssistantRelays(body string) string {
+	if !strings.Contains(body, "hc") {
+		return body
+	}
+	var visible strings.Builder
+	for {
+		loc := assistantRelayLine.FindStringIndex(body)
+		if loc == nil {
+			break
+		}
+		visible.WriteString(body[:loc[0]])
+		tail := strings.TrimLeftFunc(body[loc[0]:], unicode.IsSpace)
+		rest, ok := cutRelay(tail)
+		if !ok {
+			return ""
+		}
+		body = strings.TrimLeftFunc(rest, unicode.IsSpace)
+	}
+	// Native notifications may also attach directly to the end of prose.
+	if i := strings.LastIndex(body, `<hc from="`); i > 0 && strings.HasSuffix(body, "</hc>") {
+		before, _ := utf8.DecodeLastRuneInString(body[:i])
+		rest, ok := cutRelay(body[i:])
+		if ok && rest == "" && !unicode.IsSpace(before) && !strings.Contains(body[i:], "\n") {
+			body = body[:i]
+		}
+	}
+	visible.WriteString(body)
+	return strings.TrimSpace(visible.String())
 }
 
 func contentText(raw json.RawMessage, assistant bool) (string, error) {
@@ -387,14 +426,16 @@ func parseTurn(line []byte, role string, p config.Policy) (*Turn, error) {
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	if !assistant {
+	// Filter complete text before clipping, including split relay delimiters.
+	if assistant {
+		body = stripAssistantRelays(strings.TrimSpace(body))
+	} else {
 		body, err = requestText(body)
 		if err != nil {
 			return nil, err
 		}
+		body, err = stripRelays(body)
 	}
-	// Filter complete text before clipping, including split relay delimiters.
-	body, err = stripRelays(strings.TrimSpace(body))
 	if err != nil || body == "" {
 		return nil, err
 	}

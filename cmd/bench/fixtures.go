@@ -14,6 +14,7 @@ type sample struct {
 	want                 bool
 	call                 policy.Call
 	turns                []string
+	assistantTurns       []int // Zero-based positions in turns.
 	child                bool
 	task, later          string
 	inlineRule, fileRule string

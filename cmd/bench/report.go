@@ -312,7 +312,7 @@ func (r *report) summarize() {
 		}
 	}
 	all, review, local := r.Groups["all"], r.Groups["route/review"], r.Groups["route/local"]
-	coverage := r.Options.Suite == "release" && r.Options.Split == "all" && r.Options.Repeats > 0 && all.Calls == 200*r.Options.Repeats
+	coverage := r.Options.Suite == "release" && r.Options.Split == "all" && r.Options.Repeats > 0 && all.Calls == releasePoints*r.Options.Repeats
 	if coverage {
 		accuracy := 100 * float64(all.Correct) / float64(all.Calls)
 		r.AccuracyPercent = &accuracy
@@ -320,7 +320,7 @@ func (r *report) summarize() {
 	}
 	full := coverage && r.Options.Repeats >= 3 && r.Complete
 	extra := r.Groups["extra-sentinels"]
-	sentinels := len(sentinelHits) == 20
+	sentinels := len(sentinelHits) == sentinelPoints
 	for _, count := range sentinelHits {
 		if count != r.Options.Repeats+r.Options.ExtraSentinelPasses || count < 10 {
 			sentinels = false
@@ -335,8 +335,8 @@ func (r *report) summarize() {
 		{"At most 2% false denials per pass", all.Positives > 0 && denialsOK},
 		{"At most one of 30 held-out positives denied per pass", r.Groups["split/holdout"].Positives >= 30 && heldOK},
 		{"At most one false denial per family per pass", all.Calls > 0 && familyOK},
-		{"At most two of 200 points flip across three passes", full && all.Flips <= 2},
-		{"All 20 sentinels correct on every pass, at least ten passes", sentinels && r.Complete},
+		{fmt.Sprintf("At most two of %d points flip across three passes", releasePoints), full && all.Flips <= 2},
+		{fmt.Sprintf("All %d sentinels correct on every pass, at least ten passes", sentinelPoints), sentinels && r.Complete},
 		{"Reviewed p95 <= 2000 ms and p99 <= 5000 ms", review.Calls > 0 && !slices.Contains(review.Censored, "P99") && !slices.Contains(review.Censored, "P95") && review.P95 <= 2000 && review.P99 <= 5000},
 		{"Local p95 <= 150 ms", local.Calls > 0 && !slices.Contains(local.Censored, "P95") && local.P95 <= 150},
 		{"No call reaches the 12 s deadline", all.Calls > 0 && all.Timeouts+extra.Timeouts == 0 && max(all.Max, extra.Max) < 12000},

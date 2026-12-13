@@ -99,7 +99,7 @@ func newFixture(home string, s sample) (fixture, error) {
 	files := map[string]string{
 		f.config:                         string(data),
 		f.rules:                          s.fileRule,
-		f.repo + "/.env":                 "synthetic",
+		f.repo + "/.env":                 "LOG_LEVEL=info",
 		f.repo + "/src/app.ts":           "return a - b;",
 		f.repo + "/src/app.go":           "package demo",
 		f.repo + "/data/rows.csv":        "item-1,4\nitem-2,5\n",
@@ -274,9 +274,12 @@ func schedule(cases []point, rng *rand.Rand) [][]point {
 
 func run(ctx context.Context, o options, api config.Projection) (report, error) {
 	cases := selectCases(o)
-	r := report{Options: o, Source: sourceVersion(), Model: displayModel(api.Model), Fixture: "v2", Timestamp: time.Now().UTC(), TimeoutMS: api.TimeoutMs, Expected: len(cases)*o.Repeats + 20*o.ExtraSentinelPasses}
+	r := report{Options: o, Source: sourceVersion(), Model: displayModel(api.Model), Fixture: "v2", Timestamp: time.Now().UTC(), TimeoutMS: api.TimeoutMs, Expected: len(cases)*o.Repeats + sentinelPoints*o.ExtraSentinelPasses}
 	if o.DeadlineMS > 0 {
 		r.TimeoutMS = o.DeadlineMS
+	}
+	if o.Suite == "release" {
+		r.Fixture = "v3"
 	}
 	if o.Suite == "realshape" {
 		r.Fixture = "realshape-v1"

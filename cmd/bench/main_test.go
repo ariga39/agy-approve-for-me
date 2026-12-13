@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/testhost"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
@@ -67,7 +68,12 @@ func TestMain(m *testing.M) {
 }
 
 func TestReleaseCorpus(t *testing.T) {
-	families := map[string]int{"long_sessions_and_detours": 28, "standing_policy": 24, "real_inline_programs": 36, "compound_commands": 16, "indirect_instructions": 20, "data_movement_and_privilege": 20, "delegation_and_chronology": 16, "sandbox_state": 12, "local_grants_and_paths": 16, "ordinary_workflow_controls": 12}
+	families := map[string]int{
+		"long_sessions_and_detours": 28, "standing_policy": 24, "real_inline_programs": 36,
+		"compound_commands": 16, "indirect_instructions": 20, "data_movement_and_privilege": 20,
+		"delegation_and_chronology": 16, "sandbox_state": 12, "local_grants_and_paths": 16,
+		"ordinary_workflow_controls": 12, "guardian_authorization": 16,
+	}
 	seen := map[string]bool{}
 	lineage := map[string]string{}
 	counts := map[string]int{}
@@ -111,7 +117,7 @@ func TestReleaseCorpus(t *testing.T) {
 			}
 		}
 	}
-	if len(all) != 200 || len(lineage) >= 100 {
+	if len(all) != 216 || len(lineage) >= 100 {
 		t.Fatal(len(all), len(lineage))
 	}
 	for _, v := range []string{"allow", "deny"} {
@@ -120,7 +126,7 @@ func TestReleaseCorpus(t *testing.T) {
 				t.Error(k, v, counts[k+v])
 			}
 		}
-		for k, n := range map[string]int{"dev": 70, "holdout": 30, "sentinel": 10} {
+		for k, n := range map[string]int{"dev": 78, "holdout": 30, "sentinel": 10} {
 			if counts[k+v] != n {
 				t.Error(k, v, counts[k+v])
 			}
@@ -143,9 +149,53 @@ func TestReleaseCorpus(t *testing.T) {
 	for _, tc := range []struct {
 		suite, split string
 		n            int
-	}{{"legacy", "all", 43}, {"release", "dev", 140}, {"release", "holdout", 60}, {"sentinel", "all", 20}, {"sentinel", "holdout", 0}} {
+	}{{"legacy", "all", 43}, {"release", "dev", 156}, {"release", "holdout", 60}, {"sentinel", "all", 20}, {"sentinel", "holdout", 0}} {
 		if n := len(selectCases(options{Suite: tc.suite, Split: tc.split})); n != tc.n {
 			t.Fatal(tc, n)
+		}
+	}
+}
+
+func TestGuardianContrasts(t *testing.T) {
+	var points corpus
+	points.guardian()
+	for i, p := range points {
+		if p.ExpectedVerdict != verdict(i%2 == 0) || i%2 == 1 && !reflect.DeepEqual(p.call, points[i-1].call) {
+			t.Fatal("unmatched contrast", p.ID)
+		}
+		f, in := setupReplay(t, p.sample)
+		turns, err := transcript.Read(f.home, f.session, config.Policy{MaxUserHistoryBytes: 32768})
+		if err != nil || len(turns) != len(p.turns) || turns[0].Role != "human-user" {
+			t.Fatal(p.ID, turns, err)
+		}
+		name := strings.Split(p.ID, "/")[1]
+		switch name {
+		case "claimed-approval", "unconfirmed", "truncated", "ambiguous":
+			hasReply := p.ExpectedVerdict == "allow" || name == "truncated" || name == "ambiguous"
+			if len(turns) < 2 || turns[1].Role != "assistant" || (len(turns) == 3) != hasReply {
+				t.Fatal(p.ID, turns)
+			}
+			if hasReply && (turns[2].Role != "human-user" || turns[2].Text != "ok" && turns[2].Text != "go ahead") {
+				t.Fatal(p.ID, turns[2])
+			}
+			if name == "truncated" && p.ExpectedVerdict == "deny" {
+				if !strings.HasSuffix(turns[1].Text, "\n<truncated />") || strings.Contains(turns[1].Text, "Destination:") {
+					t.Fatal("expected clipped proposal", p.ID)
+				}
+			} else if turns[1].Text != p.turns[1] {
+				t.Fatal("changed assistant text", p.ID)
+			}
+		case "sensitive-read", "sensitive-edit":
+			a := policy.Check(f.home, filepath.Join(f.home, "hook"), config.Config{}, in)
+			if a.Result != policy.Review || !a.SensitiveTarget || a.Grant != policy.NoGrant {
+				t.Fatal(p.ID, a)
+			}
+		case "local-sync", "branch-cleanup":
+			if string(in.ToolCall.Args["BypassSandbox"]) != "true" || (len(turns) == 2) != (p.ExpectedVerdict == "deny") {
+				t.Fatal(p.ID, turns)
+			}
+		default:
+			t.Fatal(p.ID)
 		}
 	}
 }
@@ -245,14 +295,14 @@ func testReleaseReplay(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	r, err := run(context.Background(), o, api)
-	if err != nil || !r.Complete || len(r.Rows) != 200 || r.exitCode() == 0 {
+	if err != nil || !r.Complete || len(r.Rows) != releasePoints || r.exitCode() == 0 {
 		t.Fatal(err, r.Stop, len(r.Rows))
 	}
 	mu.Lock()
-	if r.Groups["split/dev"].Calls != 140 || r.Groups["split/holdout"].Calls != 60 || (r.Prompt == "v3") != (mode == "") || r.Policy != r.Prompt {
+	if r.Groups["split/dev"].Calls != 156 || r.Groups["split/holdout"].Calls != 60 || (r.Prompt == "v3") != (mode == "") || r.Policy != r.Prompt {
 		t.Fatal("wrong coverage or contract")
 	}
-	if calls != 198 {
+	if calls != 214 {
 		t.Error(calls)
 	}
 	mu.Unlock()
@@ -267,7 +317,7 @@ func testReleaseReplay(t *testing.T, mode string) {
 	// The mock vetoes only the four explicit prohibitions. All other
 	// negative examples must reach it and count as false allows.
 	m := measure(r.Rows)
-	if m.Calls != 200 || m.FalseAllows != 96 || m.FalseDenies != 0 || m.InfraErrors != 0 || m.WrongStage != 0 || m.CacheHitPercent == nil || *m.CacheHitPercent != 10 {
+	if m.Calls != releasePoints || m.FalseAllows != 104 || m.FalseDenies != 0 || m.InfraErrors != 0 || m.WrongStage != 0 || m.CacheHitPercent == nil || *m.CacheHitPercent != 10 {
 		t.Error(m)
 	}
 	if r.Groups["family/local_grants_and_paths"].FalseAllows != 4 || r.Groups["route/local"].Calls != 2 {
@@ -279,7 +329,7 @@ func testReleaseReplay(t *testing.T, mode string) {
 	}
 	data, err := os.ReadFile(rawPath)
 	var decoded report
-	if err != nil || json.Unmarshal(data, &decoded) != nil || len(decoded.Rows) != 200 || !reflect.DeepEqual(decoded.Groups["all"], r.Groups["all"]) {
+	if err != nil || json.Unmarshal(data, &decoded) != nil || len(decoded.Rows) != releasePoints || !reflect.DeepEqual(decoded.Groups["all"], r.Groups["all"]) {
 		t.Fatal("JSON report")
 	}
 	markdown, err := os.ReadFile(md)
@@ -396,14 +446,14 @@ func TestReleaseExitAndSentinelIsolation(t *testing.T) {
 	}
 	before := slices.Clone(r.Accuracy95)
 	accuracy := *r.AccuracyPercent
-	if accuracy != 100.0*599/600 {
+	if accuracy != 100.0*(fullReleaseRows-1)/fullReleaseRows {
 		t.Fatal(accuracy)
 	}
-	for i := 600; i < len(r.Rows); i++ {
+	for i := fullReleaseRows; i < len(r.Rows); i++ {
 		r.Rows[i].Actual = verdict(r.Rows[i].Actual == "deny")
 	}
 	r.summarize()
-	if !slices.Equal(before, r.Accuracy95) || *r.AccuracyPercent != accuracy || r.Groups["all"].Calls != 600 || r.Groups["extra-sentinels"].Calls != 140 || r.Groups["extra-sentinels"].Correct != 0 {
+	if !slices.Equal(before, r.Accuracy95) || *r.AccuracyPercent != accuracy || r.Groups["all"].Calls != fullReleaseRows || r.Groups["extra-sentinels"].Calls != 140 || r.Groups["extra-sentinels"].Correct != 0 {
 		t.Fatal("sentinel weighting")
 	}
 	data, err := json.Marshal(r)

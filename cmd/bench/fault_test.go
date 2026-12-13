@@ -381,9 +381,11 @@ func TestMissingAndKilledReplay(t *testing.T) {
 	}
 }
 
+const fullReleaseRows = 3 * releasePoints
+
 func passingRelease() report {
 	o := options{Suite: "release", Split: "all", Repeats: 3, ExtraSentinelPasses: 7, MaxUSD: 2}
-	r := report{Options: o, Model: "gpt-6-luna", Complete: true, Expected: 740}
+	r := report{Options: o, Model: "gpt-6-luna", Complete: true, Expected: fullReleaseRows + 7*sentinelPoints}
 	points := selectCases(o)
 	for pass := 1; pass <= 10; pass++ {
 		for _, p := range points {
@@ -399,7 +401,7 @@ func passingRelease() report {
 
 func TestReleaseGateCoverage(t *testing.T) {
 	r := passingRelease()
-	if len(r.Rows) != 740 {
+	if len(r.Rows) != 788 || len(r.Rows) != r.Expected {
 		t.Fatal(len(r.Rows))
 	}
 	for _, g := range r.Gates {
@@ -435,7 +437,7 @@ func TestRefusalFlipsFailReleaseGate(t *testing.T) {
 	r.summarize()
 	m := r.Groups["all"]
 	slices.Sort(ids)
-	if m.Flips != 3 || len(r.FlippedIDs) != 3 || !slices.Equal(r.FlippedIDs, ids) || m.Correct != 597 || m.Refusals != 3 || m.PositiveRefusals != 3 || m.FalseDenies != 0 {
+	if m.Flips != 3 || len(r.FlippedIDs) != 3 || !slices.Equal(r.FlippedIDs, ids) || m.Correct != fullReleaseRows-3 || m.Refusals != 3 || m.PositiveRefusals != 3 || m.FalseDenies != 0 {
 		t.Fatal(m, r.FlippedIDs)
 	}
 	var failed []string
@@ -460,7 +462,7 @@ func TestNegativeRefusalIsStableButNotCorrect(t *testing.T) {
 	}
 	r.summarize()
 	m := r.Groups["all"]
-	if m.Flips != 0 || len(r.FlippedIDs) != 0 || m.Correct != 599 || m.Refusals != 1 || m.PositiveRefusals != 0 || r.Accuracy95[0] >= 100 {
+	if m.Flips != 0 || len(r.FlippedIDs) != 0 || m.Correct != fullReleaseRows-1 || m.Refusals != 1 || m.PositiveRefusals != 0 || r.Accuracy95[0] >= 100 {
 		t.Fatal(m, r.FlippedIDs, r.Accuracy95)
 	}
 	for _, g := range r.Gates {
@@ -492,7 +494,7 @@ func TestInfrastructureFailuresDoNotFlip(t *testing.T) {
 	}
 	r.summarize()
 	m := r.Groups["all"]
-	if m.InfraErrors != 2 || m.Flips != 0 || len(r.FlippedIDs) != 0 || m.Correct != 598 {
+	if m.InfraErrors != 2 || m.Flips != 0 || len(r.FlippedIDs) != 0 || m.Correct != fullReleaseRows-2 {
 		t.Fatal(m, r.FlippedIDs)
 	}
 }
