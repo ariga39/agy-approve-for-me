@@ -262,7 +262,7 @@ func requestText(body string) string {
 
 var relayTag = regexp.MustCompile(`<hc(?:\s+[^<>]*)?>|</hc>`)
 
-// Pair innermost tags first so a bare prose mention can precede a relay.
+// A bare <hc> can be prose only when the turn contains no relay span.
 func stripRelays(body string, assistant bool) (string, error) {
 	// Scan backwards so nested relays and adjacent notifications form one span.
 	tags := relayTag.FindAllStringIndex(body, -1)
@@ -281,7 +281,7 @@ func stripRelays(body string, assistant bool) (string, error) {
 			continue
 		}
 		if depth == 0 {
-			if !assistant && body[tag[0]:tag[1]] != "<hc>" {
+			if end != 0 || (!assistant && body[tag[0]:tag[1]] != "<hc>") {
 				return "", ErrInvalid
 			}
 			continue
