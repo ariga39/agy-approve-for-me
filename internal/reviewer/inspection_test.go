@@ -79,6 +79,28 @@ func TestInspectionResolvePathCase(t *testing.T) {
 	}
 }
 
+func TestInspectionWindowsWorkspace(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows workspace paths")
+	}
+	i := inspectFixture(t)
+	i.cwd = `\\?\` + i.cwd
+	i.workspaces = []string{i.cwd}
+	for _, name := range []string{"helper.js", filepath.Join(i.cwd, "helper.js")} {
+		q := fileRequest{scopedPath: mustResolve(t, i, name), limit: 6}
+		if _, data, err := q.read(); err != nil || string(data) != "abcdef" {
+			t.Fatalf("%q: got %q, %v", name, data, err)
+		}
+	}
+	// Exercise UNC scope without contacting a network share.
+	i.workspaces = []string{`\\wsl.localhost\Debian\repo`, `\\server\share\repo`}
+	for _, root := range i.workspaces {
+		if !i.reportedPath(filepath.Join(root, "helper.js")) || i.reportedPath(root+"2") {
+			t.Fatalf("incorrect UNC scope for %q", root)
+		}
+	}
+}
+
 func TestInspectionScopeAndFreshness(t *testing.T) {
 	i := inspectFixture(t)
 	outside, err := filepath.EvalSymlinks(t.TempDir())

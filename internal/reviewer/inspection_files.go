@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -38,16 +39,31 @@ func relativeTarget(root, target string) (string, bool) {
 	return rel, err == nil && filepath.IsLocal(rel) && filepath.Join(root, rel) == target
 }
 
+// Check network and extended paths before even probing the filesystem.
+func (i *inspection) reportedPath(path string) bool {
+	for _, root := range i.workspaces {
+		if pathutil.WorkspaceAbsolute(root) {
+			if rel, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(rel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (i *inspection) resolve(name string) (scopedPath, bool) {
-	if !pathutil.Valid(name) || strings.HasPrefix(name, "//") || strings.HasPrefix(name, `\\`) || strings.HasPrefix(name, "~") {
+	if strings.HasPrefix(name, "~") || runtime.GOOS != "windows" && (strings.HasPrefix(name, "//") || strings.HasPrefix(name, `\\`)) {
 		return scopedPath{}, false
 	}
 	path := filepath.Clean(name)
-	if !filepath.IsAbs(path) {
-		if !pathutil.Absolute(i.cwd) {
+	if !pathutil.WorkspaceAbsolute(name) {
+		if !pathutil.Valid(name) || !pathutil.WorkspaceAbsolute(i.cwd) {
 			return scopedPath{}, false
 		}
 		path = filepath.Join(i.cwd, path)
+	}
+	if strings.HasPrefix(path, `\\`) && !i.reportedPath(path) {
+		return scopedPath{}, false
 	}
 	// Check the nearest existing ancestor for missing paths. Keep the original
 	// path so freshness checks notice a link pointing to a different file.
@@ -64,7 +80,7 @@ func (i *inspection) resolve(name string) (scopedPath, bool) {
 		return scopedPath{}, false
 	}
 	for _, root := range append([]string{i.scratch}, i.workspaces...) {
-		if !pathutil.Absolute(root) {
+		if !pathutil.WorkspaceAbsolute(root) {
 			continue
 		}
 		evalRoot, err := filepath.EvalSymlinks(filepath.Clean(root))

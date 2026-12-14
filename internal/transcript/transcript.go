@@ -262,47 +262,51 @@ func requestText(body string) string {
 
 var relayTag = regexp.MustCompile(`<hc(?:\s+[^<>]*)?>|</hc>`)
 
-// Pair innermost tags first. Unpaired mentions remain literal, even when
-// followed by a real notification. Only emit text outside balanced spans.
-func stripRelays(body string) string {
-	var stack []int
-	var spans [][2]int
-	for _, tag := range relayTag.FindAllStringIndex(body, -1) {
-		if body[tag[0]+1] != '/' {
-			stack = append(stack, len(spans))
-			spans = append(spans, [2]int{tag[0], 0})
-		} else if n := len(stack); n > 0 {
-			i := stack[n-1]
-			stack = stack[:n-1]
-			spans = spans[:i+1]
-			spans[i][1] = tag[1]
-		}
-	}
-	var b strings.Builder
-	start := 0
-	for _, tag := range spans {
-		if tag[1] == 0 {
+// Pair innermost tags first so a bare prose mention can precede a relay.
+func stripRelays(body string, assistant bool) (string, error) {
+	// Scan backwards so nested relays and adjacent notifications form one span.
+	tags := relayTag.FindAllStringIndex(body, -1)
+	depth, start, end := 0, 0, 0
+	for _, tag := range slices.Backward(tags) {
+		if body[tag[0]+1] == '/' {
+			if depth == 0 {
+				// A peer can close and reopen its envelope around arbitrary text.
+				if end == 0 {
+					end = tag[1]
+				} else if strings.TrimSpace(body[tag[1]:start]) != "" {
+					return "", ErrInvalid
+				}
+			}
+			depth++
 			continue
 		}
-		prefix := strings.TrimRightFunc(body[start:tag[0]], unicode.IsSpace)
-		b.WriteString(prefix)
-		tail := strings.TrimLeftFunc(body[tag[1]:], unicode.IsSpace)
-		next := len(body) - len(tail)
-		left, right := body[start+len(prefix):tag[0]], body[tag[1]:next]
-		if prefix != "" && tail != "" {
-			if strings.Contains(left, "\n") || strings.Contains(right, "\n") {
-				b.WriteByte('\n')
-			} else if left != "" || right != "" {
-				b.WriteByte(' ')
+		if depth == 0 {
+			if !assistant && body[tag[0]:tag[1]] != "<hc>" {
+				return "", ErrInvalid
 			}
+			continue
 		}
-		start = next
+		depth--
+		if depth == 0 {
+			start = tag[0]
+		}
 	}
-	if start == 0 {
-		return strings.TrimSpace(body)
+	if end == 0 || depth == len(tags) {
+		return strings.TrimSpace(body), nil
 	}
-	b.WriteString(body[start:])
-	return strings.TrimSpace(b.String())
+	if depth != 0 || end != tags[len(tags)-1][1] {
+		return "", ErrInvalid
+	}
+	prefix := strings.TrimRightFunc(body[:start], unicode.IsSpace)
+	tail := strings.TrimLeftFunc(body[end:], unicode.IsSpace)
+	left, right := body[len(prefix):start], body[end:len(body)-len(tail)]
+	sep := ""
+	if strings.Contains(left, "\n") || strings.Contains(right, "\n") {
+		sep = "\n"
+	} else if left != "" || right != "" {
+		sep = " "
+	}
+	return strings.TrimSpace(prefix + sep + tail), nil
 }
 
 func contentText(raw json.RawMessage) (string, error) {
@@ -374,12 +378,18 @@ func parseTurn(line []byte, role string, p config.Policy) (*Turn, error) {
 	if !assistant {
 		body = requestText(body)
 	}
-	body = stripRelays(body)
+	body, err = stripRelays(body, assistant)
+	if err != nil {
+		return nil, err
+	}
 	if body == "" {
 		return nil, nil
 	}
 	for _, pattern := range p.Relays {
-		if pattern.MatchString(body) {
+		if match := pattern.FindStringIndex(body); match != nil {
+			if match[0] != 0 || match[1] != len(body) {
+				return nil, ErrInvalid
+			}
 			return nil, nil
 		}
 	}
