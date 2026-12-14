@@ -118,6 +118,8 @@ To use OpenRouter as Tier 1 instead, swap the `api` block:
 
 ### Optional read-only inspection
 
+**Before upgrading**, remove `inspection.allowedRoots` from existing configurations, even when inspection is disabled.
+
 Inspection is off by default. With `openai-responses` as the primary or escalation provider, set `inspection.enabled` to `true` to allow read-only inspection of all reported `workspace_roots` (`workspacePaths` in the hook input) and the active session’s scratch directory. **The Responses provider can receive file contents and directory names from anywhere in those locations.** Avoid broad workspaces containing secrets. Inspection follows symlinks only when the resolved target is within those locations.
 
 Tier 1 routes opaque invocations such as `node helper.js` to Tier 2 when `needs_inspection` scores at least 0.5. Prohibitions, revocations and critical risk still veto. Transparent calls need no extra round. Only Responses can request `read_file` and `list_dir`. Results are untrusted and cannot authorize actions. The hook rechecks inspected evidence before allowing and denies on drift. Audit records counts and cumulative usage without inspected paths or contents.

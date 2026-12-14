@@ -18,9 +18,9 @@ func TestInspectionWindowsMixedCase(t *testing.T) {
 		if !ok {
 			t.Fatal(name)
 		}
-		s, data, err := (fileRequest{path: path, limit: 10}).read()
+		s, data, err := (fileRequest{scopedPath: path, limit: 10}).read()
 		if err != nil || string(data) != "abcdef" || !(Result{snapshots: []snapshot{s}}).InspectionFresh() {
-			t.Fatalf("%q: data %q, err %v", path, data, err)
+			t.Fatalf("%q: data %q, err %v", path.path, data, err)
 		}
 	}
 }

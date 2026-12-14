@@ -30,6 +30,15 @@ func inspectFixture(t *testing.T) *inspection {
 	return &inspection{limits: config.Inspection{Enabled: true, MaxRounds: 2, MaxCalls: 4, MaxTotalBytes: 32768, MaxBytesPerRead: 16384, MaxEntries: 100}, cwd: root, workspaces: []string{root}, minimum: time.Second}
 }
 
+func mustResolve(t *testing.T, i *inspection, name string) scopedPath {
+	t.Helper()
+	p, ok := i.resolve(name)
+	if !ok {
+		t.Fatal(name)
+	}
+	return p
+}
+
 func TestInspectionResolvePathCase(t *testing.T) {
 	windows := runtime.GOOS == "windows"
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -84,7 +93,7 @@ func TestInspectionScopeAndFreshness(t *testing.T) {
 	if err := os.Link(secret, hard); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := (fileRequest{path: hard, limit: 10}).read(); err != nil {
+	if _, _, err := (fileRequest{scopedPath: mustResolve(t, i, hard), limit: 10}).read(); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"~/.ssh/id_rsa", "../escape", secret, "//server/share", `\\?\C:\secret`, `\\.\pipe\secret`} {
@@ -117,7 +126,7 @@ func TestInspectionScopeAndFreshness(t *testing.T) {
 			t.Fatal("link followed")
 		}
 	}
-	q := fileRequest{path: i.cwd, entries: 1, limit: 1024}
+	q := fileRequest{scopedPath: mustResolve(t, i, i.cwd), entries: 1, limit: 1024}
 	listing, data, err := q.read()
 	var entries []entry
 	if err != nil || !listing.truncated || json.Unmarshal(data, &entries) != nil || len(entries) != 1 {
@@ -140,7 +149,7 @@ func TestInspectionScopeAndFreshness(t *testing.T) {
 		}
 	}
 	write("012345")
-	q = fileRequest{path: file, offset: 1, limit: 3}
+	q = fileRequest{scopedPath: mustResolve(t, i, file), offset: 1, limit: 3}
 	s, data, err := q.read()
 	if err != nil || string(data) != "123" || !s.truncated {
 		t.Fatal(err, string(data))
@@ -414,15 +423,35 @@ func TestInspectionRelativeAndLinkedPaths(t *testing.T) {
 	if !ok {
 		t.Fatal("scratch")
 	}
-	snap, _, err := (fileRequest{path: path, limit: 20}).read()
+	snap, _, err := (fileRequest{scopedPath: path, limit: 20}).read()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(alias); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(t.TempDir(), alias); err != nil {
+	// A different path to the same inode must still invalidate the snapshot.
+	other := filepath.Join(root, "other")
+	if err := os.Mkdir(other, 0700); err != nil {
 		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(root, "helper.js"), filepath.Join(other, "helper.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, alias); err != nil {
+		t.Fatal(err)
+	}
+	if (Result{snapshots: []snapshot{snap}}).InspectionFresh() {
+		t.Fatal("ignored change in resolved path")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inspectFixture(t).cwd, alias); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := snap.request.read(); err == nil {
+		t.Fatal("read outside original scope")
 	}
 	if _, ok := i.resolve("../helper.js"); ok || (Result{snapshots: []snapshot{snap}}).InspectionFresh() {
 		t.Fatal("retargeted alias")
@@ -440,7 +469,7 @@ func TestInspectionTextBoundaries(t *testing.T) {
 	const limit = 16384
 	text := strings.Repeat("中文", 3000)
 	write(text)
-	q := fileRequest{path: path, limit: limit}
+	q := fileRequest{scopedPath: mustResolve(t, i, path), limit: limit}
 	snap, data, err := q.read()
 	if err != nil || !snap.truncated || string(data) != text[:limit-1] {
 		t.Fatal(len(data), err)
@@ -463,7 +492,7 @@ func TestInspectionTextBoundaries(t *testing.T) {
 	}
 	for _, bad := range []string{"\x80abc", "abc\xe4\xb8", "a\xffbc"} {
 		write(bad)
-		if _, _, err := (fileRequest{path: path, limit: limit}).read(); err == nil {
+		if _, _, err := (fileRequest{scopedPath: mustResolve(t, i, path), limit: limit}).read(); err == nil {
 			t.Errorf("accepted %q", bad)
 		}
 	}
@@ -476,9 +505,10 @@ func TestInspectionListingPrefix(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	dir := mustResolve(t, &inspection{scratch: root}, root)
 	for n := 0; n <= 3; n++ {
 		want, _ := json.Marshal([]entry{{"a", false}, {"b", false}, {"z", false}}[:n])
-		snap, data, err := (fileRequest{path: root, entries: 10, limit: len(want)}).read()
+		snap, data, err := (fileRequest{scopedPath: dir, entries: 10, limit: len(want)}).read()
 		if err != nil || string(data) != string(want) || snap.truncated != (n < 3) {
 			t.Fatal(string(data), err)
 		}
