@@ -33,14 +33,13 @@ const DefaultBudgetMS = 12000
 const MaxBudgetMS = 30000
 
 type Inspection struct {
-	Enabled         bool     `json:"enabled"`
-	AllowedRoots    []string `json:"allowedRoots"`
-	MaxRounds       int      `json:"maxRounds"`
-	MaxCalls        int      `json:"maxCalls"`
-	MaxBytesPerRead int      `json:"maxBytesPerRead"`
-	MaxTotalBytes   int      `json:"maxTotalBytes"`
-	MaxEntries      int      `json:"maxEntries"`
-	HookBudgetMS    int64    `json:"hookBudgetMs"`
+	Enabled         bool  `json:"enabled"`
+	MaxRounds       int   `json:"maxRounds"`
+	MaxCalls        int   `json:"maxCalls"`
+	MaxBytesPerRead int   `json:"maxBytesPerRead"`
+	MaxTotalBytes   int   `json:"maxTotalBytes"`
+	MaxEntries      int   `json:"maxEntries"`
+	HookBudgetMS    int64 `json:"hookBudgetMs"`
 }
 
 func (c Config) Inspect() bool { return c.Inspection != nil && c.Inspection.Enabled }
@@ -61,18 +60,11 @@ func (c *Config) inspection(raw json.RawMessage) error {
 	if !i.Enabled {
 		return nil
 	}
-	if c.API.Provider != OpenAIResponses && c.Escalation == nil || len(i.AllowedRoots) == 0 ||
+	if c.API.Provider != OpenAIResponses && c.Escalation == nil ||
 		i.MaxRounds < 1 || i.MaxRounds > 3 || i.MaxCalls < 1 || i.MaxCalls > 4 ||
 		i.MaxBytesPerRead < 1 || i.MaxBytesPerRead > 16384 || i.MaxTotalBytes < 1 || i.MaxTotalBytes > 32768 ||
 		i.MaxEntries < 1 || i.MaxEntries > 100 || i.HookBudgetMS < DefaultBudgetMS || i.HookBudgetMS > MaxBudgetMS {
 		return invalid
-	}
-	for n, path := range i.AllowedRoots {
-		path = filepath.FromSlash(path)
-		if !pathutil.Absolute(path) || strings.HasPrefix(path, "//") || filepath.Clean(path) != path {
-			return invalid
-		}
-		i.AllowedRoots[n] = path
 	}
 	c.Inspection = &i
 	return nil

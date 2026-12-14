@@ -9,7 +9,6 @@
   },
   "inspection": {
     "enabled": false,
-    "allowedRoots": [],
     "maxRounds": 2,
     "maxCalls": 4,
     "maxBytesPerRead": 16384,

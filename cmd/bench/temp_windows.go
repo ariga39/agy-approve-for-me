@@ -9,13 +9,13 @@ import (
 )
 
 // Synthetic paths appear in reviewer input. Never fall back to a profile
-// directory or inherit the shared temp directory's access list.
+// directory. EvalSymlinks needs list access denied under Windows Temp.
 func fixtureHome() (string, error) {
-	system, err := windows.GetSystemWindowsDirectory()
+	base, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, windows.KF_FLAG_DEFAULT)
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(system, "Temp", "approval-"+rand.Text())
+	path := filepath.Join(base, "approval-"+rand.Text())
 	if err := evidence.MkdirPrivate(path); err != nil {
 		return "", err
 	}

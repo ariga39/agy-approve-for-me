@@ -149,3 +149,25 @@ func TestProviderModes(t *testing.T) {
 		})
 	}
 }
+
+func TestReasoningEffortDefaults(t *testing.T) {
+	responses := strings.Replace(primary, `"maxDenyProbability":0.35`, `"provider":"openai-responses","model":"gpt-4o"`, 1)
+	for _, effort := range []string{"low", ""} {
+		for _, data := range []string{responses, primary + "," + secondary} {
+			if effort == "" {
+				data = strings.Replace(data, `"model":`, `"reasoningEffort":"","model":`, 1)
+			}
+			var c Config
+			if err := decode(strings.NewReader("{"+data+"}"), &c, false); err != nil {
+				t.Fatal(err)
+			}
+			got := c.API.ReasoningEffort
+			if c.Escalation != nil {
+				got = c.Escalation.ReasoningEffort
+			}
+			if got != effort {
+				t.Errorf("got %q, want %q", got, effort)
+			}
+		}
+	}
+}

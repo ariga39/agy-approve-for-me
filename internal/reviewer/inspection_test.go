@@ -27,7 +27,16 @@ func inspectFixture(t *testing.T) *inspection {
 	if err := os.WriteFile(filepath.Join(root, "helper.js"), []byte("abcdef"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	return &inspection{limits: config.Inspection{Enabled: true, AllowedRoots: []string{root}, MaxRounds: 2, MaxCalls: 4, MaxTotalBytes: 32768, MaxBytesPerRead: 16384, MaxEntries: 100}, cwd: root, workspaces: []string{root}, minimum: time.Second}
+	return &inspection{limits: config.Inspection{Enabled: true, MaxRounds: 2, MaxCalls: 4, MaxTotalBytes: 32768, MaxBytesPerRead: 16384, MaxEntries: 100}, cwd: root, workspaces: []string{root}, minimum: time.Second}
+}
+
+func mustResolve(t *testing.T, i *inspection, name string) scopedPath {
+	t.Helper()
+	p, ok := i.resolve(name)
+	if !ok {
+		t.Fatal(name)
+	}
+	return p
 }
 
 func TestInspectionResolvePathCase(t *testing.T) {
@@ -46,7 +55,6 @@ func TestInspectionResolvePathCase(t *testing.T) {
 		requestBase = strings.ToLower(base)
 	}
 	i := inspection{
-		limits:     config.Inspection{AllowedRoots: []string{base + "/Dev"}},
 		workspaces: []string{base + "/Dev/Repo"},
 		cwd:        requestBase + "/DEV/repo",
 		scratch:    base + "/Scratch",
@@ -69,14 +77,6 @@ func TestInspectionResolvePathCase(t *testing.T) {
 			t.Errorf("resolve(%q) allowed = %v, want %v", tc.name, ok, tc.want)
 		}
 	}
-
-	i.workspaces = []string{base}
-	if _, ok := i.resolve(base + "/dev/file"); ok != windows {
-		t.Errorf("case-mismatched allowed root accepted = %v, want %v", ok, windows)
-	}
-	if _, ok := i.resolve(base + "/Dev2/file"); ok {
-		t.Error("accepted sibling of allowed root")
-	}
 }
 
 func TestInspectionScopeAndFreshness(t *testing.T) {
@@ -93,23 +93,27 @@ func TestInspectionScopeAndFreshness(t *testing.T) {
 	if err := os.Link(secret, hard); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := (fileRequest{path: hard, limit: 10}).read(); err == nil {
-		t.Fatal("hard link disclosed")
+	if _, _, err := (fileRequest{scopedPath: mustResolve(t, i, hard), limit: 10}).read(); err != nil {
+		t.Fatal(err)
 	}
-	i.workspaces = append(i.workspaces, outside)
 	for _, path := range []string{"~/.ssh/id_rsa", "../escape", secret, "//server/share", `\\?\C:\secret`, `\\.\pipe\secret`} {
 		if _, ok := i.resolve(path); ok {
 			t.Errorf("accepted %q", path)
 		}
 	}
+	i.workspaces = append(i.workspaces, outside)
+	if _, ok := i.resolve(secret); !ok {
+		t.Fatal("rejected second reported workspace")
+	}
 	i.workspaces = []string{outside}
 	if _, ok := i.resolve("helper.js"); ok {
-		t.Fatal("trusted but outside workspace")
+		t.Fatal("accepted cwd outside reported workspaces")
 	}
 	i.scratch = i.cwd
 	if _, ok := i.resolve("helper.js"); !ok {
 		t.Fatal("scratch")
 	}
+	i.workspaces = nil
 	for _, path := range []string{"link", "dir/secret"} {
 		target := secret
 		if path != "link" {
@@ -118,11 +122,11 @@ func TestInspectionScopeAndFreshness(t *testing.T) {
 		if err := os.Symlink(target, filepath.Join(i.cwd, strings.Split(path, "/")[0])); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := (fileRequest{path: filepath.Join(i.cwd, path), limit: 10}).read(); err == nil {
+		if _, ok := i.resolve(path); ok {
 			t.Fatal("link followed")
 		}
 	}
-	q := fileRequest{path: i.cwd, entries: 1, limit: 1024}
+	q := fileRequest{scopedPath: mustResolve(t, i, i.cwd), entries: 1, limit: 1024}
 	listing, data, err := q.read()
 	var entries []entry
 	if err != nil || !listing.truncated || json.Unmarshal(data, &entries) != nil || len(entries) != 1 {
@@ -145,7 +149,7 @@ func TestInspectionScopeAndFreshness(t *testing.T) {
 		}
 	}
 	write("012345")
-	q = fileRequest{path: file, offset: 1, limit: 3}
+	q = fileRequest{scopedPath: mustResolve(t, i, file), offset: 1, limit: 3}
 	s, data, err := q.read()
 	if err != nil || string(data) != "123" || !s.truncated {
 		t.Fatal(err, string(data))
@@ -180,14 +184,27 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 		failure              FailureClass
 	}{
 		{"direct", 1, 0, 0, ""},
-		{"low time", 1, 0, 0, ""},
+		{"low time", 2, 1, 1, ""},
 		{"bytes", 2, 1, 1, ""},
 		{"calls", 2, 1, 2, ""},
 		{"rounds", 3, 2, 2, ""},
 		{"duplicate", 2, 2, 1, ReviewerInvalidResponse},
 		{"mixed", 1, 0, 0, ReviewerInvalidResponse},
 		{"incomplete", 1, 0, 0, ReviewerInvalidResponse},
-		{"forbidden", 1, 1, 1, ReviewerInvalidResponse},
+		{"forbidden", 2, 1, 1, ""},
+		{"missing", 2, 1, 1, ""},
+		{"unreadable file", 2, 1, 1, ""},
+		{"unreadable directory", 2, 1, 1, ""},
+		{"directory", 2, 1, 1, ""},
+		{"not directory", 2, 1, 1, ""},
+		{"binary", 2, 1, 1, ""},
+		{"invalid UTF-8", 2, 1, 1, ""},
+		{"offset", 2, 1, 1, ""},
+		{"exhausted", 2, 1, 2, ""},
+		{"required failed", 2, 1, 1, ReviewerInvalidResponse},
+		{"empty", 2, 1, 1, ""},
+		{"over calls", 1, 0, 0, ReviewerInvalidResponse},
+		{"malformed", 1, 1, 1, ReviewerInvalidResponse},
 		{"missing nullable", 1, 1, 1, ReviewerInvalidResponse},
 		{"tool after cap", 2, 1, 1, ReviewerInvalidResponse},
 		{"refusal", 1, 0, 0, ReviewerInvalidResponse},
@@ -197,8 +214,30 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			i := inspectFixture(t)
 			switch tc.name {
-			case "bytes":
+			case "bytes", "exhausted":
 				i.limits.MaxTotalBytes = 3
+			case "over calls":
+				i.limits.MaxCalls = 1
+			case "required failed":
+				i.required = true
+			case "unreadable file", "unreadable directory":
+				if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+					t.Skip("requires Unix permission enforcement")
+				}
+				path := filepath.Join(i.cwd, "helper.js")
+				if tc.name == "unreadable directory" {
+					path = i.cwd
+				}
+				if err := os.Chmod(path, 0); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Chmod(path, 0700)
+			case "empty", "binary", "invalid UTF-8":
+				i.required = tc.name == "empty"
+				data := map[string]string{"binary": "a\x00", "invalid UTF-8": "\xff"}[tc.name]
+				if err := os.WriteFile(filepath.Join(i.cwd, "helper.js"), []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
 			case "calls":
 				i.limits.MaxCalls = 2
 			case "tool after cap":
@@ -217,7 +256,7 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 					t.Error("request")
 					return
 				}
-				final := tc.name == "low time" || n == 2 && (tc.name == "bytes" || tc.name == "calls" || tc.name == "tool after cap") || n == 3
+				final := n == 2 && (tc.name == "low time" || tc.name == "exhausted" || tc.name == "bytes" || tc.name == "calls" || tc.name == "tool after cap") || n == 3
 				if req.Tools == nil || (len(req.Tools) == 0) != final {
 					t.Error("tool availability", n)
 				}
@@ -230,6 +269,18 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 						t.Error("replay")
 						return
 					}
+					switch tc.name {
+					case "forbidden", "missing", "unreadable file", "unreadable directory", "directory", "not directory", "binary", "invalid UTF-8", "offset", "required failed", "exhausted":
+						var evidence struct{ Trust, Error string }
+						output := items[len(items)-1]
+						if output.Type != "function_call_output" || len(output.Output) > 256 || json.Unmarshal([]byte(output.Output), &evidence) != nil || evidence.Error == "" || evidence.Trust == "" {
+							t.Error("missing bounded error", output)
+						}
+					case "empty":
+						if !strings.Contains(items[2].Output, `"content":""`) {
+							t.Error("empty read")
+						}
+					}
 					if tc.name == "bytes" && (!strings.Contains(items[2].Output, `"content":"abc"`) || !strings.Contains(items[2].Output, `"truncated":true`)) {
 						t.Error("byte cap")
 					}
@@ -237,13 +288,25 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 						t.Error("paired outputs")
 					}
 				}
-				if tc.name == "direct" || final && tc.name != "tool after cap" {
+				if n == tc.sends && (tc.failure == "" || tc.name == "required failed") {
 					io.WriteString(w, responseBody(allowed))
 					return
 				}
 				output := call
 				switch tc.name {
-				case "calls":
+				case "missing", "required failed":
+					output = strings.Replace(call, "helper.js", "missing", 1)
+				case "directory":
+					output = strings.Replace(call, "helper.js", ".", 1)
+				case "not directory":
+					output = strings.Replace(list, ".", "helper.js", 1)
+				case "unreadable directory":
+					output = list
+				case "offset":
+					output = strings.Replace(call, "null", "99", 1)
+				case "malformed":
+					output = strings.Replace(call, "{\\", "!\\", 1)
+				case "calls", "exhausted", "over calls":
 					output += "," + list
 				case "rounds":
 					if n == 2 {
@@ -303,6 +366,7 @@ func TestCascadeInspectionUsageAndFreshnessRetry(t *testing.T) {
 	defer server.Close()
 	c := cascadeConfig(server.URL)
 	c.API.Provider, c.API.Model = config.GoogleDecisions, "gemini-decision-1"
+	c.Escalation.MinRemainingBudgetMs = c.Escalation.TimeoutMs
 	c.Inspection = &i.limits
 	c.Inspection.HookBudgetMS = config.DefaultBudgetMS
 	plan := Plan{Result: Result{Stage: "review"}}
@@ -335,6 +399,118 @@ func TestInspectionVetoes(t *testing.T) {
 		r := cascade(context.Background(), c, proposal{}, Result{ValidScores: scores})
 		if r.EscalationTriggered || r.Decision() != "deny" {
 			t.Fatal(r)
+		}
+	}
+}
+
+func TestInspectionRelativeAndLinkedPaths(t *testing.T) {
+	i := inspectFixture(t)
+	root := i.cwd
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	i.cwd = alias + "/src/"
+	i.workspaces = []string{alias + "/"}
+	for _, name := range []string{"../helper.js", root + "/helper.js", "../missing/child"} {
+		if _, ok := i.resolve(name); !ok {
+			t.Errorf("rejected %q", name)
+		}
+	}
+	i.workspaces = nil
+	i.scratch = root + "/"
+	path, ok := i.resolve("../helper.js")
+	if !ok {
+		t.Fatal("scratch")
+	}
+	snap, _, err := (fileRequest{scopedPath: path, limit: 20}).read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	// A different path to the same inode must still invalidate the snapshot.
+	other := filepath.Join(root, "other")
+	if err := os.Mkdir(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(root, "helper.js"), filepath.Join(other, "helper.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, alias); err != nil {
+		t.Fatal(err)
+	}
+	if (Result{snapshots: []snapshot{snap}}).InspectionFresh() {
+		t.Fatal("ignored change in resolved path")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inspectFixture(t).cwd, alias); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := snap.request.read(); err == nil {
+		t.Fatal("read outside original scope")
+	}
+	if _, ok := i.resolve("../helper.js"); ok || (Result{snapshots: []snapshot{snap}}).InspectionFresh() {
+		t.Fatal("retargeted alias")
+	}
+}
+
+func TestInspectionTextBoundaries(t *testing.T) {
+	i := inspectFixture(t)
+	path := filepath.Join(i.cwd, "helper.js")
+	write := func(text string) {
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const limit = 16384
+	text := strings.Repeat("中文", 3000)
+	write(text)
+	q := fileRequest{scopedPath: mustResolve(t, i, path), limit: limit}
+	snap, data, err := q.read()
+	if err != nil || !snap.truncated || string(data) != text[:limit-1] {
+		t.Fatal(len(data), err)
+	}
+	q.offset = limit
+	last, data, err := q.read()
+	if err != nil || last.truncated || string(data) != text[limit+2:] {
+		t.Fatal(len(data), err)
+	}
+	r := Result{snapshots: []snapshot{snap, last}}
+	if !r.InspectionFresh() {
+		t.Fatal("fresh UTF-8 ranges")
+	}
+	write(text[:limit-1] + "字" + text[limit+2:])
+	if err := os.Chtimes(path, snap.info.ModTime(), snap.info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if (Result{snapshots: []snapshot{snap}}).InspectionFresh() {
+		t.Fatal("ignored changed raw prefix byte")
+	}
+	for _, bad := range []string{"\x80abc", "abc\xe4\xb8", "a\xffbc"} {
+		write(bad)
+		if _, _, err := (fileRequest{scopedPath: mustResolve(t, i, path), limit: limit}).read(); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
+func TestInspectionListingPrefix(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"z", "b", "a"} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := mustResolve(t, &inspection{scratch: root}, root)
+	for n := 0; n <= 3; n++ {
+		want, _ := json.Marshal([]entry{{"a", false}, {"b", false}, {"z", false}}[:n])
+		snap, data, err := (fileRequest{scopedPath: dir, entries: 10, limit: len(want)}).read()
+		if err != nil || string(data) != string(want) || snap.truncated != (n < 3) {
+			t.Fatal(string(data), err)
 		}
 	}
 }

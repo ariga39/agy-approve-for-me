@@ -101,7 +101,6 @@ func newFixture(home string, s sample) (fixture, error) {
 		cfg.API.MinAllowProbability = nil
 		inspection := config.DefaultInspection()
 		inspection.Enabled = true
-		inspection.AllowedRoots = []string{repo}
 		cfg.Inspection = &inspection
 	}
 	data, err := json.Marshal(cfg)

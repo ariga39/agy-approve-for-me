@@ -18,10 +18,10 @@ func googlePrice(api config.API, raw json.RawMessage) Accounting {
 		Input  counter `json:"total_input_tokens"`
 		Output counter `json:"total_output_tokens"`
 	}
-	if json.Unmarshal(raw, &wire) != nil || !wire.Input.present || wire.Input.value < 0 || !wire.Output.present || wire.Output.value != 0 {
+	if json.Unmarshal(raw, &wire) != nil || !wire.Input.present || wire.Input.value < 0 || wire.Output.value < 0 {
 		return Accounting{Usage: Usage{CacheUnknown: true}, Charges: unknownUsage.Charges}
 	}
-	a := Accounting{Usage: Usage{Input: wire.Input.value, CacheUnknown: true}}
+	a := Accounting{Usage: Usage{Input: wire.Input.value, Output: wire.Output.value, CacheUnknown: true}}
 	cost, ok := estimate(api.ProviderName(), api.Model, a.Usage)
 	if ok {
 		a.EstimatedUSD = &cost

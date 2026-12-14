@@ -1,14 +1,16 @@
 package config
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 )
 
 func TestInspectionConfig(t *testing.T) {
-	root, _ := json.Marshal(t.TempDir())
-	enabled := `"enabled":true,"allowedRoots":[` + string(root) + `]`
+	const enabled = `"enabled":true`
+	var primaryOnly Config
+	if err := decode(strings.NewReader("{"+primary+`,"inspection":{"enabled":true}}`), &primaryOnly, true); err == nil {
+		t.Fatal("enabled inspection without a Responses provider")
+	}
 	load := func(block string) (Config, error) {
 		var c Config
 		err := decode(strings.NewReader("{"+primary+","+secondary+`,"inspection":`+block+"}"), &c, true)
@@ -27,7 +29,7 @@ func TestInspectionConfig(t *testing.T) {
 			t.Error(field)
 		}
 	}
-	for _, block := range []string{"null", "{}", `{"enabled":true}`, `{"enabled":true,"allowedRoots":["."]}`, `{"enabled":true,"allowedRoots":["//host/share"]}`} {
+	for _, block := range []string{"null", "{}"} {
 		if _, err := load(block); err == nil {
 			t.Error(block)
 		}

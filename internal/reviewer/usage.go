@@ -108,13 +108,17 @@ func CanPrice(provider, model string) bool {
 
 var unknownUsage = Accounting{Charges: Charges{CostUnknown: true, UsageIncomplete: true}}
 
-// A missing counter is distinct from an explicit null or non-integer.
+// Null and omitted counters are both absent.
 type counter struct {
 	value   int64
 	present bool
 }
 
 func (n *counter) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*n = counter{}
+		return nil
+	}
 	value, err := strconv.ParseInt(string(data), 10, 64)
 	n.value, n.present = value, true
 	return err
@@ -136,7 +140,7 @@ func price(api config.API, raw json.RawMessage) Accounting {
 		return unknownUsage
 	}
 	var a Accounting
-	if billing.Cost != nil {
+	if billing.Cost != nil && string(billing.Cost) != "null" {
 		if json.Unmarshal(billing.Cost, &a.ReportedUSD) != nil || a.ReportedUSD == nil || *a.ReportedUSD < 0 {
 			a.ReportedUSD = nil
 			a.CostUnknown = true
