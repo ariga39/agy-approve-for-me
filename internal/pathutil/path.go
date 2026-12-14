@@ -59,6 +59,22 @@ func Absolute(path string) bool {
 	return filepath.IsAbs(path) && Valid(path)
 }
 
+// Workspace paths can use network shares and extended drive names.
+func WorkspaceAbsolute(path string) bool {
+	if runtime.GOOS == "windows" {
+		path = filepath.ToSlash(path)
+		if drive, ok := strings.CutPrefix(path, "//?/"); ok {
+			return Absolute(drive)
+		}
+		if unc, ok := strings.CutPrefix(path, "//"); ok {
+			server, rest, _ := strings.Cut(unc, "/")
+			share, _, _ := strings.Cut(rest, "/")
+			return server != "." && server != ".." && share != "" && share != "." && share != ".." && Valid(unc)
+		}
+	}
+	return Absolute(path)
+}
+
 func Expand(home, path string) string {
 	head, tail, _ := strings.Cut(filepath.ToSlash(path), "/")
 	if head == "~" || runtime.GOOS == "windows" && strings.EqualFold(head, "%USERPROFILE%") {

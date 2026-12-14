@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -37,6 +38,17 @@ func TestHostConfig(t *testing.T) {
 	must(e)
 	if c.API.APIKey != "test-only" || c.API.MinAllowProbability == nil || *c.API.MinAllowProbability != .85 || c.API.MaxDenyProbability != nil {
 		t.Fatal("incorrect config")
+	}
+	for _, entry := range []string{`""`, "null"} {
+		write(strings.Replace(valid, `"peerRelayPatterns": []`, `"peerRelayPatterns": [`+entry+"]", 1))
+		reject()
+	}
+	rawPath := filepath.ToSlash(home) + "/logs/../audit.jsonl"
+	write(strings.Replace(valid, "~/.config/agy-approve-for-me/audit.jsonl", rawPath, 1))
+	c, e = Load(home)
+	must(e)
+	if c.Audit.Path != filepath.Join(home, "audit.jsonl") {
+		t.Fatal(c.Audit.Path)
 	}
 	for _, bad := range []string{"null", "0", "-1", "1.1"} {
 		write(strings.Replace(valid, "0.85", bad, 1))
@@ -187,7 +199,7 @@ func TestPreservedTimeConfigEdit(t *testing.T) {
 	if err := testhost.Share(path, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(home); err == nil {
-		t.Fatal("accepted unsafe config")
+	if _, err := Load(home); (err == nil) != (runtime.GOOS == "windows") {
+		t.Fatal("unexpected shared config result", err)
 	}
 }

@@ -11,7 +11,7 @@ import (
 func open(path string, kind Kind) (*os.File, error) {
 	flags := syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	if kind == Audit {
-		flags |= os.O_APPEND | os.O_CREATE | os.O_WRONLY
+		flags |= os.O_APPEND | os.O_CREATE | os.O_RDWR
 	}
 	return os.OpenFile(path, flags, 0600)
 }
@@ -30,7 +30,7 @@ func inspect(f *os.File, kind Kind) (os.FileInfo, FileEvidence, error) {
 	}
 	mode := info.Mode().Perm()
 	if kind >= Directory {
-		if !info.IsDir() || kind == ConfigDir && mode&0077 != 0 || kind == AuditDir && mode&0022 != 0 {
+		if !info.IsDir() || kind == ConfigDir && mode&0077 != 0 {
 			return nil, FileEvidence{}, os.ErrPermission
 		}
 	} else if !info.Mode().IsRegular() || kind == Config && mode&0177 != 0 || kind == Audit && mode != 0600 {

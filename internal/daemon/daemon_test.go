@@ -147,7 +147,13 @@ func TestFallbackDeadlineAndUnsafeDirectory(t *testing.T) {
 			t.Fatal("deadline")
 		}
 	}
-	must(t, testhost.Share(filepath.Join(home, config.Dir), false))
+	dir := filepath.Join(home, config.Dir)
+	if runtime.GOOS == "windows" {
+		must(t, os.Rename(dir, dir+".old"))
+		must(t, os.WriteFile(dir, nil, 0600))
+	} else {
+		must(t, testhost.Share(dir, false))
+	}
 	if invoke(hook.Budget) != "deny" || spawns != 1 {
 		t.Fatal("unsafe directory")
 	}

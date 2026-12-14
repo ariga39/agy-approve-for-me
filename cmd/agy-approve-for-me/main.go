@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/user"
 	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
@@ -14,15 +13,13 @@ import (
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
 )
 
+func home() string {
+	dir, _ := os.UserHomeDir()
+	return dir
+}
+
 func main() {
 	start := time.Now()
-	home := func() string {
-		u, e := user.Current()
-		if e != nil {
-			return ""
-		}
-		return u.HomeDir
-	}
 	switch {
 	case len(os.Args) == 1 || len(os.Args) == 2 && os.Args[1] == "--no-daemon":
 		warn(hook.RunConfigured(start, home, func(end time.Time, dir string) reviewer.Result {

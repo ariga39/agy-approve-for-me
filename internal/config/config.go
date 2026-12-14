@@ -119,6 +119,9 @@ func Load(home string) (Config, error) {
 		return c, err
 	}
 	for _, p := range c.Policy.PeerRelayPatterns {
+		if p == "" {
+			return c, invalid
+		}
 		r, e := regexp.Compile(p)
 		if e != nil {
 			return c, invalid
@@ -129,7 +132,7 @@ func Load(home string) (Config, error) {
 		if !pathutil.Valid(c.Audit.Path) {
 			return c, invalid
 		}
-		c.Audit.Path = Expand(home, c.Audit.Path)
+		c.Audit.Path = filepath.Clean(Expand(home, c.Audit.Path))
 		if !pathutil.Absolute(c.Audit.Path) {
 			return c, invalid
 		}

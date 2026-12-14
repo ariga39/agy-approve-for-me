@@ -31,7 +31,7 @@ const (
 
 func Check(in Input) Result {
 	call := in.ToolCall
-	if in.HookEventName != "PreToolUse" || !pathutil.Absolute(in.Cwd) || call.Name == "" {
+	if in.HookEventName != "PreToolUse" || !pathutil.WorkspaceAbsolute(in.Cwd) || call.Name == "" {
 		return InvalidInput
 	}
 	switch call.Name {
