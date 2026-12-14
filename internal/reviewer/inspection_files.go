@@ -52,6 +52,18 @@ func (i *inspection) reportedPath(path string) bool {
 }
 
 func (i *inspection) resolve(name string) (scopedPath, bool) {
+	// Prefer the narrow reported roots for snapshot rechecks. On macOS,
+	// the per-user temp directory and /tmp are normally distinct.
+	roots := append([]string{i.scratch}, i.workspaces...)
+	temp := os.TempDir()
+	roots = append(roots, temp)
+	if runtime.GOOS != "windows" && temp != "/tmp" {
+		roots = append(roots, "/tmp")
+	}
+	return i.resolveIn(name, roots)
+}
+
+func (i *inspection) resolveIn(name string, roots []string) (scopedPath, bool) {
 	if strings.HasPrefix(name, "~") || runtime.GOOS != "windows" && (strings.HasPrefix(name, "//") || strings.HasPrefix(name, `\\`)) {
 		return scopedPath{}, false
 	}
@@ -79,7 +91,7 @@ func (i *inspection) resolve(name string) (scopedPath, bool) {
 	if err != nil {
 		return scopedPath{}, false
 	}
-	for _, root := range append([]string{i.scratch}, i.workspaces...) {
+	for _, root := range roots {
 		if !pathutil.WorkspaceAbsolute(root) {
 			continue
 		}

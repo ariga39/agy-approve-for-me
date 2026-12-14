@@ -51,11 +51,8 @@ func (openaiResponses) request(api config.API, p proposal) (string, any) {
 		if !i.final {
 			body["tools"] = inspectionTools()
 		}
-		if i.required {
-			instructions += " This action requires inspection. Read the referenced local code before allowing."
-		}
 		if i.final {
-			instructions += " Tools are now disabled. Return the guardian verdict. Deny if effects remain unclear."
+			instructions += " Tools are now disabled. Return the guardian verdict based on available evidence and the outcome policy."
 		}
 		if len(i.input) > 0 {
 			body["input"] = i.input

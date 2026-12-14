@@ -111,7 +111,7 @@ func cascade(ctx context.Context, c config.Config, p proposal, r Result) Result 
 	case c.Inspect() && s.NeedsInspection == nil:
 		return r.Deny(ReviewerInvalidResponse, failed)
 	case c.Inspect() && *s.NeedsInspection >= .5:
-		p.inspection.required = true
+		// Route to Tier 2, which decides whether to use the tools.
 	case *s.Deny >= e.Below && !safe:
 		return denyCategory(r, s.Category)
 	case *s.Deny <= cap && safe && s.Violation <= .25 && (e.RiskAtLeast == nil || s.Risk < *e.RiskAtLeast):

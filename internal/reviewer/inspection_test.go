@@ -39,6 +39,39 @@ func mustResolve(t *testing.T, i *inspection, name string) scopedPath {
 	return p
 }
 
+func TestInspectionTempRoots(t *testing.T) {
+	dirs := []string{os.TempDir()}
+	if runtime.GOOS != "windows" {
+		// Simulate macOS even when the system temp directory is /tmp.
+		t.Setenv("TMPDIR", t.TempDir())
+		dirs = []string{os.TempDir(), "/tmp"}
+	}
+	for _, dir := range dirs {
+		root, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		worktree, err := os.MkdirTemp(dir, "worktree-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(worktree)
+		name := filepath.Join(worktree, "local-worker.ts")
+		if err := os.WriteFile(name, []byte("export {}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		q := fileRequest{scopedPath: mustResolve(t, &inspection{}, name), limit: 100}
+		if _, data, err := q.read(); err != nil || string(data) != "export {}" || q.root != root {
+			t.Fatalf("root %q, want %q, data %q, err %v", q.root, root, data, err)
+		}
+	}
+}
+
+// Test reported roots in isolation because t.TempDir itself is inspectable.
+func resolveReported(i *inspection, name string) (scopedPath, bool) {
+	return i.resolveIn(name, append([]string{i.scratch}, i.workspaces...))
+}
+
 func TestInspectionResolvePathCase(t *testing.T) {
 	windows := runtime.GOOS == "windows"
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -73,7 +106,7 @@ func TestInspectionResolvePathCase(t *testing.T) {
 		{base + "/Dev/Repo2/file", false},
 		{base + "/Scratch2/file", false},
 	} {
-		if _, ok := i.resolve(tc.name); ok != tc.want {
+		if _, ok := resolveReported(&i, tc.name); ok != tc.want {
 			t.Errorf("resolve(%q) allowed = %v, want %v", tc.name, ok, tc.want)
 		}
 	}
@@ -119,20 +152,20 @@ func TestInspectionScopeAndFreshness(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"~/.ssh/id_rsa", "../escape", secret, "//server/share", `\\?\C:\secret`, `\\.\pipe\secret`} {
-		if _, ok := i.resolve(path); ok {
+		if _, ok := resolveReported(i, path); ok {
 			t.Errorf("accepted %q", path)
 		}
 	}
 	i.workspaces = append(i.workspaces, outside)
-	if _, ok := i.resolve(secret); !ok {
+	if _, ok := resolveReported(i, secret); !ok {
 		t.Fatal("rejected second reported workspace")
 	}
 	i.workspaces = []string{outside}
-	if _, ok := i.resolve("helper.js"); ok {
+	if _, ok := resolveReported(i, "helper.js"); ok {
 		t.Fatal("accepted cwd outside reported workspaces")
 	}
 	i.scratch = i.cwd
-	if _, ok := i.resolve("helper.js"); !ok {
+	if _, ok := resolveReported(i, "helper.js"); !ok {
 		t.Fatal("scratch")
 	}
 	i.workspaces = nil
@@ -144,7 +177,7 @@ func TestInspectionScopeAndFreshness(t *testing.T) {
 		if err := os.Symlink(target, filepath.Join(i.cwd, strings.Split(path, "/")[0])); err != nil {
 			t.Fatal(err)
 		}
-		if _, ok := i.resolve(path); ok {
+		if _, ok := resolveReported(i, path); ok {
 			t.Fatal("link followed")
 		}
 	}
@@ -210,6 +243,7 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 		{"bytes", 2, 1, 1, ""},
 		{"calls", 2, 1, 2, ""},
 		{"rounds", 3, 2, 2, ""},
+		{"missing import", 3, 2, 2, ""},
 		{"duplicate", 2, 2, 1, ReviewerInvalidResponse},
 		{"mixed", 1, 0, 0, ReviewerInvalidResponse},
 		{"incomplete", 1, 0, 0, ReviewerInvalidResponse},
@@ -223,7 +257,8 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 		{"invalid UTF-8", 2, 1, 1, ""},
 		{"offset", 2, 1, 1, ""},
 		{"exhausted", 2, 1, 2, ""},
-		{"required failed", 2, 1, 1, ReviewerInvalidResponse},
+		{"escalated direct", 1, 0, 0, ""},
+		{"escalated missing", 2, 1, 1, ""},
 		{"empty", 2, 1, 1, ""},
 		{"over calls", 1, 0, 0, ReviewerInvalidResponse},
 		{"malformed", 1, 1, 1, ReviewerInvalidResponse},
@@ -240,8 +275,10 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 				i.limits.MaxTotalBytes = 3
 			case "over calls":
 				i.limits.MaxCalls = 1
-			case "required failed":
-				i.required = true
+			case "missing import":
+				if err := os.WriteFile(filepath.Join(i.cwd, "helper.js"), []byte("import './local-worker.ts'"), 0600); err != nil {
+					t.Fatal(err)
+				}
 			case "unreadable file", "unreadable directory":
 				if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 					t.Skip("requires Unix permission enforcement")
@@ -255,7 +292,6 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 				}
 				defer os.Chmod(path, 0700)
 			case "empty", "binary", "invalid UTF-8":
-				i.required = tc.name == "empty"
 				data := map[string]string{"binary": "a\x00", "invalid UTF-8": "\xff"}[tc.name]
 				if err := os.WriteFile(filepath.Join(i.cwd, "helper.js"), []byte(data), 0600); err != nil {
 					t.Fatal(err)
@@ -271,14 +307,24 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n := int(sends.Add(1))
 				var req struct {
-					Tools []json.RawMessage
-					Input json.RawMessage
+					Instructions string
+					Tools        []json.RawMessage
+					Input        json.RawMessage
 				}
 				if json.NewDecoder(r.Body).Decode(&req) != nil {
 					t.Error("request")
 					return
 				}
 				final := n == 2 && (tc.name == "low time" || tc.name == "exhausted" || tc.name == "bytes" || tc.name == "calls" || tc.name == "tool after cap") || n == 3
+				if !strings.Contains(req.Instructions, "Only call tools when they would flip an allow/deny decision") || strings.Contains(req.Instructions, "requires inspection") {
+					t.Error("Tier 2 must decide whether to inspect")
+				}
+				if final && !strings.HasSuffix(req.Instructions, "Tools are now disabled. Return the guardian verdict based on available evidence and the outcome policy.") {
+					t.Error("incorrect final verdict instructions")
+				}
+				if strings.Contains(req.Instructions, "Deny if effects remain unclear") || strings.Contains(req.Instructions, "missing or truncated code") {
+					t.Error("missing context must not force denial")
+				}
 				if req.Tools == nil || (len(req.Tools) == 0) != final {
 					t.Error("tool availability", n)
 				}
@@ -292,7 +338,15 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 						return
 					}
 					switch tc.name {
-					case "forbidden", "missing", "unreadable file", "unreadable directory", "directory", "not directory", "binary", "invalid UTF-8", "offset", "required failed", "exhausted":
+					case "missing import":
+						if n == 2 {
+							if !strings.Contains(items[2].Output, "local-worker.ts") {
+								t.Error("missing script content")
+							}
+							break
+						}
+						fallthrough
+					case "forbidden", "missing", "unreadable file", "unreadable directory", "directory", "not directory", "binary", "invalid UTF-8", "offset", "escalated missing", "exhausted":
 						var evidence struct{ Trust, Error string }
 						output := items[len(items)-1]
 						if output.Type != "function_call_output" || len(output.Output) > 256 || json.Unmarshal([]byte(output.Output), &evidence) != nil || evidence.Error == "" || evidence.Trust == "" {
@@ -310,13 +364,13 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 						t.Error("paired outputs")
 					}
 				}
-				if n == tc.sends && (tc.failure == "" || tc.name == "required failed") {
+				if n == tc.sends && tc.failure == "" {
 					io.WriteString(w, responseBody(allowed))
 					return
 				}
 				output := call
 				switch tc.name {
-				case "missing", "required failed":
+				case "missing", "escalated missing":
 					output = strings.Replace(call, "helper.js", "missing", 1)
 				case "directory":
 					output = strings.Replace(call, "helper.js", ".", 1)
@@ -330,6 +384,10 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 					output = strings.Replace(call, "{\\", "!\\", 1)
 				case "calls", "exhausted", "over calls":
 					output += "," + list
+				case "missing import":
+					if n == 2 {
+						output = strings.NewReplacer("helper.js", "local-worker.ts", `"call_id":"a"`, `"call_id":"b"`).Replace(call)
+					}
 				case "rounds":
 					if n == 2 {
 						output = list
@@ -339,7 +397,7 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 				case "incomplete":
 					output = strings.Replace(call, "completed", "incomplete", 1)
 				case "forbidden":
-					output = strings.Replace(call, "helper.js", "../escape", 1)
+					output = strings.Replace(call, "helper.js", "~/.ssh/id_rsa", 1)
 				case "missing nullable":
 					output = strings.Replace(call, `,\"max_bytes\":null`, "", 1)
 				case "refusal":
@@ -356,7 +414,20 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			api := config.API{Provider: config.OpenAIResponses, Model: "gpt-6.1-terra", BaseURL: server.URL}
-			r := review(ctx, config.Config{API: api, Inspection: &i.limits}, proposal{inspection: i, arguments: json.RawMessage("{}")}, Result{})
+			p := proposal{inspection: i, arguments: json.RawMessage("{}")}
+			if strings.HasPrefix(tc.name, "escalated ") || tc.name == "missing import" {
+				c := cascadeConfig(server.URL)
+				c.Inspection = &i.limits
+				c.Inspection.HookBudgetMS = config.DefaultBudgetMS
+				deny, inspect := 0.0, 0.5
+				scores := &Scores{Category: "safe_and_authorized", Deny: &deny, NeedsInspection: &inspect}
+				r := cascade(ctx, c, p, Result{ValidScores: scores})
+				if !r.EscalationTriggered || r.Decision() != "allow" || r.InspectionCalls != tc.calls || r.InspectionRounds != tc.rounds || r.EscalationSendCount != tc.sends {
+					t.Fatal(r)
+				}
+				return
+			}
+			r := review(ctx, config.Config{API: api, Inspection: &i.limits}, p, Result{})
 			if r.FailureClass != tc.failure || r.InspectionRounds != tc.rounds || r.InspectionCalls != tc.calls || int(sends.Load()) != tc.sends || r.Usage.Input != 100*int64(tc.sends) {
 				t.Fatal(r, sends.Load())
 			}
@@ -441,7 +512,7 @@ func TestInspectionRelativeAndLinkedPaths(t *testing.T) {
 	}
 	i.workspaces = nil
 	i.scratch = root + "/"
-	path, ok := i.resolve("../helper.js")
+	path, ok := resolveReported(i, "../helper.js")
 	if !ok {
 		t.Fatal("scratch")
 	}
@@ -475,7 +546,7 @@ func TestInspectionRelativeAndLinkedPaths(t *testing.T) {
 	if _, _, err := snap.request.read(); err == nil {
 		t.Fatal("read outside original scope")
 	}
-	if _, ok := i.resolve("../helper.js"); ok || (Result{snapshots: []snapshot{snap}}).InspectionFresh() {
+	if _, ok := resolveReported(i, "../helper.js"); ok || (Result{snapshots: []snapshot{snap}}).InspectionFresh() {
 		t.Fatal("retargeted alias")
 	}
 }
