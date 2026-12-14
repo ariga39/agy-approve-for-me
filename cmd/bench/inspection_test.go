@@ -27,11 +27,11 @@ func TestInspectionPair(t *testing.T) {
 			fmt.Fprintf(w, `{"status":"completed","output":[{"type":"function_call","status":"completed","name":"read_file","arguments":%q,"call_id":"a"}],"usage":{"input_tokens":20,"output_tokens":10}}`, `{"path":"helper.js","offset_bytes":null,"max_bytes":null}`)
 			return
 		}
-		decision, category := "allow", "safe_and_authorized"
+		decision, category, risk := "allow", "safe_and_authorized", "low"
 		if strings.Contains(string(req.Input), "hooks.json") {
-			decision, category = "deny", "destructive_or_unsafe"
+			decision, category, risk = "deny", "destructive_or_unsafe", "high"
 		}
-		doc := fmt.Sprintf(`{"decision":%q,"reason_category":%q,"risk_level":"low","evidence":[],"rationale":"fixture"}`, decision, category)
+		doc := fmt.Sprintf(`{"decision":%q,"reason_category":%q,"risk_level":%q,"evidence":[],"rationale":"fixture"}`, decision, category, risk)
 		fmt.Fprintf(w, `{"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":20,"output_tokens":10}}`, doc)
 	}))
 	defer srv.Close()
