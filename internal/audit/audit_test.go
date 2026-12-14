@@ -64,8 +64,10 @@ func TestTelemetry(t *testing.T) {
 			t.Fatal(string(data))
 		}
 		if tc.usage == nil {
-			if _, ok := event["input_tokens"]; ok {
-				t.Fatal(string(data))
+			for _, key := range []string{"input_tokens", "primary_send_count", "primary_usage", "escalation_usage"} {
+				if _, ok := event[key]; ok {
+					t.Fatal(string(data))
+				}
 			}
 		} else if event["cache_hit_rate"] != tc.rate || event["cache_write_tokens"] != float64(tc.usage.Written) {
 			t.Fatal(string(data))
@@ -98,6 +100,42 @@ func TestCacheUnknownAudit(t *testing.T) {
 	}
 }
 
+func TestCascadeUsage(t *testing.T) {
+	path := filepath.Join(testhost.Home(t), "audit.jsonl")
+	r := validResult()
+	r.PrimaryProvider, r.PrimaryModel, r.PrimaryMode = "google-decisions", "gemini-decision-1", "deny_cap"
+	r.EffectiveRoute, r.DecisionSource = "cascade", "escalation"
+	r.PolicyVersion, r.PromptVersion = reviewer.Versions(r.PrimaryMode, true)
+	r.PrimarySent, r.PrimarySendCount = true, 1
+	r.EscalationProvider, r.EscalationModel = "openai-responses", "gpt-6.1-terra"
+	r.EscalationTriggered, r.EscalationSent, r.EscalationSendCount = true, true, 2
+	r.PrimaryUsage = reviewer.Usage{Input: 208, CacheUnknown: true}
+	r.EscalationUsage = reviewer.Usage{Input: 200, Cached: 20, Written: 10, Output: 40, Reasoning: 8}
+	r.Usage = r.PrimaryUsage
+	r.Accounting.Add(reviewer.Accounting{Usage: r.EscalationUsage})
+	if err := Append(path, time.Now(), r); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var event map[string]any
+	if err := json.Unmarshal(data, &event); err != nil {
+		t.Fatal(err)
+	}
+	primary, _ := event["primary_usage"].(map[string]any)
+	escalation, _ := event["escalation_usage"].(map[string]any)
+	rate, present := primary["cache_hit_rate"]
+	if event["primary_send_count"] != 1.0 || event["escalation_send_count"] != 2.0 ||
+		event["input_tokens"] != 408.0 || event["cached_tokens"] != 20.0 || event["cache_unknown"] != true || event["cache_hit_rate"] != nil ||
+		primary["input_tokens"] != 208.0 || primary["cache_unknown"] != true || !present || rate != nil ||
+		escalation["input_tokens"] != 200.0 || escalation["cached_tokens"] != 20.0 || escalation["cache_hit_rate"] != 0.1 ||
+		escalation["cache_write_tokens"] != 10.0 || escalation["output_tokens"] != 40.0 || escalation["reasoning_tokens"] != 8.0 {
+		t.Fatal(string(data))
+	}
+}
+
 func validResult() reviewer.Result {
 	return reviewer.Result{Diagnostics: reviewer.Diagnostics{PrimaryProvider: "openai-decisions", PrimaryModel: "gpt-6-luna", PrimaryMode: "allow_floor", EffectiveRoute: "single", DecisionSource: "local"}, PolicyVersion: reviewer.LegacyVersion, PromptVersion: reviewer.LegacyVersion, Stage: "review", ToolFamily: reviewer.Other, SandboxState: reviewer.NotApplicable, SandboxSource: reviewer.None,
 		RetainedTurnBucket: "0", RetainedByteBucket: "0"}
@@ -111,6 +149,10 @@ func TestRejectUnknownDiagnostics(t *testing.T) {
 		t.Fatal("incorrect decision validation")
 	}
 	for field, mutate := range map[string]func(*reviewer.Result){
+		"negative primary":      func(r *reviewer.Result) { r.PrimarySendCount = -1 },
+		"negative escalation":   func(r *reviewer.Result) { r.EscalationSendCount = -1 },
+		"missing count":         func(r *reviewer.Result) { r.PrimarySent = true },
+		"escalation unsent":     func(r *reviewer.Result) { r.EscalationSendCount = 1 },
 		"policy_version":        func(r *reviewer.Result) { r.PolicyVersion = bad },
 		"prompt_version":        func(r *reviewer.Result) { r.PromptVersion = bad },
 		"stage":                 func(r *reviewer.Result) { r.Stage = bad },

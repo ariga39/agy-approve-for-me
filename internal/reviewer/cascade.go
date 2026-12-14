@@ -12,6 +12,7 @@ func review(ctx context.Context, c config.Config, p proposal, r Result) Result {
 	r.DecisionSource = "primary"
 	primary := dispatch(ctx, c.API, p, time.Time{}, &r)
 	r.PrimarySent = primary.Sent
+	r.PrimaryUsage = primary.Usage
 	r.PrimaryLatencyMS = time.Since(start).Milliseconds()
 	r.Accounting = primary.Accounting
 	r.HTTPStatusClass = primary.HTTPStatusClass
@@ -133,6 +134,7 @@ func cascade(ctx context.Context, c config.Config, p proposal, r Result) Result 
 	}
 	out := dispatch(l2Ctx, api, p, latestStart, &r)
 	r.EscalationSent = out.Sent
+	r.EscalationUsage = out.Usage
 	r.EscalationLatencyMS = time.Since(start).Milliseconds()
 	r.Accounting.Add(out.Accounting)
 	r.EscalationHTTPStatusClass = out.HTTPStatusClass

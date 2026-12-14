@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/policy"
 )
 
 func inspectFixture(t *testing.T) *inspection {
@@ -274,7 +275,51 @@ func TestResponsesInspectionProtocol(t *testing.T) {
 			if r.FailureClass != tc.failure || r.InspectionRounds != tc.rounds || r.InspectionCalls != tc.calls || int(sends.Load()) != tc.sends || r.Usage.Input != 100*int64(tc.sends) {
 				t.Fatal(r, sends.Load())
 			}
+			if r.PrimarySendCount != tc.sends || r.PrimaryUsage != r.Usage || r.EscalationSendCount != 0 || r.EscalationUsage != (Usage{}) {
+				t.Fatal(r)
+			}
 		})
+	}
+}
+
+func TestCascadeInspectionUsageAndFreshnessRetry(t *testing.T) {
+	i := inspectFixture(t)
+	var sends atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch sends.Add(1) {
+		case 1, 4:
+			io.WriteString(w, strings.Replace(googleReply, `"answers":{`, `"answers":{"needs_inspection":{"type":"noul","noul":1},`, 1))
+		case 2:
+			fmt.Fprintf(w, `{"status":"completed","output":[{"type":"function_call","call_id":"a","name":"read_file","arguments":%q,"status":"completed"}],%s}`,
+				`{"path":"helper.js","offset_bytes":null,"max_bytes":null}`, responseUsage)
+		case 3:
+			io.WriteString(w, responseBody(allowed))
+		case 5:
+			fmt.Fprintf(w, `{"error":{"message":"failed"},%s}`, responseUsage)
+		default:
+			t.Error("unexpected send")
+		}
+	}))
+	defer server.Close()
+	c := cascadeConfig(server.URL)
+	c.API.Provider, c.API.Model = config.GoogleDecisions, "gemini-decision-1"
+	c.Inspection = &i.limits
+	c.Inspection.HookBudgetMS = config.DefaultBudgetMS
+	plan := Plan{Result: Result{Stage: "review"}}
+	in := policy.Input{Cwd: i.cwd, WorkspacePaths: i.workspaces, ToolCall: policy.Call{Name: "run_command"}}
+	first := plan.Review(context.Background(), c, in)
+	if first.FailureClass != "" || first.PrimarySendCount != 1 || first.EscalationSendCount != 2 ||
+		first.PrimaryUsage != (Usage{Input: 208, CacheUnknown: true}) ||
+		first.EscalationUsage != (Usage{Input: 200, Cached: 20, Written: 10, Output: 40, Reasoning: 8}) {
+		t.Fatal(first)
+	}
+	retry := plan.Review(context.Background(), c, in)
+	retry.IncludePrior(first)
+	if retry.FailureClass != ReviewerInvalidResponse || retry.PrimarySendCount != 2 || retry.EscalationSendCount != 3 ||
+		retry.PrimaryUsage != (Usage{Input: 416, CacheUnknown: true}) ||
+		retry.EscalationUsage != (Usage{Input: 300, Cached: 30, Written: 15, Output: 60, Reasoning: 12}) ||
+		retry.Usage != (Usage{Input: 716, CacheUnknown: true, Cached: 30, Written: 15, Output: 60, Reasoning: 12}) {
+		t.Fatal(retry)
 	}
 }
 

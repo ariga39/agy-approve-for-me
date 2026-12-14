@@ -269,8 +269,21 @@ func TestReviewContextAndCache(t *testing.T) {
 		t.Fatal("child lost root history")
 	}
 	log, e := os.ReadFile(filepath.Join(f.home, config.Dir, "audit.jsonl"))
-	if e != nil || bytes.Contains(log, []byte(key)) || bytes.Count(log, []byte(`"cached_tokens":2048`)) != 9 || !bytes.Contains(log, []byte(`"input_tokens":2500`)) || !bytes.Contains(log, []byte(`"cache_write_tokens":200`)) || !bytes.Contains(log, []byte(`"cache_hit_rate":0.8192`)) || bytes.Contains(log, []byte("npm publish")) || bytes.Contains(log, []byte("Do not edit")) {
-		t.Errorf("audit: %s %v", log, e)
+	lines := bytes.Split(bytes.TrimSpace(log), []byte("\n"))
+	if e != nil || len(lines) != 9 || bytes.Contains(log, []byte(key)) || bytes.Contains(log, []byte("npm publish")) || bytes.Contains(log, []byte("Do not edit")) {
+		t.Fatalf("audit: %s %v", log, e)
+	}
+	for _, line := range lines {
+		var event map[string]any
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Fatal(err)
+		}
+		primary, _ := event["primary_usage"].(map[string]any)
+		for _, usage := range []map[string]any{event, primary} {
+			if usage["input_tokens"] != 2500.0 || usage["cached_tokens"] != 2048.0 || usage["cache_write_tokens"] != 200.0 || usage["cache_hit_rate"] != 0.8192 {
+				t.Fatalf("audit: %s", line)
+			}
+		}
 	}
 }
 

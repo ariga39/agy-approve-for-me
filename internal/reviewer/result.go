@@ -103,6 +103,7 @@ type Diagnostics struct {
 	EffectiveRoute            string       `json:"effective_route,omitempty"`
 	DecisionSource            string       `json:"decision_source,omitempty"`
 	PrimarySent               bool         `json:"primary_sent,omitempty"`
+	PrimarySendCount          int          `json:"primary_send_count,omitempty"`
 	EscalationSendCount       int          `json:"escalation_send_count,omitempty"`
 	PrimaryLatencyMS          int64        `json:"primary_latency_ms,omitempty"`
 	EscalationLatencyMS       int64        `json:"escalation_latency_ms,omitempty"`
@@ -123,7 +124,11 @@ func (r *Result) IncludePrior(prior Result) {
 	totals := prior.Accounting
 	totals.Add(r.Accounting)
 	r.Accounting = totals
+	prior.PrimaryUsage.add(r.PrimaryUsage)
+	prior.EscalationUsage.add(r.EscalationUsage)
+	r.PrimaryUsage, r.EscalationUsage = prior.PrimaryUsage, prior.EscalationUsage
 	r.PrimarySent = r.PrimarySent || prior.PrimarySent
+	r.PrimarySendCount += prior.PrimarySendCount
 	r.InspectionRounds += prior.InspectionRounds
 	r.InspectionCalls += prior.InspectionCalls
 	r.EscalationSendCount += prior.EscalationSendCount
@@ -152,6 +157,7 @@ type Result struct {
 	ValidScores     *Scores
 	EffectiveFloor  *float64
 	Accounting
+	PrimaryUsage, EscalationUsage Usage
 	Diagnostics
 	PolicyVersion, PromptVersion           string
 	RetainedTurnBucket, RetainedByteBucket string
