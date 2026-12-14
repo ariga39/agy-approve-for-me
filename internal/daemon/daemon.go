@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	version     = 1
+	version     = 2
 	maxHandlers = 32
 	maxFrame    = 1 << 20
 	startup     = 200 * time.Millisecond
@@ -53,6 +53,7 @@ type request struct {
 	Version int `json:"v"`
 	stamp
 	DeadlineMS int64           `json:"deadlineMs"`
+	ElapsedMS  int64           `json:"elapsedMs"`
 	Input      json.RawMessage `json:"input"`
 }
 
@@ -68,11 +69,13 @@ func readFrame(c conn, v any) bool {
 	if err != nil || reader.Buffered() != 0 {
 		return false
 	}
-	var valid func(string, string) bool
+	var check error
 	if _, ok := v.(*response); ok {
-		valid = func(k, _ string) bool { return k == "decision" || k == "reason" || k == "auditFailed" }
+		check = strictjson.CheckKeys(line, func(k, _ string) bool { return k == "decision" || k == "reason" || k == "auditFailed" })
+	} else {
+		check = strictjson.CheckProtocol(line, "input", "toolcall", "args")
 	}
-	if strictjson.CheckKeys(line, valid) != nil {
+	if check != nil {
 		return false
 	}
 	d := json.NewDecoder(bytes.NewReader(line))
@@ -80,15 +83,23 @@ func readFrame(c conn, v any) bool {
 	return d.Decode(v) == nil
 }
 
-func writeFrame(c conn, v any) bool {
+func encodeFrame(v any) []byte {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if enc.Encode(v) != nil || buf.Len() > maxFrame {
+	if enc.Encode(v) != nil || buf.Len() > maxFrame || !json.Valid(buf.Bytes()) {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+func writeFrame(c conn, v any) bool {
+	frame := encodeFrame(v)
+	if frame == nil {
 		return false
 	}
-	n, err := c.Write(buf.Bytes())
-	return err == nil && n == buf.Len()
+	n, err := c.Write(frame)
+	return err == nil && n == len(frame)
 }
 
 func failed() reviewer.Result {
@@ -111,9 +122,11 @@ func Call(start, end time.Time, home string, input io.Reader) reviewer.Result {
 }
 
 func call(start, end time.Time, home string, input io.Reader, spawn func(string) error) reviewer.Result {
-	raw, err := io.ReadAll(io.LimitReader(input, maxFrame+1))
-	var in policy.Input
-	if err != nil || len(raw) > maxFrame || strictjson.Check(raw) != nil || json.Unmarshal(raw, &in) != nil {
+	if home == "" {
+		return failed()
+	}
+	raw, in, err := hook.ReadInput(input)
+	if err != nil {
 		return reviewer.Result{}.Deny(reviewer.InvalidInput, "Invalid hook input.")
 	}
 	direct := func() reviewer.Result {
@@ -122,9 +135,12 @@ func call(start, end time.Time, home string, input io.Reader, spawn func(string)
 		}
 		return hook.Evaluate(start, end, home, in, config.Load)
 	}
+	if len(raw) > maxFrame {
+		return direct()
+	}
 	dir := filepath.Join(home, config.Dir)
 	info, err := evidence.Stat(dir, evidence.ConfigDir)
-	if home == "" || err != nil || time.Until(end) < time.Millisecond {
+	if err != nil || time.Until(end) < time.Millisecond {
 		return failed()
 	}
 	if directOnly(dir, info) {
@@ -147,7 +163,7 @@ func call(start, end time.Time, home string, input io.Reader, spawn func(string)
 		c, err := dial(home, until)
 		if err == nil {
 			defer c.Close()
-			return exchange(c, exe, end, raw)
+			return exchange(c, exe, start, end, raw, direct)
 		}
 		if !absent(err) && !busy(err) {
 			return failed()
@@ -165,10 +181,18 @@ func call(start, end time.Time, home string, input io.Reader, spawn func(string)
 	}
 }
 
-func exchange(c conn, exe stamp, end time.Time, raw json.RawMessage) reviewer.Result {
+func exchange(c conn, exe stamp, start, end time.Time, raw json.RawMessage, direct func() reviewer.Result) reviewer.Result {
 	// Once a byte may have been sent, a lost reply must never cause a second review.
-	ms := time.Until(end).Milliseconds()
-	if ms < 1 || c.SetDeadline(end) != nil || !writeFrame(c, request{version, exe, ms, raw}) {
+	now := time.Now()
+	ms := end.Sub(now).Milliseconds()
+	frame := encodeFrame(request{version, exe, ms, now.Sub(start).Milliseconds(), raw})
+	if frame == nil {
+		return direct()
+	}
+	if ms < 1 || c.SetDeadline(end) != nil {
+		return failed()
+	}
+	if n, err := c.Write(frame); err != nil || n != len(frame) {
 		return failed()
 	}
 	var reply response
@@ -177,6 +201,8 @@ func exchange(c conn, exe stamp, end time.Time, raw json.RawMessage) reviewer.Re
 	}
 	r := reviewer.Result{AuditFailed: *reply.AuditFailed}
 	switch {
+	case reply.Decision == "stale" && *reply.Reason == "" && !*reply.AuditFailed:
+		return direct()
 	case reply.Decision == "allow" && *reply.Reason == "":
 		return r
 	case reply.Decision == "deny" && *reply.Reason != "":
@@ -269,31 +295,31 @@ func handle(c conn, home string, exe stamp, path string, stop func() error) {
 	if c.SetDeadline(accepted.Add(hook.Budget)) != nil || !readFrame(c, &req) {
 		return
 	}
-	if req.Version > version {
-		stop()
-		return
-	}
-	if req.Version != version || req.Size <= 0 || req.DeadlineMS < 1 || req.DeadlineMS > config.MaxBudgetMS {
+	if req.Size <= 0 || req.DeadlineMS < 1 || req.DeadlineMS > config.MaxBudgetMS || req.ElapsedMS < 0 || req.ElapsedMS > config.MaxBudgetMS {
 		return
 	}
 	current, err := executable(path)
-	if err != nil || current != exe || req.stamp != exe {
-		stop()
+	if req.Version != version || err != nil || current != exe || req.stamp != exe {
+		if req.Version >= version {
+			stop()
+		}
+		// Only this pre-review reply permits a client to evaluate locally.
+		writeFrame(c, response{"stale", new(string), new(bool)})
 		return
 	}
 	end := accepted.Add(time.Duration(req.DeadlineMS) * time.Millisecond)
 	var in policy.Input
-	if json.Unmarshal(req.Input, &in) != nil || in.HookEventName != "PreToolUse" || time.Until(end) < time.Millisecond || c.SetDeadline(end) != nil {
+	if json.Unmarshal(req.Input, &in) != nil || time.Until(end) < time.Millisecond || c.SetDeadline(end) != nil {
 		return
 	}
 	// Charge stdin and startup against both the outer and provider budgets.
 	ctx, cancel := watchClient(c, end)
 	defer cancel()
 	cfg, err := config.Load(home)
-	if err != nil || req.DeadlineMS > cfg.ReviewerCapMS() {
+	if err != nil {
 		return
 	}
-	start := end.Add(-time.Duration(cfg.ReviewerCapMS()) * time.Millisecond)
+	start := accepted.Add(-time.Duration(req.ElapsedMS) * time.Millisecond)
 	r := (hook.Options{}).EvaluateLoaded(ctx, start, end, home, in, cfg, config.Load)
 	if ctx.Err() == nil && time.Now().Before(end) {
 		writeFrame(c, response{r.Decision(), &r.Reason, &r.AuditFailed})

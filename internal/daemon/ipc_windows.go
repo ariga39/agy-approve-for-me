@@ -36,6 +36,9 @@ func pipeName(home string) *uint16 {
 }
 
 func dial(home string, _ time.Time) (conn, error) {
+	if home == "" {
+		return nil, os.ErrPermission
+	}
 	h, err := windows.CreateFile(pipeName(home), windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
 		windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_ANONYMOUS, 0)
 	if err != nil {
@@ -56,7 +59,10 @@ type listener struct {
 }
 
 func listen(home string) (*listener, error) {
-	if _, err := evidence.Stat(filepath.Join(home, config.Dir), evidence.ConfigDir); err != nil || home == "" {
+	if home == "" {
+		return nil, os.ErrPermission
+	}
+	if _, err := evidence.Stat(filepath.Join(home, config.Dir), evidence.ConfigDir); err != nil {
 		return nil, os.ErrPermission
 	}
 	sa, err := evidence.PipeAttributes()
@@ -131,9 +137,21 @@ type pipe struct {
 	deadline time.Time
 }
 
-func (p *pipe) SetDeadline(end time.Time) error { p.deadline = end; return nil }
-func (p *pipe) Read(b []byte) (int, error)      { return p.operation(b, windows.ReadFile) }
-func (p *pipe) Write(b []byte) (int, error)     { return p.operation(b, windows.WriteFile) }
+func (p *pipe) SetDeadline(end time.Time) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deadline = end
+	return nil
+}
+func (p *pipe) Read(b []byte) (int, error)  { return p.operation(b, windows.ReadFile) }
+func (p *pipe) Write(b []byte) (int, error) { return p.operation(b, windows.WriteFile) }
+
+func waitMillis(left time.Duration) uint32 {
+	if left <= 0 {
+		return 0
+	}
+	return uint32(max(1, left.Milliseconds()))
+}
 
 type transfer func(windows.Handle, []byte, *uint32, *windows.Overlapped) error
 
@@ -152,6 +170,11 @@ func (p *pipe) operation(b []byte, fn transfer) (int, error) {
 		p.mu.Unlock()
 		return 0, os.ErrClosed
 	}
+	deadline := p.deadline
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		p.mu.Unlock()
+		return 0, os.ErrDeadlineExceeded
+	}
 	p.pending.Add(1)
 	defer p.pending.Done()
 	if fn == nil {
@@ -162,8 +185,8 @@ func (p *pipe) operation(b []byte, fn transfer) (int, error) {
 	p.mu.Unlock()
 	if err == windows.ERROR_IO_PENDING {
 		timeout := uint32(windows.INFINITE)
-		if !p.deadline.IsZero() {
-			timeout = uint32(max(0, time.Until(p.deadline).Milliseconds()))
+		if !deadline.IsZero() {
+			timeout = waitMillis(time.Until(deadline))
 		}
 		state, waitErr := windows.WaitForSingleObject(event, timeout)
 		if waitErr != nil || state != windows.WAIT_OBJECT_0 {

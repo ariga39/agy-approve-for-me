@@ -725,3 +725,23 @@ func TestDenialFileEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestCancelledSequence(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var r report
+	group := []point{{sample: proposal(command("go test ./...", false), "Run tests.")}}
+	if err := r.sequence(ctx, group, 1, mockAPI("http://127.0.0.1")); err != nil || r.Stop != "cancelled" || len(r.Rows) != 0 {
+		t.Fatal(err, r.Stop, r.Rows)
+	}
+}
+
+func TestExactSpendCap(t *testing.T) {
+	for _, expected := range []int{1, 2} {
+		r := report{Options: options{MaxUSD: 1}, Expected: expected, Spent: 1, Rows: []observation{{AuditMatched: true}}}
+		r.account(r.Rows[0])
+		if (r.Stop == "") != (expected == 1) {
+			t.Fatal(expected, r.Stop)
+		}
+	}
+}

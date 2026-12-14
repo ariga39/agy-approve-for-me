@@ -3,6 +3,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -21,7 +22,7 @@ func absent(err error) bool {
 	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
 }
 func busy(err error) bool {
-	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, os.ErrDeadlineExceeded)
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.EAGAIN) || errors.Is(err, os.ErrDeadlineExceeded)
 }
 func directOnly(dir string, info os.FileInfo) bool {
 	return info.Mode().Perm() == 0500 || len(filepath.Join(dir, "daemon.sock")) >= len(unix.RawSockaddrUnix{}.Path)
@@ -32,25 +33,26 @@ func socket(path string) (os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 || !evidence.Trusted(info) {
+	if info.Mode()&os.ModeSocket == 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
 		return nil, os.ErrPermission
 	}
 	return info, nil
 }
 
 func dial(home string, until time.Time) (conn, error) {
+	if home == "" {
+		return nil, os.ErrPermission
+	}
 	dir := filepath.Join(home, config.Dir)
 	info, err := evidence.Stat(dir, evidence.ConfigDir)
 	if err != nil || info.Mode().Perm() != 0700 {
 		return nil, os.ErrPermission
 	}
 	path := filepath.Join(dir, "daemon.sock")
-	// bind precedes chmod. A concurrent starter can briefly see the
-	// initial mode. Never connect until the private mode is verified.
-	_, err = socket(path)
-	if errors.Is(err, os.ErrPermission) && time.Until(until) > 10*time.Millisecond {
-		time.Sleep(10 * time.Millisecond)
-		_, err = socket(path)
+	info, err = socket(path)
+	// A crash before chmod leaves a socket that only the locked listener may replace.
+	if err == nil && info.Mode().Perm() != 0600 {
+		return nil, syscall.ECONNREFUSED
 	}
 	if err != nil {
 		return nil, err
@@ -68,6 +70,9 @@ type listener struct {
 }
 
 func listen(home string) (*listener, error) {
+	if home == "" {
+		return nil, os.ErrPermission
+	}
 	dir, info, err := evidence.Open(filepath.Join(home, config.Dir), evidence.ConfigDir)
 	if err != nil {
 		return nil, err
@@ -79,7 +84,7 @@ func listen(home string) (*listener, error) {
 			l.Close()
 		}
 	}()
-	if home == "" || info.Mode().Perm() != 0700 {
+	if info.Mode().Perm() != 0700 {
 		return nil, os.ErrPermission
 	}
 	// Hold the directory lock across stale socket cleanup, bind and unlink.
@@ -124,7 +129,7 @@ func (l *listener) Close() error {
 	l.once.Do(func() {
 		if l.ln != nil {
 			l.ln.Close()
-			if now, err := os.Lstat(l.path); err == nil && os.SameFile(now, l.info) {
+			if now, err := os.Lstat(l.path); err == nil && l.info != nil && os.SameFile(now, l.info) {
 				os.Remove(l.path)
 			}
 		}

@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"os"
 	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/audit"
 	"github.com/ariga39/agy-approve-for-me/internal/config"
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
+	"github.com/ariga39/agy-approve-for-me/internal/strictjson"
 )
 
 const Budget = config.DefaultBudgetMS * time.Millisecond
@@ -47,10 +47,21 @@ func Run(start time.Time, limit time.Duration, input io.Reader, load Loader, hom
 	})
 }
 
-func EvaluateInput(start, deadline time.Time, input io.Reader, load Loader, home func() string) reviewer.Result {
+func ReadInput(input io.Reader) ([]byte, policy.Input, error) {
+	raw, err := io.ReadAll(input)
 	var in policy.Input
-	dec := json.NewDecoder(input)
-	if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF {
+	if err == nil {
+		err = strictjson.CheckProtocol(raw, "toolcall", "args")
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, &in)
+	}
+	return raw, in, err
+}
+
+func EvaluateInput(start, deadline time.Time, input io.Reader, load Loader, home func() string) reviewer.Result {
+	_, in, err := ReadInput(input)
+	if err != nil {
 		return deny(reviewer.InvalidInput, "Invalid hook input.")
 	}
 	return Evaluate(start, deadline, home(), in, load)
@@ -97,23 +108,36 @@ func runUntil(initial time.Time, updated <-chan time.Time, work func(time.Time) 
 		}()
 		d = work(initial)
 	}()
+	// Either completion or timer expiry can race a queued config update.
+	refresh := func() {
+		select {
+		case deadline = <-updated:
+		default:
+		}
+	}
 	d := deny(reviewer.OuterDeadline, "Approval deadline exceeded.")
-wait:
 	for {
 		select {
 		case deadline = <-updated:
 			timer.Reset(time.Until(deadline))
 		case result := <-done:
+			refresh()
 			if time.Now().Before(deadline) {
-				d = result
+				return result
 			}
-			break wait
+			return d
 		case <-timer.C:
-			break wait
+			refresh()
+			if !time.Now().Before(deadline) {
+				return d
+			}
+			timer.Reset(time.Until(deadline))
 		}
 	}
-	json.NewEncoder(os.Stdout).Encode(Decision{d.Decision(), d.Reason})
-	return d
+}
+
+func WriteDecision(out io.Writer, d reviewer.Result) error {
+	return json.NewEncoder(out).Encode(Decision{d.Decision(), d.Reason})
 }
 
 func Evaluate(start, deadline time.Time, home string, in policy.Input, load Loader) reviewer.Result {
@@ -135,6 +159,14 @@ func (o Options) EvaluateContext(parent context.Context, start, deadline time.Ti
 	return o.EvaluateLoaded(parent, start, deadline, home, in, c, load)
 }
 
+func reviewDeadline(end, deadline time.Time, attempt int) time.Time {
+	// Leave time for the final audit and denial before the outer timer.
+	if attempt > 0 || end.Equal(deadline) {
+		return end.Add(-auditReserve)
+	}
+	return end
+}
+
 // EvaluateLoaded uses the same initial config that determined the IPC deadline.
 func (o Options) EvaluateLoaded(parent context.Context, start, deadline time.Time, home string, in policy.Input, c config.Config, load Loader) reviewer.Result {
 	// A refreshed configuration may shorten the budget but cannot restart it.
@@ -149,11 +181,7 @@ func (o Options) EvaluateLoaded(parent context.Context, start, deadline time.Tim
 	var prior reviewer.Result
 	var r reviewer.Result
 	for attempt := 0; ; attempt++ {
-		end := ioDeadline
-		if attempt > 0 || c.Inspect() && end.Equal(deadline) {
-			// Leave time for the final audit and denial before the outer timer.
-			end = end.Add(-auditReserve)
-		}
+		end := reviewDeadline(ioDeadline, deadline, attempt)
 		ctx, cancel := context.WithDeadline(parent, end)
 		r = plan.Review(ctx, c, in)
 		cancel()

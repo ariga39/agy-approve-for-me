@@ -171,6 +171,8 @@ func TestNoReplayOnBrokenReply(t *testing.T) {
 	for _, reply := range []string{
 		"",
 		`{"decision":"allow"}` + "\n",
+		`{"decision":"stale","reason":"reviewed","auditFailed":false}` + "\n",
+		`{"decision":"stale","reason":"","auditFailed":true}` + "\n",
 		`{"decision":"allow","reason":"","auditFailed":false}`,
 		`{"decision":"deny","decision":"allow","reason":"","auditFailed":false}` + "\n",
 		`{"decision":"allow","reason":null,"auditFailed":false}` + "\n",
@@ -240,7 +242,7 @@ func TestUpgradeDrainsAndRestarts(t *testing.T) {
 	for _, upgrade := range []string{"version", "stamp", "size", "rollback"} {
 		done := startServer(home, path, 3*time.Second)
 		flight := connect(t, home)
-		req := request{version, exe, 11000, json.RawMessage(input)}
+		req := request{version, exe, 11000, 0, json.RawMessage(input)}
 		raw, err := json.Marshal(req)
 		must(t, err)
 		_, err = flight.Write(raw)
@@ -258,8 +260,9 @@ func TestUpgradeDrainsAndRestarts(t *testing.T) {
 		if !writeFrame(next, req) {
 			t.Fatal("upgrade write")
 		}
-		if readFrame(next, new(response)) {
-			t.Fatal("old daemon evaluated new request")
+		var stale response
+		if !readFrame(next, &stale) || stale.Decision != "stale" {
+			t.Fatal("missing stale response")
 		}
 		next.Close()
 		_, err = flight.Write([]byte("\n"))
@@ -293,7 +296,7 @@ func TestMalformedRequests(t *testing.T) {
 	exe, err := executable(path)
 	must(t, err)
 	done := startServer(home, path, 400*time.Millisecond)
-	req := request{version, exe, 0, json.RawMessage(input)}
+	req := request{version, exe, 0, 0, json.RawMessage(input)}
 	raw, err := json.Marshal(req)
 	must(t, err)
 	for _, bad := range []string{string(raw), "{", `{"v":1,"v":1}`, strings.Repeat(" ", maxFrame) + string(raw)} {
@@ -392,4 +395,93 @@ func TestHandlerLimit(t *testing.T) {
 		t.Fatal("excess client was not rejected", err)
 	}
 	wait(t, done)
+}
+
+func TestEmptyHome(t *testing.T) {
+	home, input := fixture(t)
+	t.Chdir(home)
+	start := time.Now()
+	if r := call(start, start.Add(hook.Budget), "", strings.NewReader(input), nil); r.Decision() != "deny" {
+		t.Fatal(r)
+	}
+	if l, err := listen(""); l != nil || err != os.ErrPermission {
+		t.Fatal(l, err)
+	}
+	if c, err := dial("", start.Add(hook.Budget)); c != nil || err != os.ErrPermission {
+		t.Fatal(c, err)
+	}
+}
+
+func TestInputParity(t *testing.T) {
+	home, input := fixture(t)
+	path, err := os.Executable()
+	must(t, err)
+	done := startServer(home, path, time.Second)
+	connect(t, home).Close()
+	invoke := func(raw string, limit time.Duration) reviewer.Result {
+		start := time.Now().Add(-300 * time.Millisecond)
+		return call(start, start.Add(limit), home, strings.NewReader(raw), func(string) error { t.Fatal("unexpected spawn"); return nil })
+	}
+	for _, raw := range []string{strings.Replace(input, `"name"`, `"name":"x","name"`, 1), strings.Replace(input, `"cwd"`, `"CWD":"x","cwd"`, 1), strings.Replace(input, "update_steps", "\xff", 1)} {
+		if r := invoke(raw, hook.Budget); r.FailureClass != reviewer.InvalidInput {
+			t.Fatal(r)
+		}
+	}
+	raw := strings.Replace(input, "{}", `{"Name":"A","name":"B","headers":{"Accept":"a","accept":"b"}}`, 1)
+	for _, limit := range []time.Duration{30 * time.Second, 3 * time.Second} {
+		if r := invoke(raw, limit); r.Decision() != "allow" {
+			t.Fatal(r)
+		}
+	}
+	if r := invoke(strings.Replace(input, "PreToolUse", "Other", 1), hook.Budget); r.Decision() != "deny" || r.FailureClass == reviewer.ReviewerTransport {
+		t.Fatal(r)
+	}
+	wait(t, done)
+	data, err := os.ReadFile(filepath.Join(home, config.Dir, "audit.jsonl"))
+	must(t, err)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 3 {
+		t.Fatal("expected one audit for each valid input", len(lines))
+	}
+	for _, line := range lines {
+		var row struct {
+			Latency int64 `json:"latency_ms"`
+		}
+		must(t, json.Unmarshal([]byte(line), &row))
+		if row.Latency < 300 || row.Latency >= 3000 {
+			t.Fatal("fabricated elapsed time", row)
+		}
+	}
+}
+
+func TestOversizeBeforeWrite(t *testing.T) {
+	home, input := fixture(t)
+	l, err := listen(home)
+	must(t, err)
+	defer l.Close()
+	template := strings.Replace(input, "{}", `{"text":""}`, 1)
+	for _, size := range []int{maxFrame + 1, maxFrame - 1} {
+		raw := strings.Replace(template, `""`, `"`+strings.Repeat("a", size-len(template))+`"`, 1)
+		start := time.Now()
+		r := call(start, start.Add(hook.Budget), home, strings.NewReader(raw), nil)
+		if r.Decision() != "allow" {
+			t.Fatal(size, r)
+		}
+	}
+}
+
+func TestStaleFallbackOnce(t *testing.T) {
+	home, input := fixture(t)
+	path := filepath.Join(home, "old")
+	must(t, os.WriteFile(path, []byte("old"), 0600))
+	done := startServer(home, path, 3*time.Second)
+	connect(t, home).Close()
+	start := time.Now()
+	r := call(start, start.Add(hook.Budget), home, strings.NewReader(input), nil)
+	wait(t, done)
+	data, err := os.ReadFile(filepath.Join(home, config.Dir, "audit.jsonl"))
+	must(t, err)
+	if r.Decision() != "allow" || strings.Count(string(data), "\n") != 1 {
+		t.Fatal(r)
+	}
 }

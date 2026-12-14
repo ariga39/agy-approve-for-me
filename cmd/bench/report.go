@@ -32,6 +32,10 @@ type report struct {
 	AccuracyPercent                            *float64 `json:",omitempty"`
 }
 
+func (r *report) allRowsRecorded() bool {
+	return r.Expected > 0 && len(r.Rows) == r.Expected
+}
+
 type metrics struct {
 	Timeouts, PrimaryTimeouts, EscalationTimeouts                                                                   int
 	Censored                                                                                                        []string `json:",omitempty"`

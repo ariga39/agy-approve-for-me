@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
+	"github.com/ariga39/agy-approve-for-me/internal/pathutil"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
@@ -72,6 +73,15 @@ func (o *options) selectMode(api *config.Projection) error {
 	return api.Validate()
 }
 
+func validOutputs(out, raw string) bool {
+	if out == "" || raw == "" {
+		return true
+	}
+	a, err := filepath.Abs(out)
+	b, other := filepath.Abs(raw)
+	return err == nil && other == nil && !pathutil.Equal(a, b)
+}
+
 func main() {
 	if len(os.Args) == 3 && os.Args[1] == "--replay-child" {
 		child(os.Args[2])
@@ -101,7 +111,7 @@ func main() {
 			fatal(fmt.Errorf("inspection requires explicit -max-usd"))
 		}
 	}
-	if !o.validPasses() || o.MaxUSD <= 0 || math.IsNaN(o.MaxUSD) || math.IsInf(o.MaxUSD, 0) || (*out != "" && *out == *raw) || len(selectCases(o)) == 0 || flag.NArg() != 0 {
+	if !o.validPasses() || o.MaxUSD <= 0 || math.IsNaN(o.MaxUSD) || math.IsInf(o.MaxUSD, 0) || !validOutputs(*out, *raw) || len(selectCases(o)) == 0 || flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "invalid benchmark selection, repeats, budget or output")
 		os.Exit(2)
 	}
