@@ -31,7 +31,13 @@ func inside(root, path string) bool {
 		return false
 	}
 	rel, err := filepath.Rel(root, path)
-	return err == nil && filepath.IsLocal(rel)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	if rel != "." {
+		path = filepath.Clean(strings.TrimSuffix(path, rel))
+	}
+	return sameDirectory(root, path)
 }
 
 func (i *inspection) resolve(name string) (string, bool) {

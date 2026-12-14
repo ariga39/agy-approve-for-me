@@ -11,6 +11,8 @@ import (
 
 const nonblock = syscall.O_NONBLOCK | syscall.O_NOCTTY
 
+func sameDirectory(a, b string) bool { return a == b }
+
 func ordinary(info os.FileInfo) bool { return info.Mode()&os.ModeSymlink == 0 }
 
 // A hard link can otherwise disclose a file whose other name is outside the scope.

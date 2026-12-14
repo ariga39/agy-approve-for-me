@@ -31,40 +31,49 @@ func inspectFixture(t *testing.T) *inspection {
 
 func TestInspectionResolvePathCase(t *testing.T) {
 	windows := runtime.GOOS == "windows"
-	volume, requestVolume := "", ""
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"Dev/Repo", "Scratch"} {
+		if err := os.MkdirAll(filepath.Join(base, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requestBase := base
 	if windows {
-		volume, requestVolume = "C:", "c:"
+		requestBase = strings.ToLower(base)
 	}
 	i := inspection{
-		limits:     config.Inspection{AllowedRoots: []string{volume + "/Dev"}},
-		workspaces: []string{volume + "/Dev/Repo"},
-		cwd:        requestVolume + "/DEV/repo",
-		scratch:    volume + "/Scratch",
+		limits:     config.Inspection{AllowedRoots: []string{base + "/Dev"}},
+		workspaces: []string{base + "/Dev/Repo"},
+		cwd:        requestBase + "/DEV/repo",
+		scratch:    base + "/Scratch",
 	}
 	for _, tc := range []struct {
 		name string
 		want bool
 	}{
-		{volume + "/Dev/Repo/file", true},
-		{volume + "/Dev/repo/file", windows},
-		{requestVolume + "/dev/REPO", windows},
-		{requestVolume + "/dev/REPO/File", windows},
+		{base + "/Dev/Repo/file", true},
+		{base + "/Dev/repo/file", windows},
+		{requestBase + "/dev/REPO", windows},
+		{requestBase + "/dev/REPO/File", windows},
 		{"File", windows},
-		{requestVolume + "/scratch", windows},
-		{requestVolume + "/scratch/File", windows},
-		{volume + "/Dev/Repo2/file", false},
-		{volume + "/Scratch2/file", false},
+		{requestBase + "/scratch", windows},
+		{requestBase + "/scratch/File", windows},
+		{base + "/Dev/Repo2/file", false},
+		{base + "/Scratch2/file", false},
 	} {
 		if _, ok := i.resolve(tc.name); ok != tc.want {
 			t.Errorf("resolve(%q) allowed = %v, want %v", tc.name, ok, tc.want)
 		}
 	}
 
-	i.workspaces = []string{volume + "/"}
-	if _, ok := i.resolve(volume + "/dev/file"); ok != windows {
+	i.workspaces = []string{base}
+	if _, ok := i.resolve(base + "/dev/file"); ok != windows {
 		t.Errorf("case-mismatched allowed root accepted = %v, want %v", ok, windows)
 	}
-	if _, ok := i.resolve(volume + "/Dev2/file"); ok {
+	if _, ok := i.resolve(base + "/Dev2/file"); ok {
 		t.Error("accepted sibling of allowed root")
 	}
 }
