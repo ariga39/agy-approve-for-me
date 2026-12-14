@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/ariga39/agy-approve-for-me/internal/config"
@@ -63,6 +64,9 @@ func validDiagnostics(r reviewer.Result, decision string) bool {
 		(r.ValidScores == nil || reviewer.ValidCategory(r.ValidScores.Category))
 }
 
+// Serialize the tail check and append across concurrent daemon calls.
+var appendMu sync.Mutex
+
 // Never record arguments, response text or reasons.
 func Append(path string, start time.Time, r reviewer.Result) error {
 	decision := r.Decision()
@@ -76,7 +80,7 @@ func Append(path string, start time.Time, r reviewer.Result) error {
 	if r.EscalationSent {
 		escalation = usageMetrics(r.EscalationUsage)
 	}
-	if r.Stage == "review" || r.Usage != (reviewer.Usage{}) || r.EscalationSent {
+	if r.Stage == "review" || r.Usage != (reviewer.Usage{}) || r.PrimarySent || r.EscalationSent {
 		m = usageMetrics(r.Usage)
 	}
 	// Do not validate a lexical parent and then let a symlink followed
@@ -87,11 +91,24 @@ func Append(path string, start time.Time, r reviewer.Result) error {
 	if err := ensureParent(filepath.Dir(path)); err != nil {
 		return err
 	}
-	f, _, e := evidence.Open(path, evidence.Audit)
+	appendMu.Lock()
+	defer appendMu.Unlock()
+	f, info, e := evidence.Open(path, evidence.Audit)
 	if e != nil {
 		return e
 	}
 	defer f.Close()
+	if info.Size() > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+			return err
+		}
+		if last[0] != '\n' {
+			if _, err := f.WriteString("\n"); err != nil {
+				return err
+			}
+		}
+	}
 	now := time.Now()
 	return json.NewEncoder(f).Encode(struct {
 		Time     time.Time              `json:"time"`

@@ -213,7 +213,7 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]LogEvidence) 
 		}
 	}
 	rootID := s.ConversationID
-	child := s.RootConversationID != "" && !pathutil.Equal(s.RootConversationID, s.ConversationID)
+	child := s.RootConversationID != "" && !strings.EqualFold(s.RootConversationID, s.ConversationID)
 	if child {
 		rootID = s.RootConversationID
 	}
@@ -232,174 +232,84 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]LogEvidence) 
 	return turns, nil
 }
 
-var relayOpen = regexp.MustCompile(`^<hc(?:\s+[A-Za-z_][A-Za-z0-9_.:-]*="[^"<>]*")*>`)
-var relayMarker = regexp.MustCompile(`</?hc`)
-var ambiguousEnvelope = regexp.MustCompile(`(?m)(?:^[^\S\n]*<|</)(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b`)
-
-var envelopeMarker = regexp.MustCompile(`</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b`)
-var trailerOpen = regexp.MustCompile(`^<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)
-
-func requestText(body string) (string, error) {
+func requestText(body string) string {
 	body = strings.TrimSpace(body)
-	if rest, wrapped := strings.CutPrefix(body, "<USER_REQUEST>"); wrapped {
-		request, tail, ok := strings.Cut(rest, "</USER_REQUEST>")
-		if !ok {
-			return "", ErrInvalid
-		}
-		seen := map[string]bool{}
-		for tail = strings.TrimSpace(tail); tail != ""; tail = strings.TrimSpace(tail) {
-			tag := trailerOpen.FindStringSubmatch(tail)
-			if tag == nil || seen[tag[1]] {
-				return "", ErrInvalid
-			}
-			seen[tag[1]] = true
-			content, rest, ok := strings.Cut(tail[len(tag[0]):], "</"+tag[1]+">")
-			if !ok || envelopeMarker.MatchString(content) {
-				return "", ErrInvalid
-			}
-			tail = rest
-		}
-		body = strings.TrimSpace(request)
-	}
-	return body, nil
-}
-
-var mentionPairs = map[rune]rune{
-	'`': '`', '\'': '\'', '"': '"', '(': ')', '[': ']', '{': '}',
-	'（': '）', '「': '」', '『': '』', '《': '》', '【': '】', '“': '”', '‘': '’',
-}
-
-// A bare mention is prose only when the whole turn is free of relay
-// attributes and closing tags. Never mix the literal and relay grammars.
-func bareMentions(body string) bool {
-	for {
-		loc := relayMarker.FindStringIndex(body)
-		if loc == nil {
-			return true
-		}
-		prefix := body[:loc[0]]
-		if strings.TrimSpace(prefix[strings.LastIndexByte(prefix, '\n')+1:]) == "" {
-			return false
-		}
-		rest, ok := strings.CutPrefix(body[loc[0]:], "<hc>")
-		if !ok {
-			return false
-		}
-		if rest == "" {
-			return true
-		}
-		before, _ := utf8.DecodeLastRuneInString(prefix)
-		after, size := utf8.DecodeRuneInString(rest)
-		if close, paired := mentionPairs[before]; !paired || close != after {
-			return strings.ContainsRune(".!?。！？", after) && strings.TrimSpace(rest[size:]) == ""
-		}
-		body = rest
-	}
-}
-
-func cutRelay(body string) (string, bool) {
-	open := relayOpen.FindString(body)
-	inner, rest, closed := strings.Cut(body[len(open):], "</hc>")
-	return rest, open != "" && closed && !relayMarker.MatchString(inner)
-}
-
-// Consume one uninterrupted relay block. After human text resumes, even
-// a balanced second span could be a peer's forged close and reopen.
-func stripRelays(body string) (string, error) {
-	if ambiguousEnvelope.MatchString(body) {
-		return "", ErrInvalid
-	}
-	loc := relayMarker.FindStringIndex(body)
-	if loc == nil || !strings.Contains(body, "</hc") && bareMentions(body) {
-		return body, nil
-	}
-
-	prefix, tail := body[:loc[0]], body[loc[0]:]
-	leading := prefix == ""
-	if !leading && strings.TrimSpace(prefix[strings.LastIndexByte(prefix, '\n')+1:]) != "" {
-		// Native notifications can attach directly to the end of prose.
-		// Only accept a single attributed span ending the entire turn.
-		last, _ := utf8.DecodeLastRuneInString(prefix)
-		if unicode.IsSpace(last) || !strings.HasPrefix(tail, `<hc from="`) || !strings.HasSuffix(tail, "</hc>") || strings.Contains(tail, "\n") {
-			return "", ErrInvalid
-		}
-	}
-	for {
-		rest, ok := cutRelay(tail)
-		if !ok {
-			return "", ErrInvalid
-		}
-		if !leading {
-			line, _, _ := strings.Cut(rest, "\n")
-			if strings.TrimSpace(line) != "" {
-				return "", ErrInvalid
-			}
-		}
-		tail = strings.TrimSpace(rest)
-		if !strings.HasPrefix(tail, "<hc") {
-			break
-		}
-	}
-	if relayMarker.MatchString(tail) || ambiguousEnvelope.MatchString(tail) {
-		return "", ErrInvalid
-	}
-	return strings.TrimSpace(strings.TrimSpace(prefix) + "\n" + tail), nil
-}
-
-var assistantRelayLine = regexp.MustCompile(`(?m)^[^\S\n]*</?hc\b`)
-var assistantRelayOpen = regexp.MustCompile(`<hc\b`)
-
-// Assistant text has no authority. Keep envelope examples and inline mentions
-// literal when no peer block is present, strip one uninterrupted peer block,
-// and discard ambiguous turns that still contain relay markers after stripping.
-func stripAssistantRelays(body string) string {
-	body = strings.TrimSpace(body)
-	if !strings.Contains(body, "hc") {
+	rest, wrapped := strings.CutPrefix(body, "<USER_REQUEST>")
+	if !wrapped {
 		return body
 	}
-	if loc := assistantRelayLine.FindStringIndex(body); loc != nil {
-		prefix := body[:loc[0]]
-		tail := strings.TrimLeftFunc(body[loc[0]:], unicode.IsSpace)
-		leading := strings.TrimSpace(prefix) == ""
-		for {
-			rest, ok := cutRelay(tail)
-			if !ok {
-				return ""
-			}
-			if !leading {
-				line, _, _ := strings.Cut(rest, "\n")
-				if strings.TrimSpace(line) != "" {
-					return ""
-				}
-			}
-			tail = strings.TrimLeftFunc(rest, unicode.IsSpace)
-			if !strings.HasPrefix(tail, "<hc") {
-				break
-			}
+	// Peel host trailers from the end so quoted closing tags stay in the request.
+	for {
+		if request, ok := strings.CutSuffix(rest, "</USER_REQUEST>"); ok {
+			return request
 		}
-		if relayMarker.MatchString(prefix) || relayMarker.MatchString(tail) {
-			return ""
+		var tag string
+		switch {
+		case strings.HasSuffix(rest, "</ADDITIONAL_METADATA>"):
+			tag = "<ADDITIONAL_METADATA>"
+		case strings.HasSuffix(rest, "</USER_SETTINGS_CHANGE>"):
+			tag = "<USER_SETTINGS_CHANGE>"
+		default:
+			return body
 		}
-		return strings.TrimSpace(strings.TrimSpace(prefix) + "\n" + tail)
-	}
-	// Native notifications may also attach directly to the end of prose.
-	if i := strings.LastIndex(body, `<hc from="`); i > 0 && strings.HasSuffix(body, "</hc>") {
-		before, _ := utf8.DecodeLastRuneInString(body[:i])
-		rest, ok := cutRelay(body[i:])
-		if ok && rest == "" {
-			if unicode.IsSpace(before) || relayMarker.MatchString(body[:i]) || strings.Contains(body[i:], "\n") {
-				return ""
-			}
-			return strings.TrimSpace(body[:i])
+		i := strings.LastIndex(rest, tag)
+		if i < 0 {
+			return body
 		}
+		rest = strings.TrimRightFunc(rest[:i], unicode.IsSpace)
 	}
-	if len(assistantRelayOpen.FindAllStringIndex(body, 2)) >= 2 {
-		return ""
-	}
-	return body
 }
 
-func contentText(raw json.RawMessage, assistant bool) (string, error) {
+var relayTag = regexp.MustCompile(`<hc(?:\s+[^<>]*)?>|</hc>`)
+
+// A bare <hc> can be prose only when the turn contains no relay span.
+func stripRelays(body string, assistant bool) (string, error) {
+	// Scan backwards so nested relays and adjacent notifications form one span.
+	tags := relayTag.FindAllStringIndex(body, -1)
+	depth, start, end := 0, 0, 0
+	for _, tag := range slices.Backward(tags) {
+		if body[tag[0]+1] == '/' {
+			if depth == 0 {
+				// A peer can close and reopen its envelope around arbitrary text.
+				if end == 0 {
+					end = tag[1]
+				} else if strings.TrimSpace(body[tag[1]:start]) != "" {
+					return "", ErrInvalid
+				}
+			}
+			depth++
+			continue
+		}
+		if depth == 0 {
+			if end != 0 || (!assistant && body[tag[0]:tag[1]] != "<hc>") {
+				return "", ErrInvalid
+			}
+			continue
+		}
+		depth--
+		if depth == 0 {
+			start = tag[0]
+		}
+	}
+	if end == 0 || depth == len(tags) {
+		return strings.TrimSpace(body), nil
+	}
+	if depth != 0 || end != tags[len(tags)-1][1] {
+		return "", ErrInvalid
+	}
+	prefix := strings.TrimRightFunc(body[:start], unicode.IsSpace)
+	tail := strings.TrimLeftFunc(body[end:], unicode.IsSpace)
+	left, right := body[len(prefix):start], body[end:len(body)-len(tail)]
+	sep := ""
+	if strings.Contains(left, "\n") || strings.Contains(right, "\n") {
+		sep = "\n"
+	} else if left != "" || right != "" {
+		sep = " "
+	}
+	return strings.TrimSpace(prefix + sep + tail), nil
+}
+
+func contentText(raw json.RawMessage) (string, error) {
 	var text string
 	if len(raw) > 0 && raw[0] == '"' && json.Unmarshal(raw, &text) == nil {
 		return text, nil
@@ -407,18 +317,15 @@ func contentText(raw json.RawMessage, assistant bool) (string, error) {
 	var parts []struct {
 		Type    string
 		Text    *string
-		Thought json.RawMessage
+		Thought bool
 	}
 	if json.Unmarshal(raw, &parts) != nil || len(parts) == 0 {
 		return "", ErrInvalid
 	}
 	var b strings.Builder
 	for _, part := range parts {
-		if assistant && (part.Type != "text" || len(part.Thought) != 0 && string(part.Thought) != "false") {
+		if part.Type != "text" || part.Text == nil || part.Thought {
 			continue
-		}
-		if part.Type != "text" || part.Text == nil {
-			return "", ErrInvalid
 		}
 		// Preserve delimiters even when split between adjacent text parts.
 		b.WriteString(*part.Text)
@@ -459,29 +366,24 @@ func parseTurn(line []byte, role string, p config.Policy) (*Turn, error) {
 	if assistant && record.Source != "MODEL" || !assistant && record.Source != "USER_EXPLICIT" {
 		return nil, nil
 	}
-	fields := strictjson.Fields{"type": {}, "text": {}}
-	if assistant {
-		fields["thought"] = strictjson.Fields{}
-	}
+	fields := strictjson.Fields{"type": {}, "text": {}, "thought": {}}
 	if strictjson.CheckFields(record.Content, fields) != nil {
 		return nil, ErrInvalid
 	}
-	body, err := contentText(record.Content, assistant)
+	body, err := contentText(record.Content)
 	if err != nil {
 		return nil, ErrInvalid
 	}
 	// Filter complete text before clipping, including split relay delimiters.
-	if assistant {
-		body = stripAssistantRelays(strings.TrimSpace(body))
-	} else {
-		body, err = requestText(body)
-		if err != nil {
-			return nil, err
-		}
-		body, err = stripRelays(body)
+	if !assistant {
+		body = requestText(body)
 	}
-	if err != nil || body == "" {
+	body, err = stripRelays(body, assistant)
+	if err != nil {
 		return nil, err
+	}
+	if body == "" {
+		return nil, nil
 	}
 	for _, pattern := range p.Relays {
 		if match := pattern.FindStringIndex(body); match != nil {

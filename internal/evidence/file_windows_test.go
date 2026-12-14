@@ -7,33 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
-
-	"golang.org/x/sys/windows"
 )
-
-func TestEvidenceDACL(t *testing.T) {
-	for _, tc := range []struct {
-		sddl             string
-		regular, private bool
-	}{
-		{"O:BAD:NO_ACCESS_CONTROL", false, false},
-		{"O:WDD:(A;;FA;;;SY)", false, false},
-		{"O:SYD:(A;;FA;;;BA)(A;;FA;;;SY)", true, true},
-		{"O:BAD:(A;;FW;;;WD)", false, false},
-		{"O:BAD:(A;;GW;;;BU)", false, false},
-		{"O:BAD:(A;;0x40;;;BU)", false, false},
-		{"O:BAD:(A;;SD;;;WD)", false, false},
-		{"O:BAD:(A;;WD;;;BU)", false, false},
-		{"O:BAD:(A;;WO;;;BU)", false, false},
-		{"O:BAD:(A;;FR;;;BU)", true, false},
-		{"O:BAD:(A;;0x100020;;;S-1-15-3-1)(A;OICIIO;FA;;;CO)", true, true},
-	} {
-		sd, err := windows.SecurityDescriptorFromString(tc.sddl)
-		if err != nil || trustedDescriptor(sd, false) != tc.regular || trustedDescriptor(sd, true) != tc.private {
-			t.Errorf("%s: unexpected trust or invalid descriptor: %v", tc.sddl, err)
-		}
-	}
-}
 
 func TestEvidenceHandles(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "private")
@@ -86,7 +60,7 @@ func TestEvidenceHandles(t *testing.T) {
 	if _, err := Stat(link, Directory); err == nil {
 		t.Fatal("trusted directory junction")
 	}
-	if _, _, err := ReadFile(filepath.Join(link, "settings.json"), 100); err == nil {
-		t.Fatal("followed parent junction")
+	if _, _, err := ReadFile(filepath.Join(link, "settings.json"), 100); err != nil {
+		t.Fatal("rejected parent junction", err)
 	}
 }

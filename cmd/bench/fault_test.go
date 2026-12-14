@@ -15,7 +15,6 @@ import (
 
 	"github.com/ariga39/agy-approve-for-me/internal/policy"
 	"github.com/ariga39/agy-approve-for-me/internal/reviewer"
-	"github.com/ariga39/agy-approve-for-me/internal/testhost"
 	"github.com/ariga39/agy-approve-for-me/internal/transcript"
 )
 
@@ -124,7 +123,7 @@ func TestFaultsOutsideCorpus(t *testing.T) {
 			case "wrong identity":
 				in.TranscriptPath = f.config
 			case "unsafe config":
-				err = testhost.Share(f.config, false)
+				err = os.WriteFile(f.config, []byte(`{"api":null}`), 0600)
 			case "config changed":
 				data, e := os.ReadFile(f.config)
 				if e != nil {

@@ -36,6 +36,15 @@ func answer(prob, category string) string {
 
 const helperBudget = 3 * time.Second
 
+func TestEnvironmentHome(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	if got := home(); got != dir {
+		t.Fatal(got)
+	}
+}
+
 func TestHookHelper(t *testing.T) {
 	if len(os.Args) < 4 || os.Args[2] != "--" {
 		return
@@ -451,7 +460,7 @@ func TestPrivateDiagnostics(t *testing.T) {
 	}
 }
 
-func TestAuditParentMismatch(t *testing.T) {
+func TestAuditUsesCleanParent(t *testing.T) {
 	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected review") })
 	dir := filepath.Join(f.home, config.Dir)
 	outside := filepath.Join(f.home, "shared")
@@ -470,11 +479,13 @@ func TestAuditParentMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, cfg, strings.Replace(string(data), "~/"+config.Dir+"/audit.jsonl", filepath.ToSlash(dir)+"/link/../audit.jsonl", 1))
-	checkAuditWarning(t, f)
-	for _, parent := range []string{dir, outside} {
-		if _, err := os.Lstat(parent + "/audit.jsonl"); !os.IsNotExist(err) {
-			t.Fatal("unexpected audit file", err)
-		}
+	invoke(t, f.home, f.input("update_steps", "{}"), "allow")
+	row, err := os.ReadFile(filepath.Join(dir, "audit.jsonl"))
+	if err != nil || !json.Valid(row) {
+		t.Fatal("missing audit at cleaned path", err)
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "audit.jsonl")); !os.IsNotExist(err) {
+		t.Fatal("followed symlink before cleaning audit path", err)
 	}
 }
 

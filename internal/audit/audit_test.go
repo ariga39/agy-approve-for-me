@@ -1,11 +1,13 @@
 package audit
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -287,8 +289,8 @@ func TestPrivateAuditPath(t *testing.T) {
 		} else {
 			must(os.Chmod(path, mode))
 		}
-		if appendRow() == nil {
-			t.Fatal("unsafe audit mode", mode)
+		if err := appendRow(); (err == nil) != (runtime.GOOS == "windows") {
+			t.Fatal("unexpected shared audit result", mode, err)
 		}
 	}
 	must(os.Rename(path, path+".real"))
@@ -303,7 +305,74 @@ func TestPrivateAuditPath(t *testing.T) {
 		must(os.Chmod(filepath.Dir(path), 0777))
 	}
 	path = filepath.Join(filepath.Dir(path), "new", "audit")
-	if appendRow() == nil {
-		t.Fatal("created under unsafe parent")
+	if err := appendRow(); (err == nil) != (runtime.GOOS == "windows") {
+		t.Fatal("unexpected shared parent result", err)
+	}
+}
+
+func TestPrimarySentAfterUnterminatedRecord(t *testing.T) {
+	path := filepath.Join(testhost.Home(t), "audit.jsonl")
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := validResult()
+	r.Stage, r.PrimarySent, r.PrimarySendCount = "history", true, 1
+	for range 2 {
+		if err := Append(path, time.Now(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(data, []byte("\n"))
+	if len(lines) != 4 || string(lines[0]) != "{}" || len(lines[3]) != 0 {
+		t.Fatalf("%q", data)
+	}
+	for _, line := range lines[1:3] {
+		var event map[string]any
+		if json.Unmarshal(line, &event) != nil || event["input_tokens"] != 0.0 || event["primary_usage"] == nil {
+			t.Fatal(string(line))
+		}
+	}
+}
+
+func TestPrimaryGroupAuditDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permissions")
+	}
+	dir := testhost.Home(t)
+	if err := os.Chmod(dir, 0775); err != nil {
+		t.Fatal(err)
+	}
+	if err := Append(filepath.Join(dir, "audit.jsonl"), time.Now(), validResult()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentAppendAfterUnterminatedRecord(t *testing.T) {
+	path := filepath.Join(testhost.Home(t), "audit.jsonl")
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const calls = 16
+	var wg sync.WaitGroup
+	for range calls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := Append(path, time.Now(), validResult()); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(data, []byte("\n")) != calls+1 || bytes.Contains(data, []byte("\n\n")) {
+		t.Fatal("expected one line per record")
 	}
 }

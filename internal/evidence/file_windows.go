@@ -14,7 +14,12 @@ func trustedPrincipal(sid, user *windows.SID) bool {
 		sid.IsWellKnown(windows.WinLocalSystemSid) || sid.IsWellKnown(windows.WinBuiltinAdministratorsSid))
 }
 
-func trustedDescriptor(sd *windows.SECURITY_DESCRIPTOR, private bool) bool {
+// Authenticate the daemon endpoint independently of host file permissions.
+func TrustedPipe(h windows.Handle) bool {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
 	token, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return false
@@ -29,9 +34,6 @@ func trustedDescriptor(sd *windows.SECURITY_DESCRIPTOR, private bool) bool {
 	}
 	// Traverse and synchronize are common AppContainer capability grants.
 	allowed := windows.ACCESS_MASK(windows.FILE_EXECUTE | windows.SYNCHRONIZE)
-	if !private {
-		allowed |= windows.FILE_GENERIC_READ | windows.GENERIC_READ | windows.GENERIC_EXECUTE
-	}
 	for i := uint32(0); i < uint32(acl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if windows.GetAce(acl, i, &ace) != nil {
@@ -60,11 +62,6 @@ func PipeAttributes() (*windows.SecurityAttributes, error) {
 	return attributes("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;")
 }
 
-func TrustedPipe(h windows.Handle) bool {
-	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
-	return err == nil && trustedDescriptor(sd, true)
-}
-
 func attributes(prefix string) (*windows.SecurityAttributes, error) {
 	token, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -79,35 +76,11 @@ func attributes(prefix string) (*windows.SecurityAttributes, error) {
 	return sa, nil
 }
 
-// OPEN_REPARSE_POINT protects the leaf only. Check every parent before
-// opening the leaf, without imposing a private DACL on OS ancestors.
 func hostPath(path string) (*uint16, error) {
 	if !pathutil.Absolute(path) {
 		return nil, os.ErrInvalid
 	}
-	path = filepath.Clean(path)
-	root := path[:3]
-	drive, err := windows.UTF16PtrFromString(root)
-	if err != nil || windows.GetDriveType(drive) == windows.DRIVE_REMOTE {
-		return nil, os.ErrPermission
-	}
-	for i := 3; i < len(path); i++ {
-		if path[i] != filepath.Separator {
-			continue
-		}
-		parent, err := windows.UTF16PtrFromString(`\\?\` + path[:i])
-		if err != nil {
-			return nil, err
-		}
-		attr, err := windows.GetFileAttributes(parent)
-		if err != nil {
-			return nil, err
-		}
-		if attr&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			return nil, os.ErrPermission
-		}
-	}
-	return windows.UTF16PtrFromString(`\\?\` + path)
+	return windows.UTF16PtrFromString(`\\?\` + filepath.Clean(path))
 }
 
 func MkdirPrivate(path string) error {
@@ -127,7 +100,7 @@ func open(path string, kind Kind) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	access := uint32(windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL)
+	access := uint32(windows.FILE_READ_ATTRIBUTES)
 	disposition := uint32(windows.OPEN_EXISTING)
 	var sa *windows.SecurityAttributes
 	if kind == Audit {
@@ -135,7 +108,7 @@ func open(path string, kind Kind) (*os.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		access |= windows.FILE_APPEND_DATA
+		access |= windows.FILE_READ_DATA | windows.FILE_APPEND_DATA
 		disposition = windows.OPEN_ALWAYS
 	} else if kind < Directory {
 		access |= windows.GENERIC_READ
@@ -155,17 +128,13 @@ func inspect(f *os.File, kind Kind) (os.FileInfo, FileEvidence, error) {
 	if windows.GetFileInformationByHandle(h, &id) != nil || id.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return nil, FileEvidence{}, os.ErrPermission
 	}
-	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
-	if err != nil || !trustedDescriptor(sd, kind == Config || kind == ConfigDir || kind == Audit) {
-		return nil, FileEvidence{}, os.ErrPermission
-	}
 	info, err := f.Stat()
 	if err != nil || kind >= Directory && !info.IsDir() || kind < Directory && !info.Mode().IsRegular() {
 		return nil, FileEvidence{}, os.ErrPermission
 	}
 	return info, FileEvidence{
 		Path: f.Name(), Dev: uint64(id.VolumeSerialNumber), Ino: uint64(id.FileIndexHigh)<<32 | uint64(id.FileIndexLow),
-		Size: info.Size(), Mode: info.Mode(), Security: sd.String(),
+		Size: info.Size(), Mode: info.Mode(),
 	}, nil
 }
 

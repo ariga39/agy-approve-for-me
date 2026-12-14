@@ -14,7 +14,6 @@ type FileEvidence struct {
 	Size     int64
 	Mode     os.FileMode
 	UID      uint32
-	Security string
 	SHA256   [sha256.Size]byte
 }
 

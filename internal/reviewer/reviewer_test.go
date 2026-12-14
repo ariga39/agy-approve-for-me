@@ -303,7 +303,7 @@ func TestSandboxEvidenceIntegrity(t *testing.T) {
 	}
 	alias := filepath.Join(testhost.Home(t), "home")
 	must(os.Symlink(home, alias))
-	if ok, _ := hostSandbox(alias); ok != (runtime.GOOS != "windows") {
+	if ok, _ := hostSandbox(alias); !ok {
 		t.Fatal("unexpected OS ancestor alias handling")
 	}
 }
