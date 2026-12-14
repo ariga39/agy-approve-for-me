@@ -107,7 +107,7 @@ func (q fileRequest) read() (snapshot, []byte, error) {
 	if err != nil || (!before.Mode().IsRegular() && !before.IsDir()) {
 		return snapshot{}, nil, os.ErrInvalid
 	}
-	f, err := root.Open(rel)
+	f, err := root.OpenFile(rel, os.O_RDONLY|nonblock, 0)
 	if err != nil {
 		return snapshot{}, nil, err
 	}
