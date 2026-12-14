@@ -128,16 +128,27 @@ func TestGoogleAmbiguousBilling(t *testing.T) {
 		`"Usage":{}`,
 		`"usage":null`,
 		`"usage":{},"usage":{"total_input_tokens":1,"total_output_tokens":0}`,
-		`"usage":{"total_input_tokens":1}`,
-		`"usage":{"total_input_tokens":1,"total_output_tokens":1}`,
+		`"usage":{"total_input_tokens":1,"total_output_tokens":-1}`,
 		`"usage":{"Total_input_tokens":1,"total_output_tokens":0}`,
 		`"usage":{"total_input_tokens":-1,"total_output_tokens":0}`,
-		`"usage":{"total_input_tokens":1,"total_output_tokens":null}`,
 		`"usage":{"total_input_tokens":1,"total_output_tokens":1,"total_output_tokens":0}`,
 	} {
 		out := googleSend(t, googleReply[:strings.Index(googleReply, `"usage"`)]+usage+"}")
 		if out.Failure != "" || out.Scores == nil || !out.Usage.CacheUnknown || !out.CostUnknown || !out.UsageIncomplete || out.TotalCostUSD != nil {
 			t.Fatal(usage, out)
+		}
+	}
+}
+
+func TestGoogleOptionalOutputTokens(t *testing.T) {
+	for usage, want := range map[string]int64{
+		`{"total_input_tokens":1}`:                            0,
+		`{"total_input_tokens":1,"total_output_tokens":null}`: 0,
+		`{"total_input_tokens":1,"total_output_tokens":3}`:    3,
+	} {
+		a := googlePrice(config.API{Provider: config.GoogleDecisions, Model: "gemini-decision-1"}, []byte(usage))
+		if a.UsageIncomplete || a.CostUnknown || a.Usage.Output != want || a.Usage.Input != 1 {
+			t.Fatal(usage, a)
 		}
 	}
 }

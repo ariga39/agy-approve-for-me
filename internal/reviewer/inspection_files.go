@@ -1,9 +1,9 @@
 package reviewer
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,72 +26,51 @@ type snapshot struct {
 }
 
 func inside(root, path string) bool {
-	root = filepath.FromSlash(root)
-	if !pathutil.Absolute(root) || filepath.Clean(root) != root {
+	if !pathutil.Absolute(root) {
+		return false
+	}
+	root, err := filepath.EvalSymlinks(filepath.Clean(root))
+	if err != nil {
 		return false
 	}
 	rel, err := filepath.Rel(root, path)
-	if err != nil || !filepath.IsLocal(rel) {
-		return false
-	}
-	if rel != "." {
-		path = filepath.Clean(strings.TrimSuffix(path, rel))
-	}
-	return sameDirectory(root, path)
+	return err == nil && filepath.IsLocal(rel)
 }
 
 func (i *inspection) resolve(name string) (string, bool) {
 	if !pathutil.Valid(name) || strings.HasPrefix(name, "//") || strings.HasPrefix(name, `\\`) || strings.HasPrefix(name, "~") {
 		return "", false
 	}
-	for part := range strings.SplitSeq(filepath.ToSlash(name), "/") {
-		if part == ".." {
-			return "", false
-		}
-	}
-	path := filepath.FromSlash(name)
+	path := filepath.Clean(name)
 	if !filepath.IsAbs(path) {
-		if !pathutil.Absolute(i.cwd) || filepath.Clean(i.cwd) != filepath.FromSlash(i.cwd) {
+		if !pathutil.Absolute(i.cwd) {
 			return "", false
 		}
 		path = filepath.Join(i.cwd, path)
 	}
-	path = filepath.Clean(path)
-	if inside(i.scratch, path) {
+	// Check the nearest existing ancestor for missing paths. Keep the original
+	// path so freshness checks notice a link pointing to a different file.
+	existing := path
+	for {
+		_, err := os.Lstat(existing)
+		if !os.IsNotExist(err) || filepath.Dir(existing) == existing {
+			break
+		}
+		existing = filepath.Dir(existing)
+	}
+	target, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		return "", false
+	}
+	if inside(i.scratch, target) {
 		return path, true
 	}
 	for _, workspace := range i.workspaces {
-		if inside(workspace, path) {
+		if inside(workspace, target) {
 			return path, true
 		}
 	}
 	return "", false
-}
-
-func (q fileRequest) open() (*os.File, os.FileInfo, error) {
-	parent, leaf := filepath.Split(q.path)
-	root, err := pinDirectory(filepath.Clean(parent))
-	if err != nil {
-		return nil, nil, err
-	}
-	defer root.Close()
-	if leaf == "" {
-		leaf = "."
-	}
-	before, err := root.Lstat(leaf)
-	if err != nil || !ordinary(before) || (q.entries > 0 && !before.IsDir()) || (q.entries == 0 && !before.Mode().IsRegular()) {
-		return nil, nil, os.ErrPermission
-	}
-	file, err := root.OpenFile(leaf, os.O_RDONLY|nonblock, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	info, err := file.Stat()
-	if err != nil || !os.SameFile(before, info) || !localFile(file) || info.Mode().IsRegular() && !singleLink(file, info) {
-		file.Close()
-		return nil, nil, os.ErrPermission
-	}
-	return file, info, nil
 }
 
 type entry struct {
@@ -100,31 +79,48 @@ type entry struct {
 }
 
 func (q fileRequest) read() (snapshot, []byte, error) {
-	f, info, err := q.open()
+	info, err := os.Stat(q.path)
 	if err != nil {
 		return snapshot{}, nil, err
 	}
-	defer f.Close()
 	s := snapshot{request: q, info: info}
 	var data []byte
 	if q.entries > 0 {
-		items, err := f.ReadDir(q.entries + 1)
-		if err != nil && err != io.EOF {
-			return s, nil, err
-		}
-		names := make([]entry, 0, min(q.entries, len(items)))
-		for _, item := range items[:min(q.entries, len(items))] {
-			if !utf8.ValidString(item.Name()) {
-				return s, nil, os.ErrInvalid
-			}
-			names = append(names, entry{item.Name(), item.IsDir()})
-		}
-		s.truncated = len(items) > q.entries
-		data, _ = json.Marshal(names)
-		if len(data) > q.limit {
+		if !info.IsDir() || q.limit < 2 {
 			return s, nil, os.ErrInvalid
 		}
+		items, err := os.ReadDir(q.path) // Sorted by name.
+		if err != nil {
+			return s, nil, err
+		}
+		data = []byte{'['}
+		count := 0
+		for _, item := range items {
+			if !utf8.ValidString(item.Name()) {
+				s.truncated = true
+				continue
+			}
+			encoded, _ := json.Marshal(entry{item.Name(), item.IsDir()})
+			if count > 0 {
+				encoded = append([]byte{','}, encoded...)
+			}
+			if count == q.entries || len(data)+len(encoded)+1 > q.limit {
+				s.truncated = true
+				break
+			}
+			data = append(data, encoded...)
+			count++
+		}
+		data = append(data, ']')
 	} else {
+		if !info.Mode().IsRegular() {
+			return s, nil, os.ErrInvalid
+		}
+		f, err := os.Open(q.path)
+		if err != nil {
+			return s, nil, err
+		}
+		defer f.Close()
 		if q.offset > info.Size() {
 			return s, nil, os.ErrInvalid
 		}
@@ -135,6 +131,24 @@ func (q fileRequest) read() (snapshot, []byte, error) {
 		s.truncated = int64(len(data)) < info.Size()-q.offset
 	}
 	s.digest = sha256.Sum256(data)
+	if q.entries == 0 {
+		if q.offset > 0 {
+			for n := 0; n < 3 && len(data) > 0 && !utf8.RuneStart(data[0]); n++ {
+				data = data[1:]
+			}
+		}
+		if s.truncated {
+			for j := max(0, len(data)-3); j < len(data); j++ {
+				if !utf8.FullRune(data[j:]) {
+					data = data[:j]
+					break
+				}
+			}
+		}
+		if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+			return s, nil, os.ErrInvalid
+		}
+	}
 	return s, data, nil
 }
 

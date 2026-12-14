@@ -57,7 +57,7 @@ func (keyedDecisions) decode(api config.API, p proposal, data []byte) ProviderOu
 		if json.Unmarshal(fields["type"], &a.Type) != nil {
 			return invalid
 		}
-		for _, key := range []string{"noul", "score", "choice", "refusal", "probability"} {
+		for _, key := range []string{"noul", "score", "choice", "refusal"} {
 			if fields[key] != nil && string(fields[key]) != "null" && key != a.Type {
 				return invalid
 			}
@@ -77,7 +77,7 @@ func (keyedDecisions) decode(api config.API, p proposal, data []byte) ProviderOu
 				return invalid
 			}
 		case "refusal":
-			if raw := fields["refusal"]; raw != nil {
+			if raw := fields["refusal"]; raw != nil && string(raw) != "null" {
 				var reason string
 				if json.Unmarshal(raw, &reason) != nil || strings.TrimSpace(reason) == "" {
 					return invalid

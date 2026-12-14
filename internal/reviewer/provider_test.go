@@ -239,8 +239,8 @@ func TestVerdictContract(t *testing.T) {
 		{"incomplete details", strings.Replace(valid, `"incomplete_details":null`, `"incomplete_details":{"reason":"max_output_tokens"}`, 1), ReviewerInvalidResponse},
 		{"missing status", strings.Replace(valid, `"status":"completed",`, "", 1), ReviewerInvalidResponse},
 		{"null status", strings.Replace(valid, `"status":"completed"`, `"status":null`, 1), ReviewerInvalidResponse},
-		{"missing assistant status", strings.Replace(valid, `"status":"completed","content"`, `"content"`, 1), ReviewerInvalidResponse},
-		{"null assistant status", strings.Replace(valid, `"status":"completed","content"`, `"status":null,"content"`, 1), ReviewerInvalidResponse},
+		{"missing assistant status", strings.Replace(valid, `"status":"completed","content"`, `"content"`, 1), ""},
+		{"null assistant status", strings.Replace(valid, `"status":"completed","content"`, `"status":null,"content"`, 1), ""},
 		{"reasoning", strings.Replace(valid, `"type":"reasoning"`, `"type":"reasoning","status":"completed","content":[{"type":"reasoning_text","text":"PRIVATE"}]`, 1), ""},
 		{"incomplete reasoning", strings.Replace(valid, `"type":"reasoning"`, `"type":"reasoning","status":"incomplete"`, 1), ReviewerInvalidResponse},
 		{"hidden verdict", strings.Replace(valid, `"type":"reasoning"`, `"type":"reasoning","content":[{"type":"output_text","text":"PRIVATE"}]`, 1), ReviewerInvalidResponse},
@@ -395,7 +395,7 @@ func TestNoFallbackOnPrimaryFailure(t *testing.T) {
 		{"refusal", refuse, ReviewerRefusal},
 		{"bare refusal", strings.Replace(refuse, `,"refusal":"PRIVATE"`, "", 1), ReviewerRefusal},
 		{"numeric refusal", strings.Replace(refuse, `"PRIVATE"`, "123", 1), ReviewerInvalidResponse},
-		{"null refusal", strings.Replace(refuse, `"PRIVATE"`, "null", 1), ReviewerInvalidResponse},
+		{"null refusal", strings.Replace(refuse, `"PRIVATE"`, "null", 1), ReviewerRefusal},
 		{"blank refusal", strings.Replace(refuse, `"PRIVATE"`, `" "`, 1), ReviewerInvalidResponse},
 		{"null refusal payload", strings.Replace(refuse, `"type":"refusal"`, `"type":"refusal","noul":null`, 1), ReviewerRefusal},
 		{"conflict", strings.Replace(good, `"noul":0`, `"noul":0,"score":99`, 1), ReviewerInvalidResponse},
@@ -606,7 +606,7 @@ func TestAmbiguousUsagePreservesVerdict(t *testing.T) {
 }
 
 func TestCountersSurviveMalformedCost(t *testing.T) {
-	for _, cost := range []string{"null", `"0"`, "-1", "1e400", "{}"} {
+	for _, cost := range []string{`"0"`, "-1", "1e400", "{}"} {
 		usage := `{"input_tokens":100,"cached_tokens":10,"cache_write_tokens":5,"output_tokens":20,"output_tokens_details":{"reasoning_tokens":7},"cost":` + cost + "}"
 		body := strings.Replace(responseBody(allowed), responseUsage, `"usage":`+usage, 1)
 		r := verdict(strings.NewReader(body), config.API{Provider: config.OpenAIResponses, Model: "gpt-6.1-terra"}, Result{})
@@ -623,11 +623,9 @@ func TestCountersSurviveMalformedCost(t *testing.T) {
 
 func TestReportedCostSurvivesMalformedCounter(t *testing.T) {
 	for name, usage := range map[string]string{
-		"null cache":     `{"input_tokens":10,"cached_tokens":null,"cost":0.01}`,
-		"null reasoning": `{"input_tokens":10,"output_tokens_details":{"reasoning_tokens":null},"cost":0.01}`,
-		"float":          `{"input_tokens":10,"cached_tokens":0.0,"cost":0.01}`,
-		"counter first":  `{"input_tokens":"bad","cost":0.01}`,
-		"cost first":     `{"cost":0.01,"input_tokens":"bad"}`,
+		"float":         `{"input_tokens":10,"cached_tokens":0.0,"cost":0.01}`,
+		"counter first": `{"input_tokens":"bad","cost":0.01}`,
+		"cost first":    `{"cost":0.01,"input_tokens":"bad"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := strings.Replace(fmt.Sprintf(response, 0., 0., 1.), "{", `{"usage":`+usage+",", 1)
@@ -660,7 +658,7 @@ func TestNullableRouterFields(t *testing.T) {
 	}{
 		{`"score":null,"choice":null,"refusal":null,"probability":null`, ""},
 		{`"score":0`, ReviewerInvalidResponse},
-		{`"probability":false`, ReviewerInvalidResponse},
+		{`"probability":0.75`, ""},
 		{`"noul":null`, ReviewerInvalidResponse},
 	} {
 		body := strings.Replace(good, `"type":"noul"`, `"type":"noul",`+tc.fields, 1)
@@ -696,5 +694,76 @@ func TestTimelyBodySurvivesDeadline(t *testing.T) {
 	}
 	if out := send(ctx, config.API{}, proposal{}, time.Time{}); out.Sent || out.Failure != ReviewerDeadline {
 		t.Fatal(out)
+	}
+}
+
+func TestReviewerTransport(t *testing.T) {
+	tr := client.Transport.(*http.Transport)
+	defaults := http.DefaultTransport.(*http.Transport)
+	if tr == defaults || tr.Proxy == nil || tr.DialContext == nil || tr.TLSHandshakeTimeout != defaults.TLSHandshakeTimeout || !tr.ForceAttemptHTTP2 || tr.MaxIdleConnsPerHost != 8 || tr.IdleConnTimeout != 90*time.Second {
+		t.Fatal("missing transport defaults or reviewer settings")
+	}
+}
+
+func TestNullUsageAndCost(t *testing.T) {
+	a := price(config.API{Provider: config.OpenAIResponses, Model: "gpt-6.1-terra"}, []byte(`{"input_tokens":10,"output_tokens":3,"cached_tokens":null,"input_tokens_details":{"cached_tokens":2},"output_tokens_details":{"reasoning_tokens":null},"cost":null}`))
+	if a.UsageIncomplete || a.CostUnknown || a.EstimatedUSD == nil || a.ReportedUSD != nil || a.Usage != (Usage{Input: 10, Cached: 2, Output: 3}) {
+		t.Fatal(a)
+	}
+}
+
+func TestResponsesStatelessReplay(t *testing.T) {
+	i := inspectFixture(t)
+	p := proposal{inspection: i, arguments: json.RawMessage("{}")}
+	api := config.API{Provider: config.OpenAIResponses, Model: "gpt-4o"}
+	adapter := openaiResponses{}
+	_, raw := adapter.request(api, p)
+	body := raw.(map[string]any)
+	if body["reasoning"] != nil || body["include"] != nil || body["store"] != false {
+		t.Fatal("unexpected reasoning or storage")
+	}
+	api.ReasoningEffort = "low"
+	_, raw = adapter.request(api, p)
+	body = raw.(map[string]any)
+	if body["reasoning"] == nil || body["include"] == nil {
+		t.Fatal("missing reasoning options")
+	}
+	const commentary = `{"type":"message","phase":"commentary","role":"assistant","id":"private","status":null,"content":[{"type":"output_text","text":"checking","annotations":["private"]}]}`
+	const output = `{"status":"completed","output":[
+ {"type":"reasoning","status":null,"encrypted_content":null,"summary":[{"type":"summary_text","text":"private"}]},
+ {"type":"reasoning","id":"private","encrypted_content":"cipher","content":[{"type":"reasoning_text","text":"private"}]},
+ ` + commentary + `,
+ {"type":"function_call","id":"private","status":null,"name":"list_dir","call_id":"a","arguments":"{\"path\":\".\"}"},
+ {"type":"function_call","name":"list_dir","call_id":"b","arguments":"{\"path\":\".\"}"}]}`
+	if out := adapter.decode(api, p, []byte(output)); out.Failure != "" || len(i.calls) != 2 || len(i.output) != 4 {
+		t.Fatal(out)
+	}
+	replay, err := json.Marshal(i.output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"private", `"status"`, `"id"`, "annotations"} {
+		if strings.Contains(string(replay), key) {
+			t.Fatal(string(replay))
+		}
+	}
+	for _, key := range []string{"cipher", `"phase":"commentary"`, `"text":"checking"`, `"call_id":"a"`, `"name":"list_dir"`, `"arguments"`} {
+		if !strings.Contains(string(replay), key) {
+			t.Fatal(string(replay))
+		}
+	}
+	final := fmt.Sprintf(`{"status":"completed","output":[%s,{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":%q},{"type":"output_text","text":%q}]}],%s}`, commentary, allowed[:10], allowed[10:], responseUsage)
+	if r := verdict(strings.NewReader(final), api, Result{}); r.Decision() != "allow" {
+		t.Fatal(r)
+	}
+	for _, bad := range []string{
+		strings.Replace(final, `"phase":`, `"phase":null,"phase":`, 1),
+		strings.Replace(final, "commentary", "unknown", 1),
+		strings.Replace(final, "null", `"failed"`, 1),
+		strings.Replace(final, "null", `"in_progress"`, 1),
+	} {
+		if r := verdict(strings.NewReader(bad), api, Result{}); r.FailureClass != ReviewerInvalidResponse {
+			t.Fatal(r)
+		}
 	}
 }

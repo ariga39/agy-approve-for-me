@@ -71,12 +71,16 @@ func providerFor(name string) Provider {
 	return nil
 }
 
+func reviewerTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ForceAttemptHTTP2 = true
+	t.IdleConnTimeout = 90 * time.Second
+	t.MaxIdleConnsPerHost = 8
+	return t
+}
+
 var client = http.Client{
-	Transport: &http.Transport{
-		ForceAttemptHTTP2:   true,
-		IdleConnTimeout:     90 * time.Second,
-		MaxIdleConnsPerHost: 8,
-	},
+	Transport:     reviewerTransport(),
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
@@ -189,7 +193,7 @@ func envelopeFields(provider string) strictjson.Fields {
 		part := strictjson.Fields{"type": {}, "text": {}, "refusal": {}}
 		fields["status"] = strictjson.Fields{}
 		fields["incomplete_details"] = strictjson.Fields{}
-		fields["output"] = strictjson.Fields{"type": {}, "role": {}, "status": {}, "content": part, "summary": part, "call_id": {}, "name": {}, "arguments": {}, "encrypted_content": {}, "refusal": {}}
+		fields["output"] = strictjson.Fields{"type": {}, "role": {}, "phase": {}, "status": {}, "content": part, "summary": part, "call_id": {}, "name": {}, "arguments": {}, "encrypted_content": {}, "refusal": {}}
 	case config.OpenRouterDecisions, config.GoogleDecisions:
 		fields["answers"] = strictjson.Fields{"*": {"type": {}, "noul": {}, "score": {}, "choice": {}, "refusal": {}, "probability": {}}}
 	default:

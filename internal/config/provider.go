@@ -104,7 +104,7 @@ func connection(base, key, model string) bool {
 
 func responseOptions(effort string, tokens int) bool {
 	switch effort {
-	case "none", "minimal", "low", "medium":
+	case "", "none", "minimal", "low", "medium":
 		return tokens >= 64 && tokens <= 2048
 	}
 	return false
