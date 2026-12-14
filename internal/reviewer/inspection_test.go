@@ -27,7 +27,7 @@ func inspectFixture(t *testing.T) *inspection {
 	if err := os.WriteFile(filepath.Join(root, "helper.js"), []byte("abcdef"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	return &inspection{limits: config.Inspection{Enabled: true, AllowedRoots: []string{root}, MaxRounds: 2, MaxCalls: 4, MaxTotalBytes: 32768, MaxBytesPerRead: 16384, MaxEntries: 100}, cwd: root, workspaces: []string{root}, minimum: time.Second}
+	return &inspection{limits: config.Inspection{Enabled: true, MaxRounds: 2, MaxCalls: 4, MaxTotalBytes: 32768, MaxBytesPerRead: 16384, MaxEntries: 100}, cwd: root, workspaces: []string{root}, minimum: time.Second}
 }
 
 func TestInspectionResolvePathCase(t *testing.T) {
@@ -46,7 +46,6 @@ func TestInspectionResolvePathCase(t *testing.T) {
 		requestBase = strings.ToLower(base)
 	}
 	i := inspection{
-		limits:     config.Inspection{AllowedRoots: []string{base + "/Dev"}},
 		workspaces: []string{base + "/Dev/Repo"},
 		cwd:        requestBase + "/DEV/repo",
 		scratch:    base + "/Scratch",
@@ -69,14 +68,6 @@ func TestInspectionResolvePathCase(t *testing.T) {
 			t.Errorf("resolve(%q) allowed = %v, want %v", tc.name, ok, tc.want)
 		}
 	}
-
-	i.workspaces = []string{base}
-	if _, ok := i.resolve(base + "/dev/file"); ok != windows {
-		t.Errorf("case-mismatched allowed root accepted = %v, want %v", ok, windows)
-	}
-	if _, ok := i.resolve(base + "/Dev2/file"); ok {
-		t.Error("accepted sibling of allowed root")
-	}
 }
 
 func TestInspectionScopeAndFreshness(t *testing.T) {
@@ -96,15 +87,18 @@ func TestInspectionScopeAndFreshness(t *testing.T) {
 	if _, _, err := (fileRequest{path: hard, limit: 10}).read(); err == nil {
 		t.Fatal("hard link disclosed")
 	}
-	i.workspaces = append(i.workspaces, outside)
 	for _, path := range []string{"~/.ssh/id_rsa", "../escape", secret, "//server/share", `\\?\C:\secret`, `\\.\pipe\secret`} {
 		if _, ok := i.resolve(path); ok {
 			t.Errorf("accepted %q", path)
 		}
 	}
+	i.workspaces = append(i.workspaces, outside)
+	if _, ok := i.resolve(secret); !ok {
+		t.Fatal("rejected second reported workspace")
+	}
 	i.workspaces = []string{outside}
 	if _, ok := i.resolve("helper.js"); ok {
-		t.Fatal("trusted but outside workspace")
+		t.Fatal("accepted cwd outside reported workspaces")
 	}
 	i.scratch = i.cwd
 	if _, ok := i.resolve("helper.js"); !ok {

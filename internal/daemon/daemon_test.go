@@ -78,7 +78,7 @@ func TestInspectionBudget(t *testing.T) {
 	home, input := fixture(t)
 	path, err := os.Executable()
 	must(t, err)
-	cfg := fmt.Sprintf(`{"api":{"baseUrl":"https://example.invalid","apiKey":"fixture","provider":"openai-responses","model":"fixture","timeoutMs":29000},"inspection":{"enabled":true,"allowedRoots":[%q],"hookBudgetMs":30000},"policy":{"maxUserHistoryBytes":100}}`, home)
+	cfg := `{"api":{"baseUrl":"https://example.invalid","apiKey":"fixture","provider":"openai-responses","model":"fixture","timeoutMs":29000},"inspection":{"enabled":true,"hookBudgetMs":30000},"policy":{"maxUserHistoryBytes":100}}`
 	must(t, os.WriteFile(filepath.Join(home, config.Dir, "config.json"), []byte(cfg), 0600))
 	done := startServer(home, path, 500*time.Millisecond)
 	start := time.Now()

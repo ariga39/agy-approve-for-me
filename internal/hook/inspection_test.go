@@ -36,10 +36,11 @@ func TestInspectionCascade(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := testhost.Home(t)
-			repo, err := filepath.EvalSymlinks(t.TempDir())
+			base, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
+			repo := filepath.Join(base, "private-inspection-workspace")
 			write := func(path, data string) {
 				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 					t.Fatal(err)
@@ -125,7 +126,7 @@ func TestInspectionCascade(t *testing.T) {
 				fmt.Fprintf(w, `{"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":%q}]}],"usage":{"input_tokens":100,"output_tokens":10}}`, verdict)
 			}))
 			defer srv.Close()
-			cfg := fmt.Sprintf(`{"api":{"provider":"google-decisions","model":"gemini-decision-1","apiKey":"test","baseUrl":%q,"timeoutMs":29000,"maxDenyProbability":0.35},"escalation":{"enabled":true,"provider":"openai-responses","model":"gpt-6.1-terra","apiKey":"test","baseUrl":%q,"timeoutMs":25000,"minRemainingBudgetMs":500,"escalateAboveDenyProbability":0.1,"escalateBelowDenyProbability":0.85},"inspection":{"enabled":true,"allowedRoots":[%q],"maxRounds":1,"hookBudgetMs":30000},"policy":{"maxUserHistoryBytes":4096},"audit":{"enabled":true,"path":"~/audit"}}`, srv.URL, srv.URL, repo)
+			cfg := fmt.Sprintf(`{"api":{"provider":"google-decisions","model":"gemini-decision-1","apiKey":"test","baseUrl":%q,"timeoutMs":29000,"maxDenyProbability":0.35},"escalation":{"enabled":true,"provider":"openai-responses","model":"gpt-6.1-terra","apiKey":"test","baseUrl":%q,"timeoutMs":25000,"minRemainingBudgetMs":500,"escalateAboveDenyProbability":0.1,"escalateBelowDenyProbability":0.85},"inspection":{"enabled":true,"maxRounds":1,"hookBudgetMs":30000},"policy":{"maxUserHistoryBytes":4096},"audit":{"enabled":true,"path":"~/audit"}}`, srv.URL, srv.URL)
 			write(filepath.Join(home, config.Dir, "config.json"), cfg)
 			start := time.Now().Add(-13 * time.Second)
 			result := Evaluate(start, start.Add(30*time.Second), home, in, config.Load)

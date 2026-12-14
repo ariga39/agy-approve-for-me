@@ -60,13 +60,9 @@ func (i *inspection) resolve(name string) (string, bool) {
 	if inside(i.scratch, path) {
 		return path, true
 	}
-	for _, trusted := range i.limits.AllowedRoots {
-		if inside(trusted, path) {
-			for _, workspace := range i.workspaces {
-				if inside(workspace, path) {
-					return path, true
-				}
-			}
+	for _, workspace := range i.workspaces {
+		if inside(workspace, path) {
+			return path, true
 		}
 	}
 	return "", false

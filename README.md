@@ -118,7 +118,7 @@ To use OpenRouter as Tier 1 instead, swap the `api` block:
 
 ### Optional read-only inspection
 
-Inspection is off by default. With a cascade or standalone `openai-responses`, set `inspection.enabled` to `true` and list absolute local project directories in `inspection.allowedRoots` (for example, `["/work/project"]`). **This permits disclosure to the Responses provider** of file contents and directory names inside both a trusted root and a reported workspace, plus the current session's host-derived scratch directory. Choose narrow roots free of secrets. Use canonical paths on local disks without symlinks or junctions. Files with multiple hard links are refused.
+Inspection is off by default. With `openai-responses` as the primary or escalation provider, set `inspection.enabled` to `true` to allow read-only inspection of all reported `workspace_roots` (`workspacePaths` in the hook input) and the active session’s scratch directory. **The Responses provider can receive file contents and directory names from anywhere in those locations.** Avoid broad workspaces containing secrets. Inspection refuses symlinks, junctions and files with multiple hard links.
 
 Tier 1 routes opaque invocations such as `node helper.js` to Tier 2 when `needs_inspection` scores at least 0.5. Prohibitions, revocations and critical risk still veto. Transparent calls need no extra round. Only Responses can request `read_file` and `list_dir`. Results are untrusted and cannot authorize actions. The hook rechecks inspected evidence before allowing and denies on drift. Audit records counts and cumulative usage without inspected paths or contents.
 

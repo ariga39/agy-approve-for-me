@@ -61,16 +61,10 @@ func TestInspectionWindowsCaseSensitive(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, scope := range []string{"scratch", "allowedRoot", "workspace"} {
-		i := inspection{}
-		switch scope {
-		case "scratch":
-			i.scratch = repo
-		case "allowedRoot":
-			i.limits.AllowedRoots, i.workspaces = []string{repo}, []string{base}
-		case "workspace":
-			i.limits.AllowedRoots, i.workspaces = []string{base}, []string{repo}
-		}
+	for scope, i := range map[string]inspection{
+		"scratch":   {scratch: repo},
+		"workspace": {workspaces: []string{repo}},
+	} {
 		for _, path := range []string{other, filepath.Join(other, "file")} {
 			if _, ok := i.resolve(path); ok {
 				t.Errorf("%s: accepted case sibling %q", scope, path)
