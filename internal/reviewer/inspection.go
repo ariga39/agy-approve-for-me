@@ -76,13 +76,20 @@ func (i *inspection) request(call toolCall, left int) (fileRequest, bool) {
 }
 
 func dispatch(ctx context.Context, api config.API, p proposal, latest time.Time, r *Result) ProviderOutcome {
-	i := p.inspection
-	if api.ProviderName() != config.OpenAIResponses || i == nil {
+	sendOnce := func() ProviderOutcome {
 		out := send(ctx, api, p, latest)
-		if r.EscalationTriggered && out.Sent {
-			r.EscalationSendCount++
+		if out.Sent {
+			if r.EscalationTriggered {
+				r.EscalationSendCount++
+			} else {
+				r.PrimarySendCount++
+			}
 		}
 		return out
+	}
+	i := p.inspection
+	if api.ProviderName() != config.OpenAIResponses || i == nil {
+		return sendOnce()
 	}
 	var total Accounting
 	var sent, read bool
@@ -93,13 +100,10 @@ func dispatch(ctx context.Context, api config.API, p proposal, latest time.Time,
 			i.final = true
 		}
 		i.calls = nil
-		out := send(ctx, api, p, latest)
+		out := sendOnce()
 		latest = time.Time{}
 		total.Add(out.Accounting)
 		sent = sent || out.Sent
-		if r.EscalationTriggered && out.Sent {
-			r.EscalationSendCount++
-		}
 		out.Accounting, out.Sent = total, sent
 		if len(i.calls) == 0 {
 			if out.Verdict != nil && out.Verdict.Decision == "allow" && i.required && !read {

@@ -62,15 +62,20 @@ func (c *Charges) total() {
 	}
 }
 
+func (u *Usage) add(v Usage) bool {
+	next := Usage{CacheUnknown: u.CacheUnknown || v.CacheUnknown, Input: u.Input + v.Input, Cached: u.Cached + v.Cached, Written: u.Written + v.Written, Output: u.Output + v.Output, Reasoning: u.Reasoning + v.Reasoning}
+	if !next.Valid() {
+		return false
+	}
+	*u = next
+	return true
+}
+
 // Add combines already-priced requests, including partial charges on failure.
 func (a *Accounting) Add(b Accounting) {
 	a.UsageIncomplete = a.UsageIncomplete || b.UsageIncomplete
 	a.CostUnknown = a.CostUnknown || b.CostUnknown
-	u, v := a.Usage, b.Usage
-	next := Usage{CacheUnknown: u.CacheUnknown || v.CacheUnknown, Input: u.Input + v.Input, Cached: u.Cached + v.Cached, Written: u.Written + v.Written, Output: u.Output + v.Output, Reasoning: u.Reasoning + v.Reasoning}
-	if next.Valid() {
-		a.Usage = next
-	} else {
+	if !a.Usage.add(b.Usage) {
 		a.UsageIncomplete = true
 		a.CostUnknown = true
 	}

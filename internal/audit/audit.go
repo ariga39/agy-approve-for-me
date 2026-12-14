@@ -39,6 +39,8 @@ func validDiagnostics(r reviewer.Result, decision string) bool {
 	policy, prompt := reviewer.Versions(r.PrimaryMode, r.EffectiveRoute == "cascade")
 	return oneOf(r.PrimaryProvider, config.OpenAIDecisions, config.OpenRouterDecisions, config.GoogleDecisions, config.OpenAIResponses) &&
 		config.ValidModel(r.PrimaryModel) &&
+		r.PrimarySendCount >= 0 && r.PrimarySent == (r.PrimarySendCount > 0) &&
+		r.EscalationSendCount >= 0 && r.EscalationSent == (r.EscalationSendCount > 0) &&
 		oneOf(r.PrimaryMode, config.AllowFloor, config.DenyCap, config.Verdict) &&
 		oneOf(r.EffectiveRoute, "single", "cascade") && oneOf(r.DecisionSource, "local", "primary", "escalation") &&
 		(r.EscalationProvider == "" && r.EscalationModel == "" || r.EscalationProvider == config.OpenAIResponses && config.ValidModel(r.EscalationModel)) &&
@@ -67,7 +69,13 @@ func Append(path string, start time.Time, r reviewer.Result) error {
 	if !validDiagnostics(r, decision) {
 		return os.ErrInvalid
 	}
-	var m *metrics
+	var m, primary, escalation *metrics
+	if r.PrimarySent {
+		primary = usageMetrics(r.PrimaryUsage)
+	}
+	if r.EscalationSent {
+		escalation = usageMetrics(r.EscalationUsage)
+	}
 	if r.Stage == "review" || r.Usage != (reviewer.Usage{}) || r.EscalationSent {
 		m = usageMetrics(r.Usage)
 	}
@@ -104,7 +112,10 @@ func Append(path string, start time.Time, r reviewer.Result) error {
 		reviewer.Diagnostics
 		reviewer.Charges
 		*metrics
+		PrimaryUsage    *metrics `json:"primary_usage,omitempty"`
+		EscalationUsage *metrics `json:"escalation_usage,omitempty"`
 	}{
+		PrimaryUsage: primary, EscalationUsage: escalation,
 		Time: now.UTC(), Latency: now.Sub(start).Milliseconds(), Diagnostics: r.Diagnostics, Charges: r.Charges,
 		Stage: r.Stage, Tool: r.ToolFamily, Decision: decision,
 		Failure: r.FailureClass, HTTP: r.HTTPStatusClass,
