@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,46 @@ func inspectFixture(t *testing.T) *inspection {
 		t.Fatal(err)
 	}
 	return &inspection{limits: config.Inspection{Enabled: true, AllowedRoots: []string{root}, MaxRounds: 2, MaxCalls: 4, MaxTotalBytes: 32768, MaxBytesPerRead: 16384, MaxEntries: 100}, cwd: root, workspaces: []string{root}, minimum: time.Second}
+}
+
+func TestInspectionResolvePathCase(t *testing.T) {
+	windows := runtime.GOOS == "windows"
+	volume, requestVolume := "", ""
+	if windows {
+		volume, requestVolume = "C:", "c:"
+	}
+	i := inspection{
+		limits:     config.Inspection{AllowedRoots: []string{volume + "/Dev"}},
+		workspaces: []string{volume + "/Dev/Repo"},
+		cwd:        requestVolume + "/DEV/repo",
+		scratch:    volume + "/Scratch",
+	}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{volume + "/Dev/Repo/file", true},
+		{volume + "/Dev/repo/file", windows},
+		{requestVolume + "/dev/REPO", windows},
+		{requestVolume + "/dev/REPO/File", windows},
+		{"File", windows},
+		{requestVolume + "/scratch", windows},
+		{requestVolume + "/scratch/File", windows},
+		{volume + "/Dev/Repo2/file", false},
+		{volume + "/Scratch2/file", false},
+	} {
+		if _, ok := i.resolve(tc.name); ok != tc.want {
+			t.Errorf("resolve(%q) allowed = %v, want %v", tc.name, ok, tc.want)
+		}
+	}
+
+	i.workspaces = []string{volume + "/"}
+	if _, ok := i.resolve(volume + "/dev/file"); ok != windows {
+		t.Errorf("case-mismatched allowed root accepted = %v, want %v", ok, windows)
+	}
+	if _, ok := i.resolve(volume + "/Dev2/file"); ok {
+		t.Error("accepted sibling of allowed root")
+	}
 }
 
 func TestInspectionScopeAndFreshness(t *testing.T) {
