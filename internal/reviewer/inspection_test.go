@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,55 @@ func inspectFixture(t *testing.T) *inspection {
 		t.Fatal(err)
 	}
 	return &inspection{limits: config.Inspection{Enabled: true, AllowedRoots: []string{root}, MaxRounds: 2, MaxCalls: 4, MaxTotalBytes: 32768, MaxBytesPerRead: 16384, MaxEntries: 100}, cwd: root, workspaces: []string{root}, minimum: time.Second}
+}
+
+func TestInspectionResolvePathCase(t *testing.T) {
+	windows := runtime.GOOS == "windows"
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"Dev/Repo", "Scratch"} {
+		if err := os.MkdirAll(filepath.Join(base, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requestBase := base
+	if windows {
+		requestBase = strings.ToLower(base)
+	}
+	i := inspection{
+		limits:     config.Inspection{AllowedRoots: []string{base + "/Dev"}},
+		workspaces: []string{base + "/Dev/Repo"},
+		cwd:        requestBase + "/DEV/repo",
+		scratch:    base + "/Scratch",
+	}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{base + "/Dev/Repo/file", true},
+		{base + "/Dev/repo/file", windows},
+		{requestBase + "/dev/REPO", windows},
+		{requestBase + "/dev/REPO/File", windows},
+		{"File", windows},
+		{requestBase + "/scratch", windows},
+		{requestBase + "/scratch/File", windows},
+		{base + "/Dev/Repo2/file", false},
+		{base + "/Scratch2/file", false},
+	} {
+		if _, ok := i.resolve(tc.name); ok != tc.want {
+			t.Errorf("resolve(%q) allowed = %v, want %v", tc.name, ok, tc.want)
+		}
+	}
+
+	i.workspaces = []string{base}
+	if _, ok := i.resolve(base + "/dev/file"); ok != windows {
+		t.Errorf("case-mismatched allowed root accepted = %v, want %v", ok, windows)
+	}
+	if _, ok := i.resolve(base + "/Dev2/file"); ok {
+		t.Error("accepted sibling of allowed root")
+	}
 }
 
 func TestInspectionScopeAndFreshness(t *testing.T) {

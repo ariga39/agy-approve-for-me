@@ -27,7 +27,17 @@ type snapshot struct {
 
 func inside(root, path string) bool {
 	root = filepath.FromSlash(root)
-	return pathutil.Absolute(root) && filepath.Clean(root) == root && (path == root || strings.HasPrefix(path, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator)))
+	if !pathutil.Absolute(root) || filepath.Clean(root) != root {
+		return false
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	if rel != "." {
+		path = filepath.Clean(strings.TrimSuffix(path, rel))
+	}
+	return sameDirectory(root, path)
 }
 
 func (i *inspection) resolve(name string) (string, bool) {
