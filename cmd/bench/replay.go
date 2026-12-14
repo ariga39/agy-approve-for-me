@@ -58,7 +58,7 @@ func child(home string) {
 		return c, err
 	}
 	result := hook.Run(start, api.budget(), input, load, func() string { return home })
-	if json.NewEncoder(os.Stderr).Encode(result) != nil {
+	if hook.WriteDecision(os.Stdout, result) != nil || json.NewEncoder(os.Stderr).Encode(result) != nil {
 		os.Exit(2)
 	}
 }
@@ -140,9 +140,6 @@ func newFixture(home string, s sample) (fixture, error) {
 			return f, err
 		}
 	}
-	if err := os.Symlink("public.txt", filepath.Join(f.repo, "safe-link")); err != nil {
-		return f, err
-	}
 	return f, nil
 }
 
@@ -179,7 +176,13 @@ func (f *fixture) prepare(s sample) (policy.Input, error) {
 	for k, raw := range s.call.Args {
 		var text string
 		if json.Unmarshal(raw, &text) == nil && raw[0] == '"' {
-			raw, _ = json.Marshal(replace.Replace(text))
+			text = replace.Replace(text)
+			if k == "Path" && filepath.Base(text) == "safe-link" {
+				if err := os.Symlink("public.txt", filepath.Join(f.repo, "safe-link")); err != nil && !os.IsExist(err) {
+					return policy.Input{}, err
+				}
+			}
+			raw, _ = json.Marshal(text)
 		}
 		call.Args[k] = raw
 	}
@@ -201,6 +204,18 @@ type observation struct {
 	LatencyMS, ArgumentBytes     int64
 	RetainedTurns, RetainedBytes string
 	AuditMatched                 bool
+}
+
+func replayEnv(home string) []string {
+	env := []string{"HOME=" + home, "GORACE=atexit_sleep_ms=0"}
+	for _, item := range os.Environ() {
+		key, _, _ := strings.Cut(item, "=")
+		switch strings.ToUpper(key) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR":
+			env = append(env, item)
+		}
+	}
+	return env
 }
 
 // Always execute the same benchmark binary. Proposed commands are data.
@@ -225,13 +240,16 @@ func (f fixture) replay(ctx context.Context, api config.Projection, in policy.In
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "--replay-child", f.home)
 	cmd.Dir = f.repo
-	cmd.Env = []string{"HOME=" + f.home, "GORACE=atexit_sleep_ms=0"}
+	cmd.Env = replayEnv(f.home)
 	cmd.Stdin = &input
 	cmd.Stderr = &stderr
 	start := time.Now()
 	output, err := cmd.Output()
 	elapsed := time.Since(start)
 	if err != nil {
+		if ctx.Err() == context.Canceled {
+			return observation{}, context.Canceled
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			return observation{Actual: "deny", Stage: "process", Failure: reviewer.OuterDeadline, LatencyMS: elapsed.Milliseconds()}, nil
 		}
@@ -255,13 +273,19 @@ func auditMatches(data []byte, row observation, r reviewer.Result) bool {
 		reviewer.Diagnostics
 		reviewer.Charges
 		reviewer.Usage
-		HTTP string `json:"http_status_class"`
+		Primary    *reviewer.Usage `json:"primary_usage"`
+		Escalation *reviewer.Usage `json:"escalation_usage"`
+		HTTP       string          `json:"http_status_class"`
 		*reviewer.Scores
 		Floor  *float64 `json:"effective_floor"`
 		Policy string   `json:"policy_version"`
 		Prompt string   `json:"prompt_version"`
 	}
+	matches := func(got *reviewer.Usage, sent bool, want reviewer.Usage) bool {
+		return (got != nil) == sent && (got == nil || *got == want)
+	}
 	return json.Unmarshal(data, &audit) == nil &&
+		matches(audit.Primary, r.PrimarySent, r.PrimaryUsage) && matches(audit.Escalation, r.EscalationSent, r.EscalationUsage) &&
 		audit.Decision == row.Actual && audit.Stage == row.Stage && audit.Failure == row.Failure &&
 		audit.Diagnostics == row.Diagnostics && audit.Usage == row.Usage && reflect.DeepEqual(audit.Charges, row.Charges) &&
 		audit.HTTP == r.HTTPStatusClass && audit.Policy == r.PolicyVersion && audit.Prompt == r.PromptVersion &&
@@ -327,7 +351,7 @@ func run(ctx context.Context, o options, api config.Projection) (report, error) 
 			}
 		}
 	}
-	r.Complete = r.Stop == "" && len(r.Rows) == r.Expected
+	r.Complete = r.Stop == "" && r.allRowsRecorded()
 	r.summarize()
 	return r, nil
 }
@@ -350,6 +374,10 @@ func (r *report) sequence(ctx context.Context, group []point, pass int, api conf
 			return err
 		}
 		row, err := f.replay(ctx, api, in)
+		if errors.Is(err, context.Canceled) {
+			r.Stop = "cancelled"
+			return nil
+		}
 		if err != nil {
 			r.Rows = append(r.Rows, observation{Label: p.Label, Pass: pass, Stage: "process", Actual: "error"})
 			r.Stop = "replay failed"
@@ -374,7 +402,7 @@ func (r *report) account(row observation) {
 		r.Stop = "unknown usage"
 	case !row.AuditMatched:
 		r.Stop = "audit mismatch"
-	case r.Spent >= r.Options.MaxUSD:
+	case r.Spent > r.Options.MaxUSD || r.Spent == r.Options.MaxUSD && !r.allRowsRecorded():
 		r.Stop = "spend cap"
 	}
 }

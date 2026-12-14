@@ -218,14 +218,14 @@ func decode(r io.Reader, c *Config, full bool) error {
 		return err
 	}
 	c.API, c.Escalation = p.API, p.Escalation
-	if full && c.inspection(input.Inspection) != nil {
+	if !full {
+		return nil
+	}
+	if c.inspection(input.Inspection) != nil {
 		return invalid
 	}
 	if c.Escalation != nil && c.Escalation.MinRemainingBudgetMs > c.ReviewerCapMS() {
 		return invalid
-	}
-	if !full {
-		return nil
 	}
 	limit := 16384
 	policy := struct {

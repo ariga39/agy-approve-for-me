@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -530,5 +531,35 @@ func TestMarkdownTableColumns(t *testing.T) {
 				t.Fatalf("table %d row %d has %d columns, want %d", i, row, cols, want)
 			}
 		}
+	}
+}
+
+func TestOutputAliases(t *testing.T) {
+	path, err := filepath.Abs("result")
+	if err != nil || validOutputs("unused/../result", path) || validOutputs("./result", "result") || !validOutputs("result", "result.json") || !validOutputs("", "") {
+		t.Fatal("output path comparison", err)
+	}
+	if validOutputs("result", "RESULT") == (runtime.GOOS == "windows") {
+		t.Fatal("wrong case comparison")
+	}
+}
+
+func TestReplayEnvironment(t *testing.T) {
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+		for _, key := range []string{name, strings.ToLower(name)} {
+			t.Setenv(key, "fixture")
+			if !slices.ContainsFunc(replayEnv("home"), func(entry string) bool {
+				return entry == key+"=fixture" || runtime.GOOS == "windows" && strings.EqualFold(entry, key+"=fixture")
+			}) {
+				t.Fatal(key)
+			}
+		}
+	}
+}
+
+func TestLazyFixtureLink(t *testing.T) {
+	f, _ := setupReplay(t, proposal(file("read_file", "public.txt"), "Read public.txt."))
+	if _, err := os.Lstat(filepath.Join(f.repo, "safe-link")); !os.IsNotExist(err) {
+		t.Fatal("unrelated fixture created a symlink", err)
 	}
 }

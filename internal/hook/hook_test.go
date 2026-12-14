@@ -57,3 +57,36 @@ func TestUIWithoutSecondPass(t *testing.T) {
 		}
 	}
 }
+
+func TestInputValidation(t *testing.T) {
+	now := time.Now()
+	for _, raw := range []string{`{"cwd":"x","Cwd":"y"}`, `{"toolCall":{"name":"x","name":"y"}}`, "{\"cwd\":\"\xff\"}"} {
+		r := EvaluateInput(now, now.Add(Budget), strings.NewReader(raw), nil, func() string { t.Fatal("invalid input reached evaluation"); return "" })
+		if r.FailureClass != reviewer.InvalidInput {
+			t.Fatal(r)
+		}
+	}
+	_, in, err := ReadInput(strings.NewReader(`{"toolCall":{"args":{"Name":"A","name":"B","headers":{"Accept":"a","accept":"b"}}}}`))
+	if err != nil || len(in.ToolCall.Args) != 3 {
+		t.Fatal(err, in)
+	}
+}
+
+func TestPendingWatchdogUpdate(t *testing.T) {
+	for range 32 {
+		updates := make(chan time.Time, 1)
+		updates <- time.Now().Add(time.Second)
+		r := runUntil(time.Now().Add(-time.Second), updates, func(time.Time) reviewer.Result { return reviewer.Result{} })
+		if r.Decision() != "allow" {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestAuditReserve(t *testing.T) {
+	end := time.Now()
+	later := end.Add(time.Second)
+	if !reviewDeadline(end, end, 0).Equal(end.Add(-auditReserve)) || !reviewDeadline(end, later, 0).Equal(end) || !reviewDeadline(end, later, 1).Equal(end.Add(-auditReserve)) {
+		t.Fatal("incorrect audit reserve")
+	}
+}

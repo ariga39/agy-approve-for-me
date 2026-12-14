@@ -68,6 +68,11 @@ func TestProviderResolver(t *testing.T) {
 		}
 	}
 	load(strings.Replace(good, "true", "null", 1), false, false)
+	long := strings.NewReplacer("10000", "25000", "8000", "20000", "1500", "15000").Replace(good)
+	extended := load(strings.Replace(long, policyFields, policyFields+`,"inspection":{"enabled":true,"hookBudgetMs":30000}`, 1), true, true)
+	if err := extended.Validate(); err != nil {
+		t.Fatal(err)
+	}
 	p := load(good, true, true)
 	if !p.UsesV3Policy() || p.Mode != DenyCap || p.Provider != OpenAIDecisions || p.Escalation.ReasoningEffort != "low" || p.Escalation.MaxOutputTokens != 512 {
 		t.Fatal("unexpected defaults")
@@ -120,7 +125,7 @@ func TestProviderResolver(t *testing.T) {
 			t.Fatal(change)
 		}
 	}
-	load(strings.NewReplacer("8000", "13000", "10000", "15000", "1500,", "12001,").Replace(good), false, false)
+	load(strings.NewReplacer("8000", "13000", "10000", "15000", "1500,", "12001,").Replace(good), false, true)
 }
 
 func TestProviderModes(t *testing.T) {

@@ -117,11 +117,12 @@ func TestBenchmarkDeadline(t *testing.T) {
 			cap := .35
 			api := config.Projection{API: config.API{BaseURL: srv.URL, APIKey: "test", Provider: config.OpenRouterDecisions, Model: "test", Mode: config.DenyCap, MaxDenyProbability: &cap, TimeoutMs: 12000}, Escalation: &config.Escalation{Enabled: true, Provider: config.OpenAIResponses, BaseURL: srv.URL, APIKey: "test", Model: "gpt-6.1-terra", Above: .05, Below: .85, TimeoutMs: 12000, MinRemainingBudgetMs: 500, ReasoningEffort: "low", MaxOutputTokens: 512}}
 			row, err := f.replay(context.Background(), api, in)
-			if err != nil || len(sent) != 1 || row.LatencyMS < 11990 {
+			// The default 12 s budget reserves the final 50 ms for audit.
+			if err != nil || len(sent) != 1 || row.LatencyMS < 11950 {
 				t.Fatal(err, row)
 			}
 			if ms == 0 {
-				if row.Actual != "deny" || row.Stage == "process" || row.Failure != reviewer.OuterDeadline && row.Failure != reviewer.ReviewerDeadline {
+				if row.Actual != "deny" || row.Stage != "review" || !row.AuditMatched || row.Failure != reviewer.ReviewerDeadline {
 					t.Fatal(row)
 				}
 			} else if row.Actual != "allow" || !row.AuditMatched || row.EscalationLatencyMS < 13200 {

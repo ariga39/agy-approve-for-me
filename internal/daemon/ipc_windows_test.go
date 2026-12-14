@@ -54,3 +54,29 @@ func TestDaemonCreationFlags(t *testing.T) {
 		t.Fatal(flags)
 	}
 }
+
+func TestPipeDeadlines(t *testing.T) {
+	if waitMillis(time.Nanosecond) != 1 || waitMillis(0) != 0 {
+		t.Fatal("incorrect wait rounding")
+	}
+	p := new(pipe)
+	must(t, p.SetDeadline(time.Now().Add(-time.Second)))
+	for _, op := range []func([]byte) (int, error){p.Read, p.Write} {
+		if _, err := op([]byte("x")); err != os.ErrDeadlineExceeded {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			p.SetDeadline(time.Now().Add(-time.Second))
+		}
+	}()
+	for range 100 {
+		if _, err := p.Read([]byte{0}); err != os.ErrDeadlineExceeded {
+			t.Fatal(err)
+		}
+	}
+	<-done
+}

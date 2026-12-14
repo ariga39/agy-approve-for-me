@@ -117,9 +117,24 @@ func TestCascadeReplayProjection(t *testing.T) {
 				if err != nil || row.ReportedUSD == nil || *row.ReportedUSD != 0 || !strings.Contains(string(raw), `"reported_cost_usd":0`) {
 					t.Fatal(err, string(raw))
 				}
-				result := reviewer.Result{PolicyVersion: "v3", PromptVersion: "v3+responses"}
+				result := reviewer.Result{PolicyVersion: "v3", PromptVersion: "v3+responses", Diagnostics: row.Diagnostics}
+				result.PrimaryUsage = reviewer.Usage{Input: 10}
+				result.EscalationUsage = reviewer.Usage{Input: 100, Output: 20}
 				if !auditMatches(data, row, result) {
 					t.Fatal("matching audit rejected")
+				}
+				for _, field := range []string{"primary_usage", "escalation_usage"} {
+					for _, change := range []string{"null", `{"input_tokens":999}`} {
+						var event map[string]json.RawMessage
+						if err := json.Unmarshal(data, &event); err != nil {
+							t.Fatal(err)
+						}
+						event[field] = json.RawMessage(change)
+						bad, _ := json.Marshal(event)
+						if auditMatches(bad, row, result) {
+							t.Fatal("accepted invalid", field)
+						}
+					}
 				}
 				for _, bad := range []string{strings.Replace(string(data), `"reported_cost_usd":0,`, "", 1), strings.Replace(string(data), "openrouter-decisions", "openai-decisions", 1), strings.Replace(string(data), "custom/model", "other/model", 1), strings.Replace(string(data), "gpt-6.1-terra", "gpt-6-luna", 1), strings.Replace(string(data), "v3+responses", "v3", 1)} {
 					if auditMatches([]byte(bad), row, result) {

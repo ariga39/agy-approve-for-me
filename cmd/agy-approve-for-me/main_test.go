@@ -49,6 +49,12 @@ func TestHookHelper(t *testing.T) {
 	if len(os.Args) < 4 || os.Args[2] != "--" {
 		return
 	}
+	if os.Args[3] == "closed" {
+		os.Stdout.Close()
+		os.Args = []string{os.Args[0], "--no-daemon"}
+		main()
+		os.Exit(0)
+	}
 	run(time.Now(), helperBudget, func() string {
 		if os.Args[3] == "panic" {
 			panic("worker")
@@ -719,5 +725,13 @@ func TestDisconnectCancelsProviderRequest(t *testing.T) {
 	case <-stopped:
 	case <-time.After(2 * time.Second):
 		t.Fatal("reviewer request continued after cancellation")
+	}
+}
+
+func TestDecisionWriteFailure(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHookHelper$", "--", "closed")
+	data, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(data), "Unable to write approval decision.") {
+		t.Fatal(err, string(data))
 	}
 }

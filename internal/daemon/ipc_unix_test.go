@@ -3,6 +3,7 @@
 package daemon
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -46,6 +47,10 @@ func TestSocketStaleAndUnsafe(t *testing.T) {
 	must(t, err)
 	must(t, l.ln.Close())
 	must(t, l.dir.Close())
+	must(t, os.Chmod(path, 0777))
+	if c, err := dial(home, time.Now().Add(time.Second)); c != nil || !absent(err) {
+		t.Fatal("unrecoverable initial socket mode", err)
+	}
 	next, err := listen(home)
 	must(t, err)
 	next.Close()
@@ -67,5 +72,19 @@ func TestLongSocketPathUsesDirectMode(t *testing.T) {
 	r := call(start, start.Add(hook.Budget), long, strings.NewReader(input), func(string) error { t.Fatal("unusable socket path triggered launch"); return nil })
 	if r.Decision() != "allow" || r.AuditFailed {
 		t.Fatal(r)
+	}
+}
+
+func TestCloseBeforeSocketStat(t *testing.T) {
+	if !busy(context.DeadlineExceeded) {
+		t.Fatal("dial timeout must allow fallback")
+	}
+	home, _ := fixture(t)
+	l, err := listen(home)
+	must(t, err)
+	l.info = nil
+	must(t, l.Close())
+	if _, err := os.Lstat(l.path); err != nil {
+		t.Fatal("unidentified socket removed", err)
 	}
 }
