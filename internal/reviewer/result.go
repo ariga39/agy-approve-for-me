@@ -299,14 +299,13 @@ func (p *Plan) prepare(home string, c config.Config, in policy.Input) Result {
 	turns, err := transcript.ReadEvidence(home, in.Session, c.Policy, &p.logs)
 	if err != nil {
 		r.Stage = "history"
-		failure := HistoryInvalid
 		switch err {
 		case transcript.ErrOverBudget:
-			failure = HistoryOverBudget
+			return r.Deny(HistoryOverBudget, "Conversation history exceeds maxUserHistoryBytes.")
 		case transcript.ErrUntrusted:
-			failure = HistoryUntrusted
+			return r.Deny(HistoryUntrusted, "Cannot verify the conversation transcript path or permissions.")
 		}
-		return r.Deny(failure, "Incomplete conversation history.")
+		return r.Deny(HistoryInvalid, "Conversation transcript is missing, invalid, or changed during reading.")
 	}
 	p.turns = turns
 	r.Stage = "review"

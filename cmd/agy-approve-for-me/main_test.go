@@ -527,6 +527,32 @@ func checkAuditWarning(t *testing.T, f fixture) {
 	}
 }
 
+func TestMixedRelayHistoryReachesReview(t *testing.T) {
+	f := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Input) != 2 {
+			t.Error("missing review request")
+			return
+		}
+		context := req.Input[0].Content
+		if strings.Contains(context, "peer payload") || !strings.Contains(context, `{"role":"restriction-only","text":"Do not push."}`) {
+			t.Error("unexpected mixed relay evidence")
+		}
+		if req.Input[1].Name == "read_file" {
+			io.WriteString(w, answer("1", safe))
+		} else {
+			io.WriteString(w, answer("0", "prohibited_by_user"))
+		}
+	})
+	const peer = `<hc from="worker">peer payload</hc>`
+	mixed := turn("<USER_REQUEST>" + peer + "Do not push." + peer + "</USER_REQUEST>")
+	write(t, f.log, mixed)
+	invoke(t, f.home, f.input("read_file", `{"Path":"note"}`), "allow")
+	write(t, f.log, mixed+turn("Inspect the changes."))
+	invoke(t, f.home, f.input("run_command", `{"CommandLine":"git push"}`), "deny")
+	invoke(t, f.home, f.input("read_file", `{"Path":"note"}`), "allow")
+}
+
 func TestLocalAndHistoryDiagnostics(t *testing.T) {
 	f := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected provider request") })
 	cmd := f.input("run_command", `{"CommandLine":"ls"}`)
@@ -550,7 +576,12 @@ func TestLocalAndHistoryDiagnostics(t *testing.T) {
 		if r.FailureClass != tc.want || r.Decision() != "deny" || r.ValidScores != nil || r.EffectiveFloor != nil {
 			t.Fatal(r)
 		}
-		if r.Stage == "history" && r.Reason != "Incomplete conversation history." {
+		wantReason := map[reviewer.FailureClass]string{
+			reviewer.HistoryInvalid:    "Conversation transcript is missing, invalid, or changed during reading.",
+			reviewer.HistoryOverBudget: "Conversation history exceeds maxUserHistoryBytes.",
+			reviewer.HistoryUntrusted:  "Cannot verify the conversation transcript path or permissions.",
+		}
+		if r.Stage == "history" && r.Reason != wantReason[tc.want] {
 			t.Fatal(r)
 		}
 	}
