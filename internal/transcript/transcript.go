@@ -304,7 +304,7 @@ func splitRelays(body string, assistant bool) (text string, ambiguous bool) {
 		spans = append(spans, [2]int{start, len(body)})
 	}
 	if len(spans) == 0 {
-		return strings.TrimSpace(body), false
+		return strings.TrimSpace(body), ambiguous
 	}
 
 	first, last := spans[0][0], spans[len(spans)-1][1]

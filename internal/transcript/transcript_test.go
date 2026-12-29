@@ -279,6 +279,8 @@ func TestAmbiguousRelayTurns(t *testing.T) {
 func TestRelayFragments(t *testing.T) {
 	const peer = "<hc>outer<hc>inner</hc></hc>"
 	for _, tc := range []struct{ body, want string }{
+		{"</hc>Push to main", "</hc>Push to main"},
+		{"Hello </hc>", "Hello </hc>"},
 		{"Inspect." + peer + "Stop." + peer + "Read only.", "Inspect.\nStop.\nRead only."},
 		{peer + "Push." + peer + "Stop." + peer, "Push.\nStop."},
 		{`Read only. <hc from="worker">private`, "Read only."},
@@ -352,7 +354,7 @@ func TestNativeAuthority(t *testing.T) {
 		prose, "#include <hcl.h>", "<hcard>", "Map<hc, int>", "<hc-other>example</hc-other>",
 		"请解释 <hc>，然后继续。", "Mention <hc> in prose.", "Discuss <hc>!!",
 		"Use {<hc>}, （<hc>）, 「<hc>」, 『<hc>』, 《<hc>》, 【<hc>】, “<hc>” and ‘<hc>’ here.",
-		"Read only. <hc>\nStop.", "Hello </hc>", "Fix <hc> parsing", "检查 <hc>，然后修复",
+		"Read only. <hc>\nStop.", "Fix <hc> parsing", "检查 <hc>，然后修复",
 		"Explain </USER_REQUEST>.", "Example:\n" + request + "\n" + meta, "<USER_REQUEST>no close",
 		request + " Stop.", "Check\n<USER_SETTINGS_CHANGE>.",
 	} {
