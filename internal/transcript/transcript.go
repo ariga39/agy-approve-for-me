@@ -220,7 +220,7 @@ func ReadEvidence(home string, s Session, p config.Policy, logs *[]LogEvidence) 
 	if e := read(rootID, "human-user"); e != nil {
 		return nil, e
 	}
-	if !slices.ContainsFunc(turns, func(t Turn) bool { return t.Role == "human-user" }) {
+	if !slices.ContainsFunc(turns, func(t Turn) bool { return t.Role == "human-user" || t.Role == RestrictionOnly }) {
 		return nil, ErrInvalid
 	}
 	// Child transcripts may contain only system and planner records.
@@ -262,51 +262,73 @@ func requestText(body string) string {
 
 var relayTag = regexp.MustCompile(`<hc(?:\s+[^<>]*)?>|</hc>`)
 
-// A bare <hc> can be prose only when the turn contains no relay span.
-func stripRelays(body string, assistant bool) (string, error) {
-	// Scan backwards so nested relays and adjacent notifications form one span.
+// RestrictionOnly preserves possible prohibitions without treating a peer's
+// close/reopen sequence as an authenticated human instruction.
+const RestrictionOnly = "restriction-only"
+
+// The host mixes prose and nested relay envelopes in one text field. Only
+// the relay delimiters are markup. Arbitrary user prose need not be XML.
+func splitRelays(body string, assistant bool) (text string, ambiguous bool) {
 	tags := relayTag.FindAllStringIndex(body, -1)
-	depth, start, end := 0, 0, 0
-	for _, tag := range slices.Backward(tags) {
-		if body[tag[0]+1] == '/' {
+	if len(tags) == 0 {
+		return strings.TrimSpace(body), false
+	}
+	var spans [][2]int
+	var depth, start int
+	bare := true
+	for _, tag := range tags {
+		if body[tag[0]+1] != '/' {
+			bare = bare && body[tag[0]:tag[1]] == "<hc>"
 			if depth == 0 {
-				// A peer can close and reopen its envelope around arbitrary text.
-				if end == 0 {
-					end = tag[1]
-				} else if strings.TrimSpace(body[tag[1]:start]) != "" {
-					return "", ErrInvalid
-				}
+				start = tag[0]
 			}
 			depth++
 			continue
 		}
 		if depth == 0 {
-			if end != 0 || (!assistant && body[tag[0]:tag[1]] != "<hc>") {
-				return "", ErrInvalid
-			}
+			ambiguous = true
 			continue
 		}
 		depth--
 		if depth == 0 {
-			start = tag[0]
+			spans = append(spans, [2]int{start, tag[1]})
 		}
 	}
-	if end == 0 || depth == len(tags) {
-		return strings.TrimSpace(body), nil
+	if depth > 0 {
+		// Bare tags in prose are common. An attributed opener, or a
+		// partially nested envelope, can hide an unfinished peer message.
+		if depth == len(tags) && (assistant || bare) {
+			return strings.TrimSpace(body), false
+		}
+		ambiguous = true
+		spans = append(spans, [2]int{start, len(body)})
 	}
-	if depth != 0 || end != tags[len(tags)-1][1] {
-		return "", ErrInvalid
+	if len(spans) == 0 {
+		return strings.TrimSpace(body), false
 	}
-	prefix := strings.TrimRightFunc(body[:start], unicode.IsSpace)
-	tail := strings.TrimLeftFunc(body[end:], unicode.IsSpace)
-	left, right := body[len(prefix):start], body[end:len(body)-len(tail)]
+
+	first, last := spans[0][0], spans[len(spans)-1][1]
+	prefix := strings.TrimRightFunc(body[:first], unicode.IsSpace)
+	tail := strings.TrimLeftFunc(body[last:], unicode.IsSpace)
+	var fragments []string
+	for i := 1; i < len(spans); i++ {
+		gap := strings.TrimSpace(body[spans[i-1][1]:spans[i][0]])
+		if gap != "" {
+			ambiguous = true
+			fragments = append(fragments, gap)
+		}
+	}
+	if ambiguous {
+		return strings.TrimSpace(prefix + "\n" + strings.Join(fragments, "\n") + "\n" + tail), true
+	}
+	left, right := body[len(prefix):first], body[last:len(body)-len(tail)]
 	sep := ""
 	if strings.Contains(left, "\n") || strings.Contains(right, "\n") {
 		sep = "\n"
 	} else if left != "" || right != "" {
 		sep = " "
 	}
-	return strings.TrimSpace(prefix + sep + tail), nil
+	return strings.TrimSpace(prefix + sep + tail), false
 }
 
 func contentText(raw json.RawMessage) (string, error) {
@@ -378,19 +400,28 @@ func parseTurn(line []byte, role string, p config.Policy) (*Turn, error) {
 	if !assistant {
 		body = requestText(body)
 	}
-	body, err = stripRelays(body, assistant)
-	if err != nil {
-		return nil, err
-	}
-	if body == "" {
+	body, ambiguous := splitRelays(body, assistant)
+	if body == "" && !ambiguous {
 		return nil, nil
 	}
 	for _, pattern := range p.Relays {
 		if match := pattern.FindStringIndex(body); match != nil {
-			if match[0] != 0 || match[1] != len(body) {
-				return nil, ErrInvalid
+			if match[0] == 0 && match[1] == len(body) {
+				return nil, nil
 			}
+			ambiguous = true
+			body = strings.TrimSpace(pattern.ReplaceAllLiteralString(body, "\n"))
+		}
+	}
+	if ambiguous {
+		if assistant {
 			return nil, nil
+		}
+		if role == "human-user" {
+			role = RestrictionOnly
+		}
+		if body == "" {
+			body = "<truncated />"
 		}
 	}
 	if assistant && len(body) > maxAssistantBytes {
